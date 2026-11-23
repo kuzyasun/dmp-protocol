@@ -16,7 +16,7 @@ static int add_size(size_t a, size_t b, size_t *out)
     *out = a + b;
     return 1;
 }
-static size_t uleb_size(uint64_t value)
+size_t dmp_uleb_width(uint64_t value)
 {
     size_t n = 1U;
     while (value >= 128U) { value >>= 7; ++n; }
@@ -51,7 +51,7 @@ static int get_uleb(dmp_bytes in, size_t *at, unsigned bits, varint *out,
         }
         value |= ((uint64_t)chunk) << shift;
         if ((b & 0x80U) == 0U) {
-            if (*at - start != uleb_size(value)) { *bad = start; return 0; }
+            if (*at - start != dmp_uleb_width(value)) { *bad = start; return 0; }
             out->value = value; out->next = *at; return 1;
         }
         if (i + 1U == max) { *bad = *at - 1U; return 0; }
@@ -319,7 +319,7 @@ dmp_status dmp_core_check_role(const dmp_frame_view *frame,
         !dmp_bytes_valid(frame->payload) || !dmp_bytes_valid(frame->trailer)) return DMP_INVALID_ARGUMENT;
     if (policy->role != DMP_ROLE_ENDPOINT && policy->role != DMP_ROLE_FORWARDER) return DMP_INVALID_ARGUMENT;
     if (policy->role == DMP_ROLE_ENDPOINT) {
-        if (frame->fields.type >= 9U) return DMP_UNSUPPORTED;
+        if (frame->fields.type == DMP_TYPE_RESERVED_5 || frame->fields.type >= 9U) return DMP_UNSUPPORTED;
         if (frame->fields.type == DMP_TYPE_HELLO) return DMP_UNSUPPORTED;
         if (frame->fields.type == DMP_TYPE_FRAG_STATUS && !policy->selective32) return DMP_UNSUPPORTED;
         if ((frame->fields.options & DMP_OPT_SECURITY) != 0U && frame->fields.security.pn >= UINT64_C(16777216)) return DMP_LIMIT_EXHAUSTED;
@@ -365,12 +365,12 @@ static dmp_status encode_preflight(const dmp_frame_spec *f, const dmp_core_limit
         lim->max_frame_bytes < 2U || lim->max_message_bytes == 0U || lim->max_fragments == 0U) return DMP_INVALID_ARGUMENT;
     if (f->fields.type > 31U) return DMP_INVALID_ARGUMENT;
     if (((opts & DMP_OPT_EXT) != 0U) != (f->extensions.size != 0U)) return DMP_MALFORMED;
-    if ((opts & DMP_OPT_SEQ) != 0U && !add_size(h, uleb_size(f->fields.seq), &h)) return DMP_LIMIT_EXHAUSTED;
+    if ((opts & DMP_OPT_SEQ) != 0U && !add_size(h, dmp_uleb_width(f->fields.seq), &h)) return DMP_LIMIT_EXHAUSTED;
     if ((opts & DMP_OPT_ROUTE) != 0U) {
         if (f->fields.route.ttl > 15U) return DMP_INVALID_ARGUMENT;
         if (f->fields.route.mode > 2U) return DMP_UNSUPPORTED;
-        if (!add_size(h, 1U + uleb_size(f->fields.route.source), &h)) return DMP_LIMIT_EXHAUSTED;
-        if (f->fields.route.mode == 1U && !add_size(h, uleb_size(f->fields.route.destination), &h)) return DMP_LIMIT_EXHAUSTED;
+        if (!add_size(h, 1U + dmp_uleb_width(f->fields.route.source), &h)) return DMP_LIMIT_EXHAUSTED;
+        if (f->fields.route.mode == 1U && !add_size(h, dmp_uleb_width(f->fields.route.destination), &h)) return DMP_LIMIT_EXHAUSTED;
     }
     if ((opts & DMP_OPT_FRAG) != 0U) {
         uint32_t c = f->fields.fragment.chunk_size, total = f->fields.fragment.total_size;
@@ -384,14 +384,14 @@ static dmp_status encode_preflight(const dmp_frame_spec *f, const dmp_core_limit
         offset = (uint64_t)f->fields.fragment.index * c;
         n = total - (size_t)offset; if (n > c) n = c;
         if (f->payload.size != n) return DMP_MALFORMED;
-        if (!add_size(h, uleb_size(f->fields.fragment.index) + uleb_size(c) + uleb_size(total), &h)) return DMP_LIMIT_EXHAUSTED;
+        if (!add_size(h, dmp_uleb_width(f->fields.fragment.index) + dmp_uleb_width(c) + dmp_uleb_width(total), &h)) return DMP_LIMIT_EXHAUSTED;
     }
     if ((opts & DMP_OPT_PAYLOAD_DESC) != 0U) {
         uint8_t d = f->fields.descriptor.flags;
         if ((d & 0xfcU) != 0U || ((d & 2U) && !(d & 1U))) return DMP_MALFORMED;
-        n = 1U + uleb_size(f->fields.descriptor.codec);
-        if (d & 1U) n += uleb_size(f->fields.descriptor.schema);
-        if (d & 2U) n += uleb_size(f->fields.descriptor.schema_version);
+        n = 1U + dmp_uleb_width(f->fields.descriptor.codec);
+        if (d & 1U) n += dmp_uleb_width(f->fields.descriptor.schema);
+        if (d & 2U) n += dmp_uleb_width(f->fields.descriptor.schema_version);
         if (!add_size(h, n, &h)) return DMP_LIMIT_EXHAUSTED;
     }
     if ((opts & DMP_OPT_INTEGRITY) != 0U) {
@@ -400,7 +400,7 @@ static dmp_status encode_preflight(const dmp_frame_spec *f, const dmp_core_limit
     }
     if ((opts & DMP_OPT_SECURITY) != 0U) {
         if (f->fields.security.cipher != 1U && f->fields.security.cipher != 2U) return DMP_UNSUPPORTED;
-        if (!add_size(h, 1U + uleb_size(f->fields.security.receive_cid) + uleb_size(f->fields.security.pn), &h)) return DMP_LIMIT_EXHAUSTED;
+        if (!add_size(h, 1U + dmp_uleb_width(f->fields.security.receive_cid) + dmp_uleb_width(f->fields.security.pn), &h)) return DMP_LIMIT_EXHAUSTED;
         t = 16U;
     }
     st = validate_extensions(f->extensions, opts, f->fields.type, &bad, &ext_status);

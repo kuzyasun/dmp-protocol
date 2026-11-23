@@ -154,13 +154,17 @@ def _read_extensions(data: bytes, offset: int, end: int, secure: bool) -> tuple[
 
 
 def parse_frame(data: bytes, *, max_frame: int = 1_048_576) -> CoreFrame:
+    return _parse_frame(data, max_frame=max_frame, forwarding=False)
+
+
+def _parse_frame(data: bytes, *, max_frame: int, forwarding: bool) -> CoreFrame:
     if not isinstance(data, bytes) or len(data) > max_frame or len(data) < 2:
         raise FrameError("frame is too short or exceeds configured bound")
     vt, header_length = data[0], data[1]
     if vt >> 5 != 2:
         raise FrameError("unsupported wire version")
     kind = vt & 0x1F
-    if 9 <= kind <= 23:
+    if not forwarding and (kind == 5 or 9 <= kind <= 23):
         raise FrameError("reserved message type")
     if not 2 <= header_length <= min(255, len(data)):
         raise FrameError("invalid HDR_LEN")
@@ -268,7 +272,7 @@ def encode_frame(frame: CoreFrame, *, max_frame: int = 1_048_576) -> bytes:
         raise FrameError("expected CoreFrame")
     if isinstance(frame.message_type, bool) or not isinstance(frame.message_type, int) or not 0 <= frame.message_type <= 31:
         raise FrameError("message type is outside VT range")
-    if 9 <= frame.message_type <= 23:
+    if frame.message_type == 5 or 9 <= frame.message_type <= 23:
         raise FrameError("reserved message type")
     options = (1 if frame.sequence is not None else 0) | (4 if frame.route else 0)
     options |= (8 if frame.fragment else 0) | (0x20 if frame.payload_descriptor else 0)

@@ -118,7 +118,7 @@ class ManifestContractTests(unittest.TestCase):
         self.assertEqual(86, direct["bootstrap_frame_bytes"])
         self.assertEqual(263, direct["encoded_frame_bytes"])
         self.assertEqual(430, radio["response_floor_ms"])
-        self.assertEqual(1144, radio["freshness_required_ms"])
+        self.assertEqual(1154, radio["freshness_required_ms"])
         self.assertEqual(6457, radio["ram_reserved_bytes"]["endpoint"]["RAM"])
         self.assertEqual(2317, radio["ram_reserved_bytes"]["relay"]["RAM"])
 
@@ -149,6 +149,7 @@ class ManifestContractTests(unittest.TestCase):
             {"op": "set", "path": "/limits/message_bytes", "value": 17},
             {"op": "set", "path": "/services/1/request_bytes", "value": 17},
             {"op": "set", "path": "/services/1/result_bytes", "value": 17},
+            {"op": "set", "path": "/services/1/data/max_bytes", "value": 17},
             {"op": "set", "path": "/resources/0/charges/7/bytes_each", "value": 20},
         ])
         with self.assertRaises(validator.ProfileError) as raised:

@@ -130,7 +130,7 @@ static dmp_status wire_cancel(void *user, dmp_tx_token token)
 static void notice(void *user, const dmp_endpoint_notice *event)
 {
     endpoint_fixture *fixture = (endpoint_fixture *)user;
-    if (event->event == DMP_ENDPOINT_ASSEMBLED) {
+    if (event->event == DMP_ENDPOINT_DATA) {
         fixture->assembled++;
         fixture->assembled_bytes = event->payload.size;
         if (event->payload.size <= sizeof fixture->assembled_payload) {
@@ -141,6 +141,27 @@ static void notice(void *user, const dmp_endpoint_notice *event)
         fixture->data_delivered++;
     }
 }
+
+static bool validate_sample(void *user, uint32_t service, dmp_message_key source,
+                            dmp_bytes payload)
+{
+    (void)user;
+    (void)source;
+    return service == 1U && payload.size == 16U;
+}
+
+static dmp_time_ms fixture_now(void *user)
+{
+    const endpoint_fixture *fixture = user;
+    return fixture->wire.now;
+}
+
+#if !defined(DMP_NONE_MANIFEST_PROBE)
+static const dmp_endpoint_grant selective_grants[] = {
+    {10U, 2U, DMP_ENDPOINT_PERMIT_DATA},
+    {20U, 2U, DMP_ENDPOINT_PERMIT_DATA},
+};
+#endif
 
 static void selective_profile(dmp_config *config)
 {
@@ -154,6 +175,9 @@ static void selective_profile(dmp_config *config)
     config->default_service = 1U;
     config->service_id[0] = 1U;
     config->service_id[1] = 2U;
+    config->data[1] = (dmp_data_policy){.max_bytes = BODY_BYTES,
+                                       .modes = DMP_DATA_ACKNOWLEDGED};
+    config->data_settle_ms = 90U;
     config->recovery[0] = DMP_PROFILE_RECOVERY_SELECTIVE32;
     config->recovery[1] = DMP_PROFILE_RECOVERY_SELECTIVE32;
     config->security_mode = DMP_PROFILE_SECURITY_NONE;
@@ -244,6 +268,16 @@ static int boot(endpoint_fixture *fixture, int is_sender, dmp_time_ms now)
     storage.transport = &fixture->transport;
     storage.notice = notice;
     storage.notice_user = fixture;
+    storage.validate_data = validate_sample;
+    storage.read_time = fixture_now;
+    storage.read_time_user = fixture;
+#if defined(DMP_NONE_MANIFEST_PROBE)
+    storage.maximum_grants = dmp_none_manifest_grants;
+    storage.maximum_grant_count = sizeof dmp_none_manifest_grants / sizeof dmp_none_manifest_grants[0];
+#else
+    storage.maximum_grants = selective_grants;
+    storage.maximum_grant_count = sizeof selective_grants / sizeof selective_grants[0];
+#endif
     storage.senders = fixture->senders;
     storage.sender_capacity = SENDER_SLOTS;
     storage.sender_payload = fixture->sender_payload;
@@ -278,12 +312,12 @@ static int boot(endpoint_fixture *fixture, int is_sender, dmp_time_ms now)
     storage.fragment_message_capacity = sizeof fixture->fragment_message;
     storage.fragment_frame = fixture->fragment_frame;
     storage.fragment_frame_capacity = sizeof fixture->fragment_frame;
-    storage.telemetry_payload = fixture->telemetry_payload;
-    storage.telemetry_payload_capacity = sizeof fixture->telemetry_payload;
-    storage.telemetry_next = fixture->telemetry_next;
-    storage.telemetry_next_capacity = sizeof fixture->telemetry_next;
-    storage.telemetry_frame = fixture->telemetry_frame;
-    storage.telemetry_frame_capacity = sizeof fixture->telemetry_frame;
+
+
+
+
+
+
     CHECK(dmp_endpoint_init(&fixture->endpoint, &storage, now) == DMP_OK);
     return 0;
 }
@@ -336,6 +370,13 @@ static int test_selective_repair_none(void)
 
     CHECK(boot(&sender, 1, now) == 0);
     CHECK(boot(&receiver, 0, now) == 0);
+#if !defined(DMP_NONE_MANIFEST_PROBE)
+    {
+        dmp_endpoint_storage storage = sender.endpoint.mem;
+        storage.fragment_frame_capacity = 1U;
+        CHECK(dmp_endpoint_init(&sender.endpoint, &storage, now) == DMP_INVALID_ARGUMENT);
+    }
+#endif
 #if defined(DMP_NONE_PACKET_ONLY_PROBE) && !defined(ESP_PLATFORM)
     {
         dmp_endpoint_storage storage = sender.endpoint.mem;
@@ -362,7 +403,7 @@ static int test_selective_repair_none(void)
     }
     sender.wire.now = now;
     receiver.wire.now = now;
-    CHECK(dmp_endpoint_submit_data(&sender.endpoint, 2U, span(body, sizeof body),
+    CHECK(dmp_endpoint_submit_data(&sender.endpoint, 2U, true, span(body, sizeof body),
                                    span(NULL, 0U), now, &operation) == DMP_OK);
     for (i = 0U; i < 64U && sender.wire.count < FRAGMENT_COUNT; i++) {
         CHECK(dmp_endpoint_poll(&sender.endpoint, now) == DMP_OK);

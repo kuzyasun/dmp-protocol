@@ -167,7 +167,10 @@ class TestP23RadioEndpointInterop(unittest.TestCase):
             at_ms = clock.next()
             relay = relays[node]
             decision: RelayDecision = relay.receive(current, at_ms)
-            self.assertTrue(decision.forwarded, (node, decision.reason))
+            profile_frame = parse_frame(current, max_frame=_MAX_CORE)
+            self.assertTrue(decision.forwarded,
+                            (node, decision.reason, at_ms, source,
+                             profile_frame.message_type, profile_frame.sequence))
             assert decision.frame is not None
             _assert_ttl_only(self, current, decision.frame)
             relay.complete(decision.token, at_ms + 1, transmitted=True)
@@ -206,6 +209,8 @@ class TestP23RadioEndpointInterop(unittest.TestCase):
         dropped_c: list[bytes] | None = None,
         observed: list[Any] | None = None,
         metrics=None,
+        drain_returns: bool = False,
+        drop_data_retries: bool = False,
     ) -> tuple[list[bytes], list[int]]:
         """Route serialized endpoint frames; return generated peer frames and C frames."""
         pending = deque((source, frame) for frame in frames)
@@ -219,6 +224,8 @@ class TestP23RadioEndpointInterop(unittest.TestCase):
                 except FrameError:
                     frame = self._decode_c_frame(frame)
             parsed = parse_frame(frame, max_frame=_MAX_CORE)
+            if drop_data_retries and side == 10 and parsed.message_type == 7:
+                continue
             if metrics is not None:
                 metrics.endpoint_tx(side, frame, parsed)
             if drop is not None and side == 10 and parsed.fragment is not None:
@@ -262,7 +269,13 @@ class TestP23RadioEndpointInterop(unittest.TestCase):
                     for wire in c_frames
                     if parse_frame(wire, max_frame=_MAX_CORE).fragment is not None
                 )
-                pending.extend((20, wire) for wire in c_frames)
+                if drain_returns:
+                    # A result batch can span many modeled relay turns. Move
+                    # the accepted return frames before the next source slice
+                    # so their simulated delivery stays inside the path bound.
+                    pending.extendleft((20, wire) for wire in reversed(c_frames))
+                else:
+                    pending.extend((20, wire) for wire in c_frames)
             else:
                 events = peer.handle(Receive(link=0, bytes=forwarded, at_ms=at_ms))
                 if observed is not None:
@@ -358,7 +371,7 @@ class TestP23RadioEndpointInterop(unittest.TestCase):
                 )
             if any(
                 isinstance(event, ApplicationEvent)
-                and event.kind == "request_accepted"
+                and event.kind == "data_received"
                 and event.service_id == 2
                 and event.payload == payload
                 for event in observed
@@ -452,7 +465,8 @@ class TestP23RadioEndpointInterop(unittest.TestCase):
         self.assertEqual(c_endpoint.last_state.assembled, 1)
         self.assertEqual(c_endpoint.last_state.body, peer_data)
 
-    def _grant_freshness(self, c_endpoint, peer, relays, clock, *, metrics=None) -> None:
+    def _grant_freshness(self, c_endpoint, peer, relays, clock, *, metrics=None,
+                         drop_data_retries: bool = False) -> None:
         request = self._peer_send(
             peer,
             peer.handle(ApplicationRequest(
@@ -463,6 +477,9 @@ class TestP23RadioEndpointInterop(unittest.TestCase):
             )),
             clock,
         )
+        if drop_data_retries:
+            request = [frame for frame in request
+                       if parse_frame(frame, max_frame=_MAX_CORE).message_type != 7]
         self.assertEqual(len(request), 1)
         self.assertEqual(parse_frame(request[0]).message_type, 0)
         self.assertIsNotNone(parse_frame(request[0]).security)
@@ -470,12 +487,26 @@ class TestP23RadioEndpointInterop(unittest.TestCase):
         observed: list[Any] = []
         self._dispatch(
             c_endpoint, peer, relays, 10, request, clock, observed=observed,
-            metrics=metrics,
+            metrics=metrics, drop_data_retries=drop_data_retries,
         )
         if metrics is not None:
             metrics.observe_application(observed)
         self.assertIsNotNone(peer.active_freshness_token)
         self.assertTrue(c_endpoint.last_state.bound)
+
+    def _settle_grant_receipt(self, c_endpoint, peer, relays, clock) -> None:
+        # The grant RSP arrived while its request frame still held the wire.
+        # Settle that transmission, then forward the newly eligible result ACK.
+        completed = c_endpoint.complete_tx(1, clock.next())
+        self.assertEqual(completed.status, 0, completed.endpoint_status)
+        polled = c_endpoint.poll(clock.next())
+        self.assertEqual(polled.status, 0, polled.endpoint_status)
+        frames = [wire for wire in [*completed.frames, *polled.frames] if wire != b"\x00"]
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(parse_frame(self._decode_c_frame(frames[0]), max_frame=_MAX_CORE).message_type, 6)
+        self._dispatch(c_endpoint, peer, relays, 20, frames, clock)
+        settled = c_endpoint.complete_tx(1, clock.next())
+        self.assertEqual(settled.status, 0, settled.endpoint_status)
 
     def _issue_freshness(self, c_endpoint, peer, relays, clock, lifetime_ms: int):
         """Issue a real service-0 grant and retain its C-side expiry instant."""
@@ -518,15 +549,23 @@ class TestP23RadioEndpointInterop(unittest.TestCase):
         self.assertEqual(peer.active_freshness_token, token)
         return token, issued_at_ms + granted_ms
 
-    def _send_peer_data_frame_to_c(self, c_endpoint, peer, relays, clock, frame):
+    def _send_peer_data_frame_to_c(self, c_endpoint, peer, relays, clock, frame, *, rejection_status=None):
         forwarded = self._route(relays, frame, source=10, clock=clock)
         state = self._receive_forwarded(c_endpoint, forwarded, clock.next())
-        self.assertEqual(state.status, 0, (state.endpoint_status, state.rx_status))
+        if rejection_status is not None:
+            self.assertEqual(
+                (state.status, state.endpoint_status, state.rx_status),
+                (1, rejection_status, rejection_status),
+            )
+        else:
+            self.assertEqual(state.status, 0, (state.endpoint_status, state.rx_status))
         c_frames = [
             self._decode_c_frame(wire)
             for wire in state.frames
             if wire != b"\x00"
         ]
+        if rejection_status is not None:
+            self.assertFalse(any(parse_frame(frame).message_type == 6 for frame in c_frames))
         observed: list[Any] = []
         if c_frames:
             self._dispatch(
@@ -542,7 +581,7 @@ class TestP23RadioEndpointInterop(unittest.TestCase):
         self.assertEqual(c_endpoint.last_state.request_service, before.request_service)
         self.assertFalse(any(
             isinstance(event, ApplicationEvent)
-            and event.kind == "request_accepted"
+            and event.kind == "data_received"
             and event.service_id == 2
             for event in observed
         ), f"rejected DATA was dispatched: {observed!r}")
@@ -559,7 +598,7 @@ class TestP23RadioEndpointInterop(unittest.TestCase):
         missing = peer._build_data_frames(2, 0x2A01, payload)[0]
         self.assertNotIn(6, {ext.extension_id for ext in parse_frame(missing).extensions})
         state, observed = self._send_peer_data_frame_to_c(
-            c_endpoint, peer, relays, clock, missing
+            c_endpoint, peer, relays, clock, missing, rejection_status=5
         )
         self._assert_no_data_dispatch(c_endpoint, peer, before, observed)
 
@@ -576,7 +615,7 @@ class TestP23RadioEndpointInterop(unittest.TestCase):
         self.assertEqual(parsed_wrong.extensions[-1].value, wrong)
         self.assertIsNotNone(parsed_wrong.security)
         state, observed = self._send_peer_data_frame_to_c(
-            c_endpoint, peer, relays, clock, wrong_frame
+            c_endpoint, peer, relays, clock, wrong_frame, rejection_status=5
         )
         self._assert_no_data_dispatch(c_endpoint, peer, before, observed)
 
@@ -590,14 +629,14 @@ class TestP23RadioEndpointInterop(unittest.TestCase):
             2, 0x2A03, payload, freshness_token=token
         )[0]
         state, observed = self._send_peer_data_frame_to_c(
-            c_endpoint, peer, relays, clock, expired_frame
+            c_endpoint, peer, relays, clock, expired_frame, rejection_status=10
         )
         self._assert_no_data_dispatch(c_endpoint, peer, before, observed)
         c_endpoint.close()
 
         # A fresh association isolates the final-fragment expiry case and its
-        # one-grant budget. Fragment zero is admitted before the real lease
-        # deadline; fragment one reaches C after that deadline.
+        # one-grant budget. Every slice except the last is admitted before
+        # the real lease deadline. The final slice reaches C afterward.
         c_endpoint, peer, relays, clock = self._open_pair(
             manifest_name, entropy_seed ^ 0x40
         )
@@ -607,36 +646,33 @@ class TestP23RadioEndpointInterop(unittest.TestCase):
         )
         initial = c_endpoint.last_state
         fragmented = peer._build_data_frames(
-            2, 0x2A04, bytes(range(33)), freshness_token=token
+            2, 0x2A04, bytes(range(224)), freshness_token=token
         )
-        self.assertEqual(len(fragmented), 2)
-        first_fragment, final_fragment = (
-            parse_frame(frame, max_frame=_MAX_CORE) for frame in fragmented
-        )
+        self.assertEqual(len(fragmented), 7)
+        first_fragment = parse_frame(fragmented[0], max_frame=_MAX_CORE)
+        final_fragment = parse_frame(fragmented[-1], max_frame=_MAX_CORE)
         self.assertEqual(first_fragment.fragment.index, 0)
-        self.assertEqual(final_fragment.fragment.index, 1)
+        self.assertEqual(final_fragment.fragment.index, 6)
         self.assertEqual(first_fragment.sequence, final_fragment.sequence)
         self.assertEqual(
             [frame.extensions[-1].value for frame in (first_fragment, final_fragment)],
             [token, token],
         )
-        first_state, first_observed = self._send_peer_data_frame_to_c(
-            c_endpoint, peer, relays, clock, fragmented[0]
-        )
-        self.assertEqual(first_state.rx_status, 7)  # DMP_INCOMPLETE: one fragment retained.
-        self.assertEqual(first_state.accepts, initial.accepts)
-        self.assertEqual(first_state.assembled, initial.assembled)
-        self.assertFalse(any(
-            isinstance(event, ApplicationEvent) and event.kind == "request_accepted"
-            for event in first_observed
-        ))
+        for wire in fragmented[:-1]:
+            state, events = self._send_peer_data_frame_to_c(c_endpoint, peer, relays, clock, wire)
+            self.assertEqual(state.rx_status, 7)  # DMP_INCOMPLETE
+            self.assertEqual(state.accepts, initial.accepts)
+            self.assertEqual(state.assembled, initial.assembled)
+            self.assertFalse(any(
+                isinstance(event, ApplicationEvent) and event.kind == "data_received"
+                for event in events
+            ))
         self.assertLess(clock.now_ms, expiry_ms)
         clock.advance(expiry_ms - clock.now_ms)
         before_final = c_endpoint.last_state
-        final_state, final_observed = self._send_peer_data_frame_to_c(
-            c_endpoint, peer, relays, clock, fragmented[1]
+        _, final_observed = self._send_peer_data_frame_to_c(
+            c_endpoint, peer, relays, clock, fragmented[-1], rejection_status=10
         )
-        self.assertEqual(final_state.rx_status, 0)
         self._assert_no_data_dispatch(c_endpoint, peer, before_final, final_observed)
 
         # The rejected final fragment leaves no accepted logical request; the
@@ -819,7 +855,8 @@ class TestP23RadioEndpointInterop(unittest.TestCase):
                     if parse_frame(wire, max_frame=_MAX_CORE).fragment is not None
                     and parse_frame(wire, max_frame=_MAX_CORE).security is not None
                 )
-                self._dispatch(c_endpoint, peer, relays, 10, generated, clock)
+                self._dispatch(c_endpoint, peer, relays, 10, generated, clock,
+                               drain_returns=True)
             if c_frames:
                 # Routing the actual C endpoint's feedback/replies may make the
                 # Python endpoint emit its repair, which _dispatch delivers.
@@ -1218,8 +1255,7 @@ class TestP23RadioEndpointInterop(unittest.TestCase):
         )
         token = c_endpoint.last_state.result[1:17]
         self.assertEqual(len(token), 16)
-        completed_grant = c_endpoint.complete_tx(1, clock.next())
-        self.assertEqual(completed_grant.status, 0, completed_grant.endpoint_status)
+        self._settle_grant_receipt(c_endpoint, peer, relays, clock)
 
         request = c_endpoint.submit_req_fresh(2, payload, token, clock.next())
         self.assertEqual(request.status, 0)

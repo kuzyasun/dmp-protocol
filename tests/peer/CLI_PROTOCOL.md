@@ -1,7 +1,6 @@
 # Bounded peer command-line tools
 
-These tools are host-test utilities. They do not change
-`tests/harness/PROTOCOL.md` v1 or the in-process `DMP-PEER-TEST/1` records.
+These tools are host-test utilities for the binary harness and in-process peer.
 
 ## Endpoint process bridge
 
@@ -15,8 +14,13 @@ The process reads one UTF-8 JSON object per line and writes one response object
 per accepted request. Requests use the closed shape
 `{"interface":"DMP-PEER-TEST/1","input":{...}}`. Each input object has an
 `op` from `open`, `receive`, `advance`, `tx_admit`, `tx_terminal`, `disconnect`,
-`restart`, `application_request`, or `publish_sample`; fields match the existing
+`restart`, `application_request`, `application_data`, or `publish_sample`; fields match the
 immutable event records. Binary fields use canonical base64 with `_b64` names.
+An application DATA submission specifies the service, payload, ACK choice,
+time, and optional freshness token. A successful submission emits
+data_admitted with a transfer identifier. data_tx reports the local outcome,
+data_receipt identifies peer acceptance of acknowledged DATA, and data_credit
+reports resource release. A data_received event includes the resolved source.
 The process bridge does not parse or reinterpret DMP frame contents.
 
 Responses retain the same interface version and return ordered endpoint events.

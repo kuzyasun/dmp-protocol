@@ -4,10 +4,11 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import sys
 from pathlib import Path
+
+from validate_profile import ProfileError, validate_bytes
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,11 +16,15 @@ EXCLUDED = {"digests.json", "resource-inputs.json"}
 
 
 def manifest_digests(deployments: Path) -> dict[str, str]:
-    return {
-        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in sorted(deployments.glob("*.json"))
-        if path.name not in EXCLUDED
-    }
+    digests = {}
+    for path in sorted(deployments.glob("*.json")):
+        if path.name in EXCLUDED:
+            continue
+        try:
+            digests[path.name] = validate_bytes(path.read_bytes())["sha256"]
+        except ProfileError as error:
+            raise ValueError(f"{path.name}: {error.code} {error.path}: {error.message}") from error
+    return digests
 
 
 def read_index(index: Path) -> dict:

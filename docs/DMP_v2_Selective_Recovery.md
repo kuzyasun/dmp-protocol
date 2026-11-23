@@ -2,7 +2,7 @@
 
 **Status:** normative implementation draft, recovery revision 2\
 **Date:** 2026-09-26\
-**Requires:** DMP document revision 11; optional SEC-1 profile revision 5
+**Requires:** DMP document revision 12; optional SEC-1 profile revision 6
 
 This annex defines optional selective recovery for the [main specification](DMP_v2_Device_Messaging_Protocol_Specification.md). MUST/MUST NOT/SHOULD/MAY have their main-spec meanings. It specifies behavior, not a claim of implemented or measured interoperability. No cryptographic primitive or bootstrap encoding is changed.
 
@@ -10,7 +10,7 @@ This annex defines optional selective recovery for the [main specification](DMP_
 
 The deployment manifest selects exactly `retry-all` or `selective-32` per endpoint instance/application service, including both its requests and reliable results. Security is independently and explicitly selected once per endpoint instance as NONE or SEC-1. Both selections are fixed before traffic and unchanged for the instance. There is no negotiation, automatic fallback or per-fragment mode flag. An unsupported or mismatched configured mode fails setup locally; timeout does not authorize downgrade. Unfragmented traffic uses ordinary main §8 behavior in either recovery mode.
 
-SELECTIVE-32 applies to NONE or SEC-1 unicast, ACK_REQ logical messages of TYPE REQ, RSP, EVENT, DATA, or terminal application-result ERR (STATUS >=64 with the service-defined terminal meaning). It requires 2–32 fragments and the profile's byte/resource limits. Protocol-rejection ERR, HELLO/bootstrap, ACK, TELEM and best-effort traffic never use this recovery. All original FRAG fields, immutable metadata, authorization/freshness rules and final acceptance semantics remain unchanged. Bootstrap still retries its complete flight.
+SELECTIVE-32 applies to NONE or SEC-1 unicast, ACK_REQ logical messages of TYPE REQ, RSP, EVENT, DATA, or terminal application-result ERR (STATUS >=64 with the service-defined terminal meaning). It requires 2–32 fragments and the profile's byte/resource limits. Protocol-rejection ERR, HELLO/bootstrap, ACK, reserved types and best-effort traffic never use this recovery. If an agreed service also admits best-effort fragments, they never start a feedback collection timer or generate FRAG_STATUS. Original FRAG fields, immutable metadata, authorization/freshness rules and final acceptance semantics apply. Bootstrap still retries its complete flight.
 
 The same service ID is used in both directions of a selective service, including feedback and results. The main canonical rule applies: omit the common application default and explicitly encode a nondefault service, including on feedback. Service 0 is excluded. Asymmetric reply-service translation is not supported by the main protocol. End-to-end paths through transparent relays are permitted; sources supply all routing metadata before encryption and relays do not terminate recovery.
 

@@ -666,9 +666,9 @@ static int test_sec1_sequence_allocator(void)
     uint32_t seq = 0xabcdefU;
     CHECK(dmp_identity_table_init(&table, slots, 1U) == DMP_OK);
     CHECK(dmp_test_open_authenticated_context(&table, &config, &handle) == DMP_OK);
-    CHECK(dmp_identity_next_seq(&table, handle, &seq) == DMP_OK && seq == 0U);
     CHECK(dmp_identity_next_seq(&table, handle, &seq) == DMP_OK && seq == 1U);
     CHECK(dmp_identity_next_seq(&table, handle, &seq) == DMP_OK && seq == 2U);
+    CHECK(dmp_identity_next_seq(&table, handle, &seq) == DMP_OK && seq == 3U);
     slots[handle.slot].next_seq = UINT32_MAX;
     CHECK(dmp_identity_next_seq(&table, handle, &seq) == DMP_OK && seq == UINT32_MAX);
     seq = 0xabcdefU;

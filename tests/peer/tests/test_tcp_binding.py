@@ -72,10 +72,10 @@ class TcpStreamBindingTests(unittest.TestCase):
         binding = TcpStreamBinding(sock, on_frame=lambda *_: None, on_terminal=lambda *_: None,
                                   candidate_timeout_ms=10)
         binding.start(lambda: order.append("ready"), at_ms=0)
-        binding.submit(1, 1, encode_frame(CoreFrame(5)), at_ms=0)
+        binding.submit(1, 1, encode_frame(CoreFrame(7)), at_ms=0)
         binding.pump_write(at_ms=0)
         self.assertEqual(order, ["ready"])
-        self.assertEqual(bytes(sock.sent), b"\x00" + encode_stream_r(encode_frame(CoreFrame(5))))
+        self.assertEqual(bytes(sock.sent), b"\x00" + encode_stream_r(encode_frame(CoreFrame(7))))
 
     def test_split_and_coalesced_loopback_reads(self):
         listener = TcpStreamBinding.listen()
@@ -96,8 +96,8 @@ class TcpStreamBindingTests(unittest.TestCase):
             tx.start(lambda: None, at_ms=0)
             tx.pump_write(at_ms=0)
             rx.poll_read(at_ms=0)
-            a = encode_frame(CoreFrame(5, sequence=1, payload=b"a"))
-            b = encode_frame(CoreFrame(5, sequence=2, payload=b"b"))
+            a = encode_frame(CoreFrame(7, sequence=1, payload=b"a"))
+            b = encode_frame(CoreFrame(7, sequence=2, payload=b"b"))
             # Split one envelope across TCP writes, then coalesce the tail and
             # the next envelope in a single write. The receiver also reads in
             # small chunks to exercise arbitrary TCP segmentation.
@@ -124,11 +124,11 @@ class TcpStreamBindingTests(unittest.TestCase):
         sock = FakeSocket([1, BlockingIOError(), 4096, 4096])
         binding = self.binding(sock, max_slots=1)
         binding.pump_write(at_ms=0)  # Startup delimiter.
-        source = bytearray(encode_frame(CoreFrame(5, sequence=1, payload=b"one")))
+        source = bytearray(encode_frame(CoreFrame(7, sequence=1, payload=b"one")))
         expected = encode_stream_r(bytes(source))
         self.assertTrue(binding.submit(4, 1, source, at_ms=1).accepted)
         source[:] = b"x" * len(source)
-        self.assertEqual(binding.submit(5, 1, encode_frame(CoreFrame(5)), at_ms=1).reason, "busy")
+        self.assertEqual(binding.submit(5, 1, encode_frame(CoreFrame(7)), at_ms=1).reason, "busy")
         binding.pump_write(at_ms=1)
         binding.pump_write(at_ms=1)
         self.assertEqual(sock.sent[-len(expected):], expected)
@@ -138,7 +138,7 @@ class TcpStreamBindingTests(unittest.TestCase):
         sock = FakeSocket([1, BlockingIOError(), 1])
         binding = self.binding(sock)
         binding.pump_write(at_ms=0)
-        binding.submit(1, 1, encode_frame(CoreFrame(5)), not_after_ms=5, at_ms=1)
+        binding.submit(1, 1, encode_frame(CoreFrame(7)), not_after_ms=5, at_ms=1)
         self.assertEqual(binding.pump_write(at_ms=5), 0)
         self.assertEqual(self.terminals, [(1, 1, "expired_unsent", 5)])
 
@@ -148,7 +148,7 @@ class TcpStreamBindingTests(unittest.TestCase):
                                     candidate_timeout_ms=10)
         binding2.start(lambda: None, at_ms=0)
         binding2.pump_write(at_ms=0)
-        binding2.submit(2, 1, encode_frame(CoreFrame(5)), not_after_ms=5, at_ms=1)
+        binding2.submit(2, 1, encode_frame(CoreFrame(7)), not_after_ms=5, at_ms=1)
         binding2.pump_write(at_ms=4)
         binding2.pump_write(at_ms=4)
         self.assertEqual(self.terminals[-1], (2, 1, "transmitted", 4))
@@ -157,7 +157,7 @@ class TcpStreamBindingTests(unittest.TestCase):
         sock = FakeSocket([1, BlockingIOError(), BlockingIOError(), 8])
         binding = self.binding(sock)
         binding.pump_write(at_ms=0)
-        binding.submit(2, 1, encode_frame(CoreFrame(5)), not_after_ms=10, at_ms=1)
+        binding.submit(2, 1, encode_frame(CoreFrame(7)), not_after_ms=10, at_ms=1)
         self.assertEqual(binding.pump_write(at_ms=9), 0)
         self.assertEqual(self.terminals, [])
         self.assertEqual(binding.pump_write(at_ms=10), 0)
@@ -167,7 +167,7 @@ class TcpStreamBindingTests(unittest.TestCase):
         sock = FakeSocket([1, 1, 4096])
         binding = self.binding(sock)
         binding.pump_write(at_ms=0)
-        frame1 = encode_frame(CoreFrame(5, sequence=1))
+        frame1 = encode_frame(CoreFrame(7, sequence=1))
         self.assertTrue(binding.submit(1, 1, frame1, at_ms=1).accepted)
         self.assertTrue(binding.cancel(1, 1, at_ms=1))
         self.assertEqual(self.terminals, [(1, 1, "cancelled_unsent", 1)])
@@ -182,7 +182,7 @@ class TcpStreamBindingTests(unittest.TestCase):
         sock = FakeSocket([1, BlockingIOError(), 2, BrokenPipeError()])
         binding = self.binding(sock)
         binding.pump_write(at_ms=0)
-        frame = encode_frame(CoreFrame(5, sequence=1))
+        frame = encode_frame(CoreFrame(7, sequence=1))
         binding.submit(1, 1, frame, at_ms=1)
         binding.submit(2, 1, frame, at_ms=1)
         binding.pump_write(at_ms=1)
@@ -197,7 +197,7 @@ class TcpStreamBindingTests(unittest.TestCase):
         sock = FakeSocket([1, BrokenPipeError()])
         binding = self.binding(sock)
         binding.pump_write(at_ms=0)
-        binding.submit(1, 1, encode_frame(CoreFrame(5)), at_ms=1)
+        binding.submit(1, 1, encode_frame(CoreFrame(7)), at_ms=1)
         binding.pump_write(at_ms=1)
         self.assertEqual(self.terminals, [(1, 1, "failed_unsent", 1)])
 
@@ -208,18 +208,18 @@ class TcpStreamBindingTests(unittest.TestCase):
         self.assertFalse(binding.cancel(3, old_generation + 1, at_ms=1))
         replacement = FakeSocket()
         self.assertEqual(binding.reconnect(replacement, at_ms=2), old_generation + 1)
-        self.assertEqual(binding.submit(3, old_generation, encode_frame(CoreFrame(5)), at_ms=2).reason,
+        self.assertEqual(binding.submit(3, old_generation, encode_frame(CoreFrame(7)), at_ms=2).reason,
                          "stale_generation")
         binding.start(lambda: None, at_ms=2)
         binding.pump_write(at_ms=2)
         self.assertTrue(binding.submit(3, binding.generation,
-                                       encode_frame(CoreFrame(5)), at_ms=2).accepted)
+                                       encode_frame(CoreFrame(7)), at_ms=2).accepted)
         binding.pump_write(at_ms=2)
         self.assertEqual(self.terminals, [(3, binding.generation, "transmitted", 2)])
 
     def test_bad_crc_oversize_and_reset_resynchronize(self):
         binding = self.binding()
-        frame = encode_frame(CoreFrame(5, sequence=1))
+        frame = encode_frame(CoreFrame(7, sequence=1))
         binding.feed_received(b"\x00", at_ms=1)
         bad = bytearray(encode_stream_r(frame))
         bad[-2] ^= 1
@@ -235,12 +235,12 @@ class TcpStreamBindingTests(unittest.TestCase):
         events = binding.advance(at_ms=6)
         self.assertEqual([(event.kind, event.reason) for event in events],
                          [("discarded", "candidate-timeout")])
-        frame = encode_frame(CoreFrame(5, sequence=7))
+        frame = encode_frame(CoreFrame(7, sequence=7))
         binding.feed_received(b"junk" + b"\x00" + encode_stream_r(frame), at_ms=7)
         self.assertEqual([f for f, _ in self.frames], [frame])
 
     def test_poll_read_processes_available_delimiter_before_exact_timeout(self):
-        frame = encode_frame(CoreFrame(5, sequence=9, payload=b"boundary"))
+        frame = encode_frame(CoreFrame(7, sequence=9, payload=b"boundary"))
         wire = encode_stream_r(frame)
         sock = FakeSocket(receives=[b"\x00" + wire[:3]])
         binding = self.binding(sock, candidate_timeout_ms=26)
@@ -258,7 +258,7 @@ class TcpStreamBindingTests(unittest.TestCase):
         sock = FakeSocket([1, 0, 4096])
         binding = self.binding(sock)
         binding.pump_write(at_ms=0)  # Startup delimiter.
-        frame = encode_frame(CoreFrame(5, sequence=10))
+        frame = encode_frame(CoreFrame(7, sequence=10))
         self.assertTrue(binding.submit(3, 1, frame, not_after_ms=10, at_ms=1).accepted)
 
         self.assertEqual(binding.pump_write(at_ms=2), 0)
@@ -271,7 +271,7 @@ class TcpStreamBindingTests(unittest.TestCase):
         sock = FakeSocket([1, 0, 4096])
         binding = self.binding(sock)
         binding.pump_write(at_ms=0)
-        self.assertTrue(binding.submit(4, 1, encode_frame(CoreFrame(5)),
+        self.assertTrue(binding.submit(4, 1, encode_frame(CoreFrame(7)),
                                       not_after_ms=5, at_ms=1).accepted)
         self.assertEqual(binding.pump_write(at_ms=2), 0)
         self.assertEqual(binding.pump_write(at_ms=5), 0)
@@ -279,7 +279,7 @@ class TcpStreamBindingTests(unittest.TestCase):
         self.assertFalse(sock.closed)
 
     def test_frame_and_envelope_caps(self):
-        at_cap = encode_frame(CoreFrame(5, payload=b"x" * 254))
+        at_cap = encode_frame(CoreFrame(7, payload=b"x" * 254))
         self.assertEqual(len(at_cap), MAX_CORE)
         self.assertEqual(len(encode_stream_r(at_cap, max_core=MAX_CORE, max_encoded=MAX_ENVELOPE)),
                          MAX_ENVELOPE)

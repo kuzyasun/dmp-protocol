@@ -81,6 +81,7 @@ class CompletedAssemblyRecord:
     endpoint_accepted: bool = False
     result_ack_replays: int = 0
     result_ack_seq: int | None = None
+    assembly_deadline_ms: int | None = None
 
 
 class ReassemblyManager:
@@ -94,6 +95,8 @@ class ReassemblyManager:
         tombstones_per_peer: int,
         assembly_ms: int,
         tombstone_ms: int,
+        data_completion_ms: int = 0,
+        data_completions_per_peer: int = 0,
     ):
         self.max_message_bytes = max_message_bytes
         self.max_fragments = max_fragments
@@ -101,6 +104,8 @@ class ReassemblyManager:
         self.tombstones_per_peer = tombstones_per_peer
         self.assembly_ms = assembly_ms
         self.tombstone_ms = tombstone_ms
+        self.data_completion_ms = data_completion_ms
+        self.data_completions_per_peer = data_completions_per_peer
 
         # Active assemblies keyed by (namespace, origin, epoch, seq)
         self.active: dict[tuple[int, int, int, int], AssemblySession] = {}
@@ -129,16 +134,36 @@ class ReassemblyManager:
         for key, rec in list(self.completed.items()):
             if now_ms >= rec.expires_at_ms:
                 del self.completed[key]
-                self.tombstones[key] = None
+                if rec.message_type != 7:
+                    self.tombstones[key] = None
 
         return expired_keys
 
+    def finish_data(self, key: tuple[int, int, int, int], accepted: bool, at_ms: int) -> None:
+        """Release the assembly reservation or move it into its terminal fence."""
+        record = self.completed.pop(key)
+        if not accepted:
+            self.tombstones[key] = None
+        elif not record.ack_req:
+            record.expires_at_ms = at_ms + self.data_completion_ms
+            self.completed[key] = record
+
+    def forget_context(self, namespace: int, origin: int, epoch: int) -> None:
+        """Reclaim the identities of a wire context that cannot be received again."""
+        for records in (self.active, self.completed, self.tombstones):
+            for key in tuple(records):
+                if key[:3] == (namespace, origin, epoch):
+                    del records[key]
+
     def retire(self) -> None:
         """Retire live assemblies while reserving their identity tombstones."""
-        for key in (*self.active.keys(), *self.completed.keys()):
+        for key in self.active:
             self.tombstones[key] = None
         self.active.clear()
-        self.completed.clear()
+        for key, record in tuple(self.completed.items()):
+            if record.message_type != 7:
+                del self.completed[key]
+                self.tombstones[key] = None
 
     def validate_geometry(self, fragment_index: int, chunk_size: int, total_length: int) -> int:
         """Validate fixed-stride geometry and return derived fragment count."""
@@ -220,6 +245,14 @@ class ReassemblyManager:
             if len(self.active) + len(self.tombstones) + len(self.completed) >= self.tombstones_per_peer:
                 raise QuotaError("assembly tombstone quota exhausted (reserved across active transfers)")
 
+            if message_type == 7 and not ack_req and self.data_completions_per_peer:
+                reserved_completions = sum(
+                    record.message_type == 7 and not record.ack_req
+                    for records in (self.active, self.completed)
+                    for record in records.values()
+                )
+                if reserved_completions >= self.data_completions_per_peer:
+                    raise QuotaError("best-effort DATA completion quota exhausted")
             session = AssemblySession(
                 namespace=namespace,
                 origin=origin,
@@ -279,6 +312,7 @@ class ReassemblyManager:
                 service_id=service_id,
                 immutable_metadata=session.immutable_metadata,
                 expires_at_ms=at_ms + self.tombstone_ms,
+                assembly_deadline_ms=session.expires_at_ms,
             )
             return ReassemblyOutcome(complete=True, payload=completed_payload, already_completed=False)
 

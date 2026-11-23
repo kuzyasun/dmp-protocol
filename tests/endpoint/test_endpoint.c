@@ -84,6 +84,9 @@ typedef struct {
     int drop_remaining;
     int duplicate_next;
     int pending;
+    int always_busy;
+    int fail_unsent;
+    int cancels;
     dmp_time_ms now;
     dmp_tx_complete_fn complete;
     void *owner;
@@ -135,6 +138,10 @@ typedef struct {
     dmp_message_origin last_source;
     int assembled;
     int duplicates;
+    int data_releases;
+    int data_receipts;
+    int data_credits;
+    dmp_data_local_outcome data_outcome;
     int have_pending;
     dmp_reliability_handle pending;
     uint8_t req[32];
@@ -174,19 +181,40 @@ struct node {
     uint8_t receive_payload[MESSAGE];
     dmp_reassembly_slot assemblies[ASSEMBLIES];
     dmp_reassembly_tombstone tombstones[TOMBSTONES];
+    dmp_reassembly_completion completions[10];
     uint8_t assembly_payload[ASSEMBLIES * MESSAGE];
     uint8_t assembly_metadata[ASSEMBLIES * DMP_REASSEMBLY_METADATA_BYTES];
     uint8_t fragment_message[MESSAGE];
     uint8_t fragment_frame[MTU];
     uint8_t telemetry_payload[MESSAGE];
     uint8_t telemetry_next[MESSAGE];
-    uint8_t telemetry_frame[MTU];
     uint8_t stream_tx[STREAM_CAP];
     uint8_t stream_rx[STREAM_CAP];
 };
 
 static node left;
 static node right;
+
+static const dmp_endpoint_grant test_grants[] = {
+    {10U, 1U, DMP_ENDPOINT_PERMIT_DATA | DMP_ENDPOINT_PERMIT_RESULT},
+    {20U, 1U, DMP_ENDPOINT_PERMIT_REQ},
+    {10U, 2U, DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_DATA | DMP_ENDPOINT_PERMIT_RESULT},
+    {20U, 2U, DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_DATA | DMP_ENDPOINT_PERMIT_RESULT},
+};
+
+static bool validate_sample(void *user, uint32_t service, dmp_message_key source,
+                            dmp_bytes payload)
+{
+    (void)user;
+    (void)source;
+    return service == 1U && payload.size == SAMPLE1_TELEM_BYTES;
+}
+
+static dmp_time_ms test_now(void *user)
+{
+    const node *self = user;
+    return self->wire.now;
+}
 
 static const uint8_t READ_RSP[SAMPLE1_READ_BYTES] = {
     0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x2C, 0x01, 0x00,
@@ -219,6 +247,16 @@ static void fill_direct(dmp_config *config)
     config->default_service = 1U;
     config->service_id[0] = 1U;
     config->service_id[1] = 2U;
+    config->data[0] = (dmp_data_policy){.max_bytes = SAMPLE1_TELEM_BYTES,
+                                      .modes = DMP_DATA_BEST_EFFORT, .validate = true};
+    config->data[1] = (dmp_data_policy){.max_bytes = MESSAGE,
+        .modes = DMP_DATA_BEST_EFFORT | DMP_DATA_ACKNOWLEDGED,
+        .best_effort_fragmentation = true};
+    config->data_local_attempts = 2U;
+    config->data_local_lifetime_ms = 1088U;
+    config->data_settle_ms = 90U;
+    config->data_completion_ms = 1113U;
+    config->data_completions_per_peer = 10U;
     config->recovery[0] = DMP_PROFILE_RECOVERY_RETRY_ALL;
     config->recovery[1] = DMP_PROFILE_RECOVERY_RETRY_ALL;
     config->peers = 1U;
@@ -415,7 +453,7 @@ static void on_notice(void *user, const dmp_endpoint_notice *notice)
         }
         return;
     }
-    if (notice->event == DMP_ENDPOINT_TELEMETRY) {
+    if ((notice->event == DMP_ENDPOINT_DATA && notice->service_id == 1U)) {
         state->telems++;
         state->last_source = notice->source.origin;
         state->telem_n =
@@ -449,7 +487,14 @@ static void on_notice(void *user, const dmp_endpoint_notice *notice)
         }
         return;
     }
-    if (notice->event == DMP_ENDPOINT_ASSEMBLED) {
+    if (notice->event == DMP_ENDPOINT_DATA_RELEASED) {
+        state->data_releases++;
+        state->data_outcome = notice->data_local_outcome;
+    } else if (notice->event == DMP_ENDPOINT_DATA_DELIVERED) {
+        state->data_receipts++;
+    } else if (notice->event == DMP_ENDPOINT_DATA_CREDIT) {
+        state->data_credits++;
+    } else if (notice->event == DMP_ENDPOINT_ASSEMBLED || notice->event == DMP_ENDPOINT_DATA) {
         state->assembled++;
         state->body_n = notice->payload.size <= sizeof state->body ? notice->payload.size : 0U;
         if (state->body_n != 0U) {
@@ -466,6 +511,14 @@ static dmp_status wire_submit(void *context, const dmp_tx_submission *submission
         return DMP_INVALID_ARGUMENT;
     }
     link->submits++;
+    if (link->always_busy) {
+        return DMP_BUSY;
+    }
+    if (link->fail_unsent) {
+        link->fail_unsent--;
+        submission->complete(submission->owner, submission->token, DMP_TX_FAILED_UNSENT, link->now);
+        return DMP_OK;
+    }
     if (link->drop_remaining > 0) {
         link->drop_remaining--;
         if (link->delay) {
@@ -513,7 +566,8 @@ static dmp_status wire_submit(void *context, const dmp_tx_submission *submission
 
 static dmp_status wire_cancel(void *context, dmp_tx_token token)
 {
-    (void)context;
+    wire *link = context;
+    link->cancels++;
     (void)token;
     return DMP_OK;
 }
@@ -556,6 +610,12 @@ static int boot_with_binding_profile(node *self, int producer, dmp_time_ms now,
     }
     if (profile_override != NULL) {
         input = *profile_override;
+    }
+    if (input.fragments == 1U) {
+        input.data[1] = (dmp_data_policy){.max_bytes = 16U,
+                                         .modes = DMP_DATA_ACKNOWLEDGED};
+        input.data_completion_ms = 0U;
+        input.data_completions_per_peer = 0U;
     }
     if (skip_admission) {
         admitted = input;
@@ -610,6 +670,11 @@ static int boot_with_binding_profile(node *self, int producer, dmp_time_ms now,
     storage.transport = &self->transport;
     storage.notice = on_notice;
     storage.notice_user = self;
+    storage.maximum_grants = test_grants;
+    storage.maximum_grant_count = sizeof test_grants / sizeof test_grants[0];
+    storage.validate_data = validate_sample;
+    storage.read_time = test_now;
+    storage.read_time_user = self;
     storage.senders = self->senders;
     storage.sender_capacity = SENDERS;
     storage.sender_payload = self->sender_payload;
@@ -636,6 +701,8 @@ static int boot_with_binding_profile(node *self, int producer, dmp_time_ms now,
     storage.assembly_capacity = ASSEMBLIES;
     storage.tombstones = self->tombstones;
     storage.tombstone_capacity = TOMBSTONES;
+    storage.data_completions = self->completions;
+    storage.data_completion_capacity = sizeof self->completions / sizeof self->completions[0];
     storage.assembly_payload = self->assembly_payload;
     storage.assembly_payload_capacity = sizeof self->assembly_payload;
     storage.assembly_metadata = self->assembly_metadata;
@@ -644,12 +711,12 @@ static int boot_with_binding_profile(node *self, int producer, dmp_time_ms now,
     storage.fragment_message_capacity = sizeof self->fragment_message;
     storage.fragment_frame = self->fragment_frame;
     storage.fragment_frame_capacity = sizeof self->fragment_frame;
-    storage.telemetry_payload = self->telemetry_payload;
-    storage.telemetry_payload_capacity = sizeof self->telemetry_payload;
-    storage.telemetry_next = self->telemetry_next;
-    storage.telemetry_next_capacity = sizeof self->telemetry_next;
-    storage.telemetry_frame = self->telemetry_frame;
-    storage.telemetry_frame_capacity = sizeof self->telemetry_frame;
+
+
+
+
+
+
     if (framing_mode == DMP_ENDPOINT_FRAMING_STREAM_R) {
         storage.stream_tx = self->stream_tx;
         storage.stream_tx_capacity = sizeof self->stream_tx;
@@ -657,6 +724,12 @@ static int boot_with_binding_profile(node *self, int producer, dmp_time_ms now,
         storage.stream_rx_capacity = sizeof self->stream_rx;
     }
     if (expected_init == DMP_OK) {
+        dmp_config mismatch = admitted;
+        mismatch.data[0].max_bytes--;
+        storage.profile_authority = &admitted;
+        storage.profile = &mismatch;
+        CHECK(dmp_endpoint_init(&self->endpoint, &storage, now) == DMP_AUTHENTICATION_FAILURE);
+        storage.profile = &admitted;
         storage.peer_state_capacity = 0U;
         CHECK(dmp_endpoint_init(&self->endpoint, &storage, now) == DMP_INVALID_ARGUMENT);
     }
@@ -760,6 +833,8 @@ static int test_stream_partial_timeout_profile(void)
     profile.frame_tx_ms = 2U;
     profile.forward_delay_ms = 17U;
     profile.return_delay_ms = 23U;
+    profile.data_completion_ms = profile.data_local_lifetime_ms + profile.return_delay_ms +
+                                 profile.record_margin_ms;
     CHECK(boot_with_binding_profile(&left, 1, 100U, DMP_ENDPOINT_FRAMING_STREAM_R,
                                     0U, FRAME_CAP, 16U, &profile, 0, DMP_OK) == 0);
     CHECK(left.endpoint.peers[0].decoder.config.partial_timeout_ms == 30U);
@@ -1082,7 +1157,7 @@ static int publish_sample(node *self, uint32_t value, dmp_time_ms now)
     state->value = value;
     state->have_sample = 1;
     n = sample1_telem(telem, state->epoch, state->index, state->value);
-    if (dmp_endpoint_submit_telem(&self->endpoint, 1U, span(telem, n), now) != DMP_OK) {
+    if (dmp_endpoint_submit_data(&self->endpoint, 1U, false, span(telem, n), (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) != DMP_OK) {
         return 1;
     }
     return 0;
@@ -1288,13 +1363,18 @@ static int test_sample1(void)
     left.app.value = 300U;
     CHECK(sample1_telem(older, 1U, 2U, 1U) == sizeof older);
     CHECK(sample1_telem(telem, 1U, 2U, 300U) == sizeof telem);
-    CHECK(dmp_endpoint_submit_telem(&left.endpoint, 1U, span(older, sizeof older), now) == DMP_OK);
-    CHECK(dmp_endpoint_submit_telem(&left.endpoint, 1U, span(telem, sizeof telem), now) == DMP_OK);
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 1U, false, span(older, sizeof older), (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) == DMP_OK);
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 1U, false, span(telem, sizeof telem),
+                                   (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) == DMP_BUSY);
     CHECK(pump(now, 4) == 0);
-    CHECK(right.app.telems == 1);
+    CHECK(right.app.telems == 1 && right.app.discarded == 1 && !right.app.synchronized);
+    CHECK(memcmp(right.app.telem, older, sizeof older) == 0);
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 1U, false, span(telem, sizeof telem), (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) == DMP_OK);
+    CHECK(pump(now, 4) == 0);
+    CHECK(right.app.telems == 2);
     CHECK(right.app.telem_n == sizeof TELEM_CANON);
     CHECK(memcmp(right.app.telem, TELEM_CANON, sizeof TELEM_CANON) == 0);
-    CHECK(right.app.discarded == 1);
+    CHECK(right.app.discarded == 2);
     CHECK(right.app.synchronized == 0);
     CHECK(sample1_read_req(req) == 1U);
     CHECK(dmp_endpoint_submit_req(&right.endpoint, 1U, span(req, 1U), now, &handle) == DMP_OK);
@@ -1316,18 +1396,18 @@ static int test_sample1(void)
     CHECK(right.app.result_n == sizeof STATUS_RSP);
     CHECK(memcmp(right.app.result, STATUS_RSP, sizeof STATUS_RSP) == 0);
     CHECK(sample1_telem(telem, 1U, 3U, 400U) == sizeof telem);
-    CHECK(dmp_endpoint_submit_telem(&left.endpoint, 1U, span(telem, sizeof telem), now) == DMP_OK);
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 1U, false, span(telem, sizeof telem), (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) == DMP_OK);
     CHECK(pump(now, 4) == 0);
     CHECK(right.app.live_index == 3U);
     CHECK(right.app.live_value == 400U);
     CHECK(sample1_telem(telem, 1U, 2U, 1U) == sizeof telem);
-    CHECK(dmp_endpoint_submit_telem(&left.endpoint, 1U, span(telem, sizeof telem), now) == DMP_OK);
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 1U, false, span(telem, sizeof telem), (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) == DMP_OK);
     CHECK(pump(now, 4) == 0);
     CHECK(right.app.rollbacks == 1);
     CHECK(right.app.live_index == 3U);
     CHECK(right.app.live_value == 400U);
     CHECK(sample1_telem(telem, 99U, 1U, 5U) == sizeof telem);
-    CHECK(dmp_endpoint_submit_telem(&left.endpoint, 1U, span(telem, sizeof telem), now) == DMP_OK);
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 1U, false, span(telem, sizeof telem), (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) == DMP_OK);
     CHECK(pump(now, 4) == 0);
     CHECK(right.app.violations == 1);
     CHECK(right.app.live_index == 3U);
@@ -1367,7 +1447,7 @@ static int test_packet_endpoint(void)
                             FRAME_CAP, 16U, DMP_OK) == 0);
     CHECK(left.endpoint.peers[0].sync_pending == 0U);
     CHECK(sample1_telem(telem, 1U, 2U, 300U) == sizeof telem);
-    CHECK(dmp_endpoint_submit_telem(&left.endpoint, 1U, span(telem, sizeof telem), now) == DMP_OK);
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 1U, false, span(telem, sizeof telem), (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) == DMP_OK);
     CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK);
     CHECK(left.wire.n == 1);
     CHECK(left.wire.q[0].len > 0U);
@@ -1393,16 +1473,21 @@ static int test_packet_endpoint(void)
                           span(left.wire.q[0].frame, left.wire.q[0].len), now) == DMP_UNSUPPORTED);
     left.wire.delay = 1;
     CHECK(sample1_telem(replacement, 4U, 5U, 600U) == sizeof replacement);
-    CHECK(dmp_endpoint_submit_telem(&left.endpoint, 1U, span(telem, sizeof telem), now) == DMP_OK);
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 1U, false, span(telem, sizeof telem), (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) == DMP_OK);
     CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK);
     CHECK(left.wire.pending == 1);
-    CHECK(left.wire.borrowed_frame == left.telemetry_frame);
+    CHECK(left.wire.borrowed_frame == left.fragment_frame);
     CHECK(left.wire.borrowed_len <= sizeof borrowed_snapshot);
     memcpy(borrowed_snapshot, left.wire.borrowed_frame, left.wire.borrowed_len);
-    CHECK(dmp_endpoint_submit_telem(&left.endpoint, 1U,
-                                    span(replacement, sizeof replacement), now) == DMP_OK);
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 1U, false,
+                                   span(replacement, sizeof replacement), (dmp_bytes){0}, now,
+                                   &(dmp_reliability_handle){0}) == DMP_BUSY);
     CHECK(memcmp(borrowed_snapshot, left.wire.borrowed_frame, left.wire.borrowed_len) == 0);
+    CHECK(left.wire.n == 2);
     wire_finish(&left.wire, DMP_TX_TRANSMITTED);
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 1U, false,
+                                   span(replacement, sizeof replacement), (dmp_bytes){0}, now,
+                                   &(dmp_reliability_handle){0}) == DMP_OK);
     CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK);
     CHECK(left.wire.n == 3);
     CHECK(left.wire.q[2].len > 0U);
@@ -1434,7 +1519,7 @@ static int test_single_frame_profile(void)
     CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK);
     CHECK(dmp_endpoint_poll(&right.endpoint, now) == DMP_OK);
     CHECK(sample1_telem(telem, 1U, 2U, 300U) == sizeof telem);
-    CHECK(dmp_endpoint_submit_telem(&left.endpoint, 1U, span(telem, sizeof telem), now) == DMP_OK);
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 1U, false, span(telem, sizeof telem), (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) == DMP_OK);
     CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK);
     CHECK(left.wire.n == 1);
     CHECK(dmp_endpoint_rx_packet(&right.endpoint,
@@ -1462,7 +1547,7 @@ static int test_fragment(void)
     CHECK(sync_stream_r_pair(now) == 0);
     pattern(body, sizeof body, 0x40U);
     left.wire.duplicate_next = 1;
-    CHECK(dmp_endpoint_submit_fragmented(&left.endpoint, 2U, span(body, sizeof body), now) ==
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 2U, false, span(body, sizeof body), (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) ==
           DMP_OK);
     CHECK(pump(now, 8) == 0);
     CHECK(left.wire.submits == 5);
@@ -1470,6 +1555,91 @@ static int test_fragment(void)
     CHECK(right.app.assembled == 1);
     CHECK(right.app.body_n == sizeof body);
     CHECK(memcmp(right.app.body, body, sizeof body) == 0);
+    return 0;
+}
+
+static int test_data_modes(void)
+{
+    const dmp_time_ms now = 1000U;
+    uint8_t body[BODY];
+    dmp_reliability_handle transfer;
+    CHECK(boot(&left, 1, now) == 0);
+    CHECK(boot(&right, 0, now) == 0);
+    CHECK(sync_stream_r_pair(now) == 0);
+    CHECK(dmp_endpoint_submit_data(&right.endpoint, 1U, false, span(TELEM_CANON, sizeof TELEM_CANON),
+                                   (dmp_bytes){0}, now, &transfer) == DMP_AUTHENTICATION_FAILURE);
+    pattern(body, sizeof body, 0x33U);
+    for (int index = 0; index < 4; index++) {
+        bool acknowledged = (index & 1) != 0;
+        size_t size = index < 2 ? 12U : sizeof body;
+        CHECK(dmp_endpoint_submit_data(&left.endpoint, 2U, acknowledged, span(body, size),
+                                       (dmp_bytes){0}, now + (dmp_time_ms)index, &transfer) == DMP_OK);
+        CHECK(pump(now + (dmp_time_ms)index, 16) == 0);
+        CHECK(right.app.assembled == index + 1 && right.app.body_n == size);
+        CHECK(memcmp(right.app.body, body, size) == 0);
+        CHECK(left.app.data_releases == index + 1);
+        CHECK(left.app.data_receipts == (index + 1) / 2);
+        CHECK(left.app.data_outcome == DMP_DATA_LOCAL_COMPLETE);
+    }
+    return 0;
+}
+
+static int test_data_local_lifetime(void)
+{
+    const dmp_time_ms now = 1000U;
+    uint8_t body[BODY] = {0};
+    dmp_reliability_handle transfer;
+    CHECK(boot(&left, 1, now) == 0);
+    CHECK(boot(&right, 0, now) == 0);
+    CHECK(sync_stream_r_pair(now) == 0);
+
+    left.wire.always_busy = 1;
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 2U, false, span(body, 1U),
+                                   (dmp_bytes){0}, now, &transfer) == DMP_OK);
+    CHECK(pump(now, 8) == 0 && left.wire.submits == 1 && left.app.data_releases == 0);
+    CHECK(pump(now + 1U, 8) == 0 && left.wire.submits == 2 && left.app.data_releases == 1);
+    CHECK(left.app.data_outcome == DMP_DATA_LOCAL_UNSENT && right.app.assembled == 0);
+
+    left.wire.always_busy = 0;
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 2U, false, span(body, sizeof body),
+                                   (dmp_bytes){0}, now + 10U, &transfer) == DMP_OK);
+    CHECK(pump(now + 10U, 1) == 0 && left.wire.submits == 3);
+    left.wire.fail_unsent = 2;
+    CHECK(pump(now + 11U, 4) == 0 && left.wire.submits == 4);
+    CHECK(pump(now + 12U, 4) == 0 && left.wire.submits == 5);
+    CHECK(left.app.data_releases == 2 && left.app.data_outcome == DMP_DATA_LOCAL_UNCERTAIN);
+    CHECK(right.app.assembled == 0);
+
+    left.wire.delay = 1;
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 2U, false, span(body, 1U),
+                                   (dmp_bytes){0}, now + 20U, &transfer) == DMP_OK);
+    CHECK(pump(now + 20U, 1) == 0 && left.wire.pending);
+    CHECK(pump(now + 1108U, 3) == 0 && left.wire.cancels == 1);
+    CHECK(left.app.data_releases == 2 && !dmp_endpoint_best_effort_available(&left.endpoint, transfer.peer));
+    wire_finish(&left.wire, DMP_TX_TRANSMITTED);
+    CHECK(left.app.data_releases == 3 && left.app.data_outcome == DMP_DATA_LOCAL_COMPLETE);
+    CHECK(dmp_endpoint_best_effort_available(&left.endpoint, transfer.peer));
+    CHECK(pump(now + 1109U, 1) == 0 && left.app.data_credits > 0);
+
+    /* A queued reliable REQ can block DATA without ever entering the adapter. */
+    {
+        const dmp_time_ms queued_at = now + 1110U;
+        const dmp_time_ms expires_at = queued_at + left.endpoint.profile.queue_ms;
+        const int credits_seen = left.app.data_credits;
+        const int submissions = left.wire.submits;
+        const int deliveries = right.app.assembled;
+
+        left.wire.delay = 0;
+        CHECK(dmp_endpoint_submit_req(&left.endpoint, 2U, span(body, 1U), queued_at,
+                                      &transfer) == DMP_OK);
+        CHECK(dmp_endpoint_submit_data(&left.endpoint, 2U, true, span(body, 1U),
+                                       (dmp_bytes){0}, queued_at, &transfer) == DMP_BUSY);
+        CHECK(pump(expires_at, 1) == 0 && left.wire.submits == submissions);
+        CHECK(left.app.data_credits == credits_seen + 1);
+        CHECK(dmp_endpoint_submit_data(&left.endpoint, 2U, true, span(body, 1U),
+                                       (dmp_bytes){0}, expires_at, &transfer) == DMP_OK);
+        CHECK(pump(expires_at, 8) == 0 && right.app.assembled == deliveries + 1);
+    }
     return 0;
 }
 
@@ -1598,11 +1768,13 @@ static int test_quota(void)
     CHECK(sync_stream_r_pair(now) == 0);
     pattern(first, sizeof first, 0x40U);
     left.wire.delay = 1;
-    CHECK(dmp_endpoint_submit_fragmented(&left.endpoint, 2U, span(first, sizeof first), now) ==
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 2U, false, span(first, sizeof first), (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) ==
           DMP_OK);
     CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK);
-    CHECK(dmp_endpoint_submit_fragmented(&left.endpoint, 2U, span(first, sizeof first), now) ==
-          DMP_QUOTA_EXHAUSTED);
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 2U, false, span(first, sizeof first), (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) ==
+          DMP_BUSY);
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 1U, false, span(TELEM_CANON, sizeof TELEM_CANON),
+                                   (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) == DMP_BUSY);
     CHECK(right.app.assembled == 0);
     CHECK(right.app.accepts == 0);
     CHECK(right.app.results == 0);
@@ -1611,7 +1783,12 @@ static int test_quota(void)
     wire_finish(&left.wire, DMP_TX_TRANSMITTED);
     left.wire.n = 0;
     left.wire.drop_remaining = 8;
-    CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK);
+    for (i = 0; i < 4; i++) {
+        CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK);
+    }
+    CHECK(left.app.data_releases == 1 && left.app.data_outcome == DMP_DATA_LOCAL_COMPLETE);
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 1U, false, span(TELEM_CANON, sizeof TELEM_CANON),
+                                   (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) == DMP_OK);
 
     CHECK(boot(&left, 1, now) == 0);
     CHECK(boot(&right, 0, now) == 0);
@@ -1620,7 +1797,7 @@ static int test_quota(void)
     pattern(second, sizeof second, 0x80U);
     left.app.value = 300U;
     sentinel = left.app.value;
-    CHECK(dmp_endpoint_submit_fragmented(&left.endpoint, 2U, span(first, sizeof first), now) ==
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 2U, false, span(first, sizeof first), (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) ==
           DMP_OK);
     CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK);
     for (i = 1; i < 5; i++) {
@@ -1632,7 +1809,7 @@ static int test_quota(void)
     left.wire.n = 4;
     CHECK(deliver(&left, &right, now, -1) == 0);
     CHECK(right.app.assembled == 0);
-    CHECK(dmp_endpoint_submit_fragmented(&left.endpoint, 2U, span(second, sizeof second), now) ==
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 2U, false, span(second, sizeof second), (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) ==
           DMP_OK);
     CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK);
     rc = deliver(&left, &right, now, 1);
@@ -1697,7 +1874,7 @@ static int test_fragment_replay(void)
     CHECK(boot(&right, 0, now) == 0);
     CHECK(sync_stream_r_pair(now) == 0);
     pattern(body, sizeof body, 0x40U);
-    CHECK(dmp_endpoint_submit_fragmented(&left.endpoint, 2U, span(body, sizeof body), now) ==
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 2U, false, span(body, sizeof body), (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) ==
           DMP_OK);
     CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK);
     for (i = 1; i < 5; i++) {
@@ -1826,7 +2003,7 @@ static int test_fragment_tlv(void)
     CHECK(boot(&right, 0, now) == 0);
     CHECK(sync_stream_r_pair(now) == 0);
     pattern(body, sizeof body, 0x40U);
-    CHECK(dmp_endpoint_submit_fragmented(&left.endpoint, 2U, span(body, sizeof body), now) ==
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 2U, false, span(body, sizeof body), (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) ==
           DMP_OK);
     CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK);
     for (i = 1; i < 5; i++) {
@@ -1893,7 +2070,7 @@ static int test_sample_no_sample(void)
     left.app.index = 4U;
     left.app.value = 50U;
     CHECK(sample1_telem(telem, 1U, 4U, 50U) == sizeof telem);
-    CHECK(dmp_endpoint_submit_telem(&left.endpoint, 1U, span(telem, sizeof telem), now) == DMP_OK);
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 1U, false, span(telem, sizeof telem), (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) == DMP_OK);
     CHECK(pump(now, 4) == 0);
     CHECK(right.app.discarded >= 1);
     CHECK(right.app.synchronized == 0);
@@ -2102,7 +2279,7 @@ static int test_sample_new_epoch(void)
     CHECK(right.app.cache_epoch == 4U);
     CHECK(right.app.cache_index == 1U);
     CHECK(sample1_telem(telem, 9U, 100U, 3U) == sizeof telem);
-    CHECK(dmp_endpoint_submit_telem(&left.endpoint, 1U, span(telem, sizeof telem), now) == DMP_OK);
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 1U, false, span(telem, sizeof telem), (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) == DMP_OK);
     CHECK(pump(now, 4) == 0);
     CHECK(right.app.violations == 1);
     CHECK(right.app.epoch == 4U);
@@ -2230,6 +2407,12 @@ int main(int argc, char **argv)
     if (strcmp(name, "fragment") == 0 || strcmp(name, "all") == 0) {
         failed |= test_fragment();
     }
+    if (strcmp(name, "data_modes") == 0 || strcmp(name, "all") == 0) {
+        failed |= test_data_modes();
+    }
+    if (strcmp(name, "data_local_lifetime") == 0 || strcmp(name, "all") == 0) {
+        failed |= test_data_local_lifetime();
+    }
     if (strcmp(name, "fragment_replay") == 0 || strcmp(name, "all") == 0) {
         failed |= test_fragment_replay();
     }
@@ -2293,6 +2476,7 @@ int main(int argc, char **argv)
         strcmp(name, "stream_timeout_profile") != 0 &&
         strcmp(name, "sample_snapshot") != 0 &&
         strcmp(name, "fragment") != 0 && strcmp(name, "fragment_replay") != 0 &&
+        strcmp(name, "data_modes") != 0 && strcmp(name, "data_local_lifetime") != 0 &&
         strcmp(name, "fragment_tlv") != 0 && strcmp(name, "retry") != 0 &&
         strcmp(name, "result_loss") != 0 && strcmp(name, "receipt_loss") != 0 &&
         strcmp(name, "duplicate") != 0 && strcmp(name, "quota") != 0 &&

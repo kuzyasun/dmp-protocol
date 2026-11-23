@@ -15,10 +15,10 @@
 #include <string.h>
 
 #define NN_EPOCH UINT64_C(2004215583997381744)
-#define NN_EPOCH_I UINT64_C(6442202121705392167)
-#define NN_EPOCH_R UINT64_C(3481561963320986040)
-#define XX_EPOCH_I UINT64_C(11971125099004572873)
-#define XX_EPOCH_R UINT64_C(9004809941332091401)
+#define NN_EPOCH_I UINT64_C(2586278646754815209)
+#define NN_EPOCH_R UINT64_C(16568967761612805122)
+#define XX_EPOCH_I UINT64_C(3512121488261407330)
+#define XX_EPOCH_R UINT64_C(11960773877518809514)
 #define ALT_EPOCH UINT64_C(1020278737886735521)
 #define LOCAL_NS 1u
 #define ID_INIT 0x0au
@@ -28,28 +28,28 @@
 #define CID_RESP 9u
 
 static const char NN_FLIGHT1[] =
-    "02010101000102030405060708090a0b0c0d0e0f010000000a00000014000000"
-    "df42593c1cabfab5251e74de44cb595ef0c211deda7587aeed1e7b26bdb4ff4b"
-    "05000000070000008f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1a"
-    "d1ba6f3e2138285f2ab95cd894675cb1590e17e4d2a86f8a";
+    "02010101000102030405060708090a0b0c0d0e0f010000000a000000140000"
+    "009549be2e7f372d6db7fbdaa641e31db3277b5004740c468d4a72ec48f0ab"
+    "0f6605000000070000008f40c5adb68f25624ae5b214ea767a6ec94d829d3d"
+    "7b5e1ad1ba6f3e2138285f452dc0808494760f80757966aa6ec38b";
 static const char NN_FLIGHT2[] =
-    "0202000102030405060708090a0b0c0d0e0f358072d6365880d1aeea329adf91"
-    "21383851ed21a28e3b75e965d0d2cd166254965c251814634d625053c10f14b3"
-    "e8fa2b93ef39";
+    "0202000102030405060708090a0b0c0d0e0f358072d6365880d1aeea329adf"
+    "9121383851ed21a28e3b75e965d0d2cd166254965c2518bcb21de3ab741016"
+    "f549feac21e43e4d";
 static const char XX_FLIGHT1[] =
-    "02020101000102030405060708090a0b0c0d0e0f010000000a00000014000000"
-    "df42593c1cabfab5251e74de44cb595ef0c211deda7587aeed1e7b26bdb4ff4b"
-    "00000000070000008f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1a"
-    "d1ba6f3e2138285f";
+    "02020101000102030405060708090a0b0c0d0e0f010000000a000000140000"
+    "009549be2e7f372d6db7fbdaa641e31db3277b5004740c468d4a72ec48f0ab"
+    "0f6600000000070000008f40c5adb68f25624ae5b214ea767a6ec94d829d3d"
+    "7b5e1ad1ba6f3e2138285f";
 static const char XX_FLIGHT2[] =
-    "0202000102030405060708090a0b0c0d0e0f358072d6365880d1aeea329adf91"
-    "21383851ed21a28e3b75e965d0d2cd166254194805c1faf1b0084c97c48513bf"
-    "83749ae8e43c86936840a11304825a8853b87ced1742148a90085517645a938e"
-    "20d8766eab2a319180a0f56f4b2e034f3d76d0b39a4d";
+    "0202000102030405060708090a0b0c0d0e0f358072d6365880d1aeea329adf"
+    "9121383851ed21a28e3b75e965d0d2cd166254194805c1faf1b0084c97c485"
+    "13bf83749ae8e43c86936840a11304825a8853b800f10a5a58143b1a86650a"
+    "e18dddeb0f766eab2a8de856cbba841f2d886b428986d74c2e";
 static const char XX_FLIGHT3[] =
-    "0203000102030405060708090a0b0c0d0e0f665441cb3e69fb9a0ce0a22435e2"
-    "03ae55d8cf04458b94663c3f76b7c1008148608209ba8e14e3469c0ea4d701e3"
-    "49301b100709ffbe3707816bfd6bb9dc0469";
+    "0203000102030405060708090a0b0c0d0e0f665441cb3e69fb9a0ce0a22435"
+    "e203ae55d8cf04458b94663c3f76b7c1008148332843a0703e911f74a35f30"
+    "732db1641ad9ef6360f81caea76a4ad8e2918946";
 
 static int g_failures;
 
@@ -2880,7 +2880,7 @@ static int copy_protected(const dmp_hs *hs, uint32_t index, uint8_t *out, size_t
 static int test_finish_ready(dmp_hs_admission *init_owner, dmp_hs_admission *resp_owner)
 {
     const noise_fixture_probe_fixture_t *fixture = find_fixture("nnpsk0");
-    const noise_fixture_probe_packet_t *telemetry;
+    const noise_fixture_probe_packet_t *best_effort;
     session env;
     port_ctx port;
     uint8_t finish[64];
@@ -2897,7 +2897,7 @@ static int test_finish_ready(dmp_hs_admission *init_owner, dmp_hs_admission *res
     uint32_t writes;
     int passed = 0;
 
-    if (fixture == NULL || (telemetry = find_packet(fixture, "telemetry")) == NULL ||
+    if (fixture == NULL || (best_effort = find_packet(fixture, "data_best_effort")) == NULL ||
         !make_pair_with_owners(&env, &port, fixture, NULL, 0, NULL, 0, 0, tune_confirm,
                                init_owner, resp_owner)) {
         return 0;
@@ -2947,26 +2947,33 @@ static int test_finish_ready(dmp_hs_admission *init_owner, dmp_hs_admission *res
     }
     if (dmp_hs_emit_application(env.responder, 0U, (const uint8_t *)"hi", 2U) != DMP_HS_OK ||
         !copy_protected(env.responder, 0U, app, sizeof(app), &app_len) ||
-        offer_frame(env.initiator, app, app_len, ID_RESP, ID_INIT, NN_EPOCH_R) != DMP_HS_OK ||
-        dmp_hs_send_application(env.initiator, index) != DMP_HS_OK) {
-        fprintf(stderr, "responder application did not prove readiness\n");
+        offer_frame(env.initiator, app, app_len, ID_RESP, ID_INIT, NN_EPOCH_R) != DMP_HS_DROPPED ||
+        !dmp_hs_awaiting_ready(env.initiator, index)) {
+        fprintf(stderr, "direct handshake offer bypassed application preflight\n");
         goto done;
     }
-#if DMP_ENABLE_TEST_APIS
     {
+        const dmp_hs_protected incoming = {
+            .frame = app, .frame_len = app_len, .origin_id = ID_RESP,
+            .destination_id = ID_INIT, .namespace_id = LOCAL_NS, .context_epoch = NN_EPOCH_R
+        };
+        dmp_frame_view view;
         uint8_t accepted[8];
         size_t accepted_len = 0U;
-        if (!dmp_hs_copy_accepted(env.initiator, index, accepted, sizeof accepted, &accepted_len) ||
-            accepted_len != 2U || memcmp(accepted, "hi", 2U) != 0) {
-            fprintf(stderr, "responder application capture did not match the payload\n");
+        if (dmp_hs_open_logical(env.initiator, index, &incoming, accepted, sizeof accepted,
+                               &accepted_len, &view) != DMP_HS_OK ||
+            view.fields.type != DMP_TYPE_DATA || view.fields.seq == 0U ||
+            accepted_len != 2U || memcmp(accepted, "hi", 2U) != 0 ||
+            dmp_hs_accept_implicit_ready(env.initiator, index) != DMP_HS_OK ||
+            dmp_hs_send_application(env.initiator, index) != DMP_HS_OK) {
+            fprintf(stderr, "eligible authenticated application did not prove readiness\n");
             goto done;
         }
     }
-#endif
     if (offer_frame(env.initiator, ready, ready_len, ID_RESP, ID_INIT, NN_EPOCH_R) != DMP_HS_OK ||
         dmp_hs_emit_application(env.initiator, index, (const uint8_t *)"\xaa\xbb", 2U) != DMP_HS_OK ||
         !copy_protected(env.initiator, index, app, sizeof(app), &app_len) ||
-        !bytes_match("telemetry", app, app_len, telemetry->frame.data, telemetry->frame.size)) {
+        !bytes_match("best-effort DATA", app, app_len, best_effort->frame.data, best_effort->frame.size)) {
         fprintf(stderr, "post-activation traffic did not match the published frame\n");
         goto done;
     }

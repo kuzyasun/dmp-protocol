@@ -239,39 +239,81 @@ static dmp_sample1_port_result queue_read_result(void *user,
     return DMP_SAMPLE1_PORT_FAILED;
 }
 
-static dmp_sample1_port_result publish_telem(void *user,
-                                             dmp_sample1_principal principal,
-                                             uint64_t sample_epoch,
-                                             uint32_t sample_index,
-                                             const uint8_t payload[DMP_SAMPLE1_TELEM_BYTES])
+static void schedule_flush(dmp_sample1_endpoint *sample)
 {
-    dmp_sample1_endpoint *sample = user;
-    uint32_t i;
-    if (principal.namespace_id != sample->endpoint->profile.namespace_id ||
-        principal.origin_id != sample->endpoint->mem.context.local.origin_id ||
-        sample_epoch != sample->owner.epoch || payload == NULL) {
-        return DMP_SAMPLE1_PORT_FAILED;
+    if (sample->hooks.schedule_flush != NULL) {
+        sample->hooks.schedule_flush(sample->hooks.user);
     }
-    if (sample->hooks.publish_telem(sample->hooks.user, principal, sample_epoch,
-                                    sample_index, payload) != DMP_SAMPLE1_PORT_ACCEPTED) {
-        return DMP_SAMPLE1_PORT_FAILED;
+}
+
+static void record_release(dmp_sample1_endpoint *sample, const dmp_endpoint_notice *notice)
+{
+    dmp_sample1_peer_epoch *record;
+
+    if (notice->service_id != 1U || notice->peer.slot >= sample->endpoint->profile.peers ||
+        notice->request.generation == 0U ||
+        !dmp_peer_handle_equal(notice->peer, notice->request.peer)) {
+        return;
+    }
+    record = &sample->peers[notice->peer.slot];
+    if (record->live == 0U || !dmp_peer_handle_equal(record->peer, notice->peer) ||
+        !dmp_identity_handle_equal(record->active_association, notice->association) ||
+        record->publication_slot != notice->request.slot ||
+        record->publication_generation != notice->request.generation ||
+        record->release_pending != 0U) {
+        return;
+    }
+    /* The endpoint owner serializes this mailbox with activation and flush.
+     * One transfer per record guarantees space for its terminal outcome. */
+    record->release_unsent = notice->data_local_outcome == DMP_DATA_LOCAL_UNSENT;
+    record->release_pending = 1U;
+    schedule_flush(sample);
+}
+
+static void flush_publications(dmp_sample1_endpoint *sample, dmp_time_ms now)
+{
+    uint8_t payload[DMP_SAMPLE1_TELEM_BYTES];
+    dmp_bytes bytes = {payload, sizeof payload};
+    uint64_t epoch = sample->owner.epoch;
+    uint32_t index = sample->owner.sample_index;
+    bool encoded = false;
+    uint32_t i;
+
+    if (!sample->owner.active || sample->owner.stopped || !sample->owner.have_sample) {
+        return;
     }
     for (i = 0U; i < sample->endpoint->profile.peers; i++) {
-        const dmp_sample1_peer_epoch *record = &sample->peers[i];
-        dmp_status status;
-        dmp_bytes bytes;
-        if (record->live == 0U || record->active_epoch != sample_epoch) {
+        dmp_sample1_peer_epoch *record = &sample->peers[i];
+        dmp_identity_handle association;
+        dmp_reliability_handle publication;
+
+        if (record->live == 0U || record->active_epoch != epoch) {
             continue;
         }
-        bytes.data = payload;
-        bytes.size = DMP_SAMPLE1_TELEM_BYTES;
-        status = dmp_endpoint_submit_telem_to(sample->endpoint, record->peer, 1U,
-                                              bytes, sample->owner.now);
-        if (status != DMP_OK) {
-            return from_endpoint(status);
+        if (record->release_pending != 0U) {
+            record->publication_generation = 0U;
+            record->release_pending = 0U;
+            record->retry_unsent = record->release_unsent;
+        }
+        if (record->publication_generation != 0U ||
+            (record->last_admitted_index == index && record->retry_unsent == 0U) ||
+            !dmp_endpoint_best_effort_available(sample->endpoint, record->peer) ||
+            dmp_endpoint_peer_association(sample->endpoint, record->peer, &association) != DMP_OK ||
+            !dmp_identity_handle_equal(record->active_association, association)) {
+            continue;
+        }
+        if (!encoded) {
+            dmp_sample1_encode_sample(payload, epoch, index, sample->owner.sample_value);
+            encoded = true;
+        }
+        if (dmp_endpoint_submit_data_to(sample->endpoint, record->peer, 1U, false, bytes,
+                                       (dmp_bytes){0}, now, &publication) == DMP_OK) {
+            record->publication_generation = publication.generation;
+            record->publication_slot = publication.slot;
+            record->last_admitted_index = index;
+            record->retry_unsent = 0U;
         }
     }
-    return DMP_SAMPLE1_PORT_ACCEPTED;
 }
 
 dmp_sample1_owner_result dmp_sample1_endpoint_init(
@@ -308,7 +350,7 @@ dmp_sample1_owner_result dmp_sample1_endpoint_init_with_storage(
         (uint64_t)endpoint->profile.peers * endpoint->profile.operations_per_service >
             SIZE_MAX ||
         hooks->try_enter == NULL || hooks->leave == NULL || hooks->reserve_next == NULL ||
-        hooks->publish_telem == NULL || peer_storage == NULL ||
+        peer_storage == NULL ||
         peer_capacity < endpoint->profile.peers ||
         peer_capacity > SIZE_MAX / sizeof(*peer_storage) ||
         result_storage == NULL || result_capacity == 0U ||
@@ -341,7 +383,6 @@ dmp_sample1_owner_result dmp_sample1_endpoint_init_with_storage(
     ports.activate_epoch = activate_epoch;
     ports.activate_association = activate_association;
     ports.queue_read_result = queue_read_result;
-    ports.publish_telem = publish_telem;
     if (dmp_sample1_epoch_owner_init(&sample->owner, principal, &ports) !=
         DMP_SAMPLE1_OWNER_OK) {
         return DMP_SAMPLE1_OWNER_INVALID;
@@ -359,16 +400,13 @@ dmp_sample1_owner_result dmp_sample1_endpoint_begin_epoch(dmp_sample1_endpoint *
     return dmp_sample1_epoch_owner_begin_epoch(&sample->owner, now);
 }
 
-dmp_sample1_owner_result dmp_sample1_endpoint_activate_peer(
+static dmp_sample1_owner_result activate_peer_locked(
     dmp_sample1_endpoint *sample, dmp_peer_handle peer)
 {
     dmp_identity_handle association;
     dmp_sample1_peer_epoch *record;
-    dmp_sample1_peer_epoch previous;
     dmp_status status;
-    if (sample == NULL || sample->initialized == 0U) {
-        return DMP_SAMPLE1_OWNER_INVALID;
-    }
+
     if (!sample->owner.active || sample->owner.stopped) {
         return sample->owner.stopped ? DMP_SAMPLE1_OWNER_STOPPED : DMP_SAMPLE1_OWNER_NOT_READY;
     }
@@ -385,7 +423,6 @@ dmp_sample1_owner_result dmp_sample1_endpoint_activate_peer(
                                           sample->owner.principal.origin_id) != DMP_OK) {
         return DMP_SAMPLE1_OWNER_NOT_READY;
     }
-    previous = *record;
     if (record->live != 0U && dmp_peer_handle_equal(record->peer, peer) &&
         !dmp_identity_handle_equal(record->active_association, association)) {
         if (record->draining_epoch != 0U) {
@@ -399,27 +436,53 @@ dmp_sample1_owner_result dmp_sample1_endpoint_activate_peer(
         }
         record->draining_association = record->active_association;
         record->draining_epoch = record->active_epoch;
+        record->publication_generation = 0U;
+        record->last_admitted_index = 0U;
+        record->release_pending = 0U;
+        record->retry_unsent = 0U;
     }
     record->peer = peer;
     record->active_association = association;
     record->active_epoch = sample->owner.epoch;
     record->live = 1U;
-    {
-        dmp_sample1_owner_result result =
-            dmp_sample1_epoch_owner_activate_association(&sample->owner, association);
-        if (result != DMP_SAMPLE1_OWNER_OK) {
-            *record = previous;
-        }
-        return result;
+    return DMP_SAMPLE1_OWNER_OK;
+}
+
+dmp_sample1_owner_result dmp_sample1_endpoint_activate_peer(
+    dmp_sample1_endpoint *sample, dmp_peer_handle peer)
+{
+    dmp_sample1_owner_result result;
+
+    if (sample == NULL || sample->initialized == 0U) {
+        return DMP_SAMPLE1_OWNER_INVALID;
     }
+    if (!sample->hooks.try_enter(sample->hooks.user)) {
+        return DMP_SAMPLE1_OWNER_BUSY;
+    }
+    result = activate_peer_locked(sample, peer);
+    sample->hooks.leave(sample->hooks.user);
+    if (result == DMP_SAMPLE1_OWNER_OK) {
+        schedule_flush(sample);
+    }
+    return result;
 }
 
 dmp_sample1_owner_result dmp_sample1_endpoint_handle_notice(
     dmp_sample1_endpoint *sample, const dmp_endpoint_notice *notice, dmp_time_ms now)
 {
     dmp_sample1_port_result queued;
+    dmp_sample1_owner_result result;
+
     if (sample == NULL || sample->initialized == 0U || notice == NULL) {
         return DMP_SAMPLE1_OWNER_INVALID;
+    }
+    if (notice->event == DMP_ENDPOINT_DATA_RELEASED) {
+        record_release(sample, notice);
+        return DMP_SAMPLE1_OWNER_OK;
+    }
+    if (notice->event == DMP_ENDPOINT_DATA_CREDIT) {
+        schedule_flush(sample);
+        return DMP_SAMPLE1_OWNER_OK;
     }
     if (notice->event != DMP_ENDPOINT_REQUEST || notice->service_id != 1U ||
         notice->payload.data == NULL || notice->payload.size != 1U ||
@@ -442,6 +505,7 @@ dmp_sample1_owner_result dmp_sample1_endpoint_handle_notice(
                                    notice->source, 0U, payload, sizeof payload);
         sample->hooks.leave(sample->hooks.user);
         if (queued == DMP_SAMPLE1_PORT_ACCEPTED) {
+            schedule_flush(sample);
             return DMP_SAMPLE1_OWNER_OK;
         }
         return queued == DMP_SAMPLE1_PORT_FAILED ? DMP_SAMPLE1_OWNER_BUSY
@@ -450,8 +514,12 @@ dmp_sample1_owner_result dmp_sample1_endpoint_handle_notice(
     if (notice->payload.data[0] != DMP_SAMPLE1_READ_OPCODE) {
         return DMP_SAMPLE1_OWNER_NOT_READY;
     }
-    return dmp_sample1_epoch_owner_accept_read(&sample->owner, notice->association,
-                                               notice->request, notice->source, now);
+    result = dmp_sample1_epoch_owner_accept_read(&sample->owner, notice->association,
+                                                notice->request, notice->source, now);
+    if (result == DMP_SAMPLE1_OWNER_OK) {
+        schedule_flush(sample);
+    }
+    return result;
 }
 
 dmp_sample1_owner_result dmp_sample1_endpoint_flush(dmp_sample1_endpoint *sample,
@@ -513,6 +581,7 @@ dmp_sample1_owner_result dmp_sample1_endpoint_flush(dmp_sample1_endpoint *sample
             result = DMP_SAMPLE1_OWNER_NOT_READY;
         }
     }
+    flush_publications(sample, now);
     sample->hooks.leave(sample->hooks.user);
     return result;
 }
@@ -520,8 +589,22 @@ dmp_sample1_owner_result dmp_sample1_endpoint_flush(dmp_sample1_endpoint *sample
 dmp_sample1_owner_result dmp_sample1_endpoint_publish(
     dmp_sample1_endpoint *sample, uint32_t value, dmp_time_ms now)
 {
+    dmp_sample1_owner_result result;
+
     if (sample == NULL || sample->initialized == 0U) {
         return DMP_SAMPLE1_OWNER_INVALID;
     }
-    return dmp_sample1_epoch_owner_publish(&sample->owner, value, now);
+    result = dmp_sample1_epoch_owner_publish(&sample->owner, value, now);
+    if (result == DMP_SAMPLE1_OWNER_OK) {
+        schedule_flush(sample);
+    }
+    return result;
+}
+
+bool dmp_sample1_validate_data(void *user, uint32_t service_id,
+                              dmp_message_key source, dmp_bytes plaintext)
+{
+    (void)user;
+    (void)source;
+    return service_id == 1U && plaintext.data != NULL && plaintext.size == DMP_SAMPLE1_TELEM_BYTES;
 }

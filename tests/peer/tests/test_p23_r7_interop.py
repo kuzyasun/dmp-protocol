@@ -41,7 +41,7 @@ class TestP23R7CrossEndpointInterop(unittest.TestCase):
         digest = hashlib.sha256(manifest_bytes).digest()
         self.assertEqual(
             digest.hex(),
-            "0ab102c8b13b99b506539a78a87bf5f0c4f54d9c3e7c04dfd59235a177957ae3",
+            "0366bf0c1de813b9cad3bedff5b2d074d16ba62c897b3e481dd1fdaf3abaa698",
         )
         manifest = json.loads(manifest_bytes)
         self.assertEqual(manifest["limits"]["assemblies_per_peer"], 2)
@@ -251,18 +251,18 @@ class TestP23R7CrossEndpointInterop(unittest.TestCase):
         c_endpoint, peer, relays, clock = self.harness._open_pair(radio._RADIO, 0xDD)
         self.harness._activate(c_endpoint, peer, relays, clock)
         self.harness._grant_freshness(c_endpoint, peer, relays, clock)
-        payload = bytes(range(64))
+        payload = bytes(range(256))
         outgoing: list[object] = []
         sequence = peer._queue_data_transfer(2, payload, ack_req=True, out=outgoing)
         initial = [event for event in outgoing if isinstance(event, TxSubmit)]
-        self.assertEqual(len(initial), 2)
+        self.assertEqual(len(initial), peer.adapter_slots)
         transfer = peer.outgoing_data[(peer.association.h, sequence)]
         selective = transfer.selective_state
         self.assertEqual(selective.active_kind, "initial")
-        self.assertEqual(selective.frames_remaining, 2)
+        self.assertEqual(selective.frames_remaining, 8)
 
-        # One of the actual sender submissions arrives through the relays;
-        # the second remains pending in the Python adapter while the real C
+        # One of the actual sender submissions arrives through the relays.
+        # Leave the burst unsettled in the Python adapter while the real C
         # endpoint schedules delayed TYPE 8 feedback.
         self.harness._dispatch(
             c_endpoint, peer, relays, 10, [initial[0].bytes], clock
@@ -290,8 +290,8 @@ class TestP23R7CrossEndpointInterop(unittest.TestCase):
         first_feedback_events = deliver_status_without_settling_peer(status_wires[0])
         self.assertFalse(any(isinstance(event, TxSubmit) for event in first_feedback_events))
         self.assertEqual(selective.active_kind, "initial")
-        self.assertEqual(selective.frames_remaining, 2)
-        self.assertEqual(selective.pending_mask, 0x02)
+        self.assertEqual(selective.frames_remaining, 8)
+        self.assertEqual(selective.pending_mask, 0xFE)
         self.assertEqual(selective.status_count, 1)
 
         # Relay admitted replay duplicates are spaced beyond its cooldown.
@@ -302,23 +302,11 @@ class TestP23R7CrossEndpointInterop(unittest.TestCase):
             repeated = deliver_status_without_settling_peer(status_wires[0])
             self.assertFalse(any(isinstance(event, TxSubmit) for event in repeated))
             self.assertEqual(selective.status_count, 1)
-            self.assertEqual(selective.pending_mask, 0x02)
-            self.assertEqual(selective.frames_remaining, 2)
+            self.assertEqual(selective.pending_mask, 0xFE)
+            self.assertEqual(selective.frames_remaining, 8)
 
-        for handle, submission in list(peer.active_submissions.items()):
-            peer.handle(TxAdmit(
-                handle=handle,
-                generation=submission["generation"],
-                accepted=True,
-                reason=None,
-                at_ms=clock.next(),
-            ))
-            peer.handle(TxTerminal(
-                handle=handle,
-                generation=submission["generation"],
-                outcome="transmitted",
-                at_ms=clock.next(),
-            ))
+        now_settled = self.harness._peer_send(peer, outgoing, clock)
+        self.assertEqual(len(now_settled), 8)
         self.assertIsNone(selective.active_kind)
         repair_at = selective.started_at_ms + 4_352
         clock.now_ms = max(clock.now_ms, repair_at)
@@ -328,7 +316,7 @@ class TestP23R7CrossEndpointInterop(unittest.TestCase):
         self.assertEqual([
             radio.parse_frame(wire, max_frame=radio._MAX_CORE).fragment.index
             for wire in repairs
-        ], [1])
+        ], list(range(1, 8)))
         self.harness._dispatch(c_endpoint, peer, relays, 10, repairs, clock)
         self.assertEqual(c_endpoint.last_state.accepts, 0)
         self.assertEqual(c_endpoint.last_state.assembled, 1)
@@ -537,14 +525,18 @@ class TestP23R7CrossEndpointInterop(unittest.TestCase):
         # one tombstone while B's live assembly reserves the final record.
         _, assembly_a = self._peer_data_frames(peer, bytes([0xA1]) * 256, clock)
         first_a = self._deliver_peer_fragment(c_endpoint, relays, assembly_a[0], clock)
+        self.assertEqual(first_a.rx_status, 7)
         self.assertEqual(first_a.accepts, 0)
         assembly_ms = int(peer.manifest.values["timing"]["assembly_ms"])
         # Open B just before A's absolute assembly deadline so B remains live
         # after A expires. Renew S7 immediately before B to keep DATA authorized.
         clock.advance(assembly_ms - 200)
-        self.harness._grant_freshness(c_endpoint, peer, relays, clock)
+        # Keep the wire loss applied to A's scheduled retries. This scenario
+        # presents its chosen late fragment explicitly below.
+        self.harness._grant_freshness(c_endpoint, peer, relays, clock, drop_data_retries=True)
         _, assembly_b = self._peer_data_frames(peer, bytes([0xB2]) * 256, clock)
         first_b = self._deliver_peer_fragment(c_endpoint, relays, assembly_b[0], clock)
+        self.assertEqual(first_b.rx_status, 7)
         self.assertEqual(first_b.accepts, 0)
 
         # Expire A while B remains live. Its late slice must be fenced by the
@@ -553,16 +545,17 @@ class TestP23R7CrossEndpointInterop(unittest.TestCase):
         polled = c_endpoint.poll(clock.next())
         self.assertEqual(polled.status, 0)
         late_a = self._deliver_peer_fragment(c_endpoint, relays, assembly_a[1], clock)
-        self.assertNotEqual(late_a.status, 0)
+        self.assertIn(late_a.rx_status, (8, 10))
         self.assertEqual(late_a.assembled, 0)
+        self.assertFalse(late_a.frames)
 
         # C would need a third tombstone reservation. Reject it without
         # evicting B; completing B afterwards proves the accepted work survived.
-        self.harness._grant_freshness(c_endpoint, peer, relays, clock)
+        self.harness._grant_freshness(c_endpoint, peer, relays, clock, drop_data_retries=True)
         _, assembly_c = self._peer_data_frames(peer, bytes([0xC3]) * 256, clock)
         before = c_endpoint.last_state
         rejected_c = self._deliver_peer_fragment(c_endpoint, relays, assembly_c[0], clock)
-        self.assertNotEqual(rejected_c.status, 0)
+        self.assertEqual(rejected_c.rx_status, 9)
         self.assertEqual(rejected_c.assembled, before.assembled)
         for fragment in assembly_b[1:]:
             state = self._deliver_peer_fragment(c_endpoint, relays, fragment, clock)
@@ -664,7 +657,7 @@ class TestP23R7CrossEndpointInterop(unittest.TestCase):
         self.harness._dispatch(c_endpoint, peer, relays, 20, grant.frames, clock)
         token = c_endpoint.last_state.result[1:17]
         self.assertEqual(len(token), 16)
-        self.assertEqual(c_endpoint.complete_tx(1, clock.next()).status, 0)
+        self.harness._settle_grant_receipt(c_endpoint, peer, relays, clock)
 
         request = c_endpoint.submit_req_fresh(2, payload, token, clock.next())
         self.assertEqual(request.status, 0)

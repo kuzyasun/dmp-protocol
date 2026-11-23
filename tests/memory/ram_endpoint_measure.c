@@ -36,11 +36,8 @@ typedef struct memory_bundle {
     dmp_reassembly_tombstone tombstones[TOMBSTONES];
     uint8_t assembly_payload[MESSAGE_MAX];
     uint8_t assembly_metadata[DMP_REASSEMBLY_METADATA_BYTES];
-    uint8_t fragment_message[MESSAGE_MAX];
+    uint8_t fragment_message[16U];
     uint8_t fragment_frame[MTU];
-    uint8_t telemetry_payload[MESSAGE_MAX];
-    uint8_t telemetry_next[MESSAGE_MAX];
-    uint8_t telemetry_frame[MTU];
     uint8_t stream_tx[STREAM_CAP];
     uint8_t stream_rx[STREAM_CAP];
 } memory_bundle;
@@ -195,21 +192,20 @@ int main(int argc, char **argv)
     s.assembly_metadata = b->assembly_metadata; s.assembly_metadata_capacity = sizeof b->assembly_metadata;
     s.fragment_message = b->fragment_message; s.fragment_message_capacity = sizeof b->fragment_message;
     s.fragment_frame = b->fragment_frame; s.fragment_frame_capacity = sizeof b->fragment_frame;
-    s.telemetry_payload = b->telemetry_payload; s.telemetry_payload_capacity = sizeof b->telemetry_payload;
-    s.telemetry_next = b->telemetry_next; s.telemetry_next_capacity = sizeof b->telemetry_next;
-    s.telemetry_frame = b->telemetry_frame; s.telemetry_frame_capacity = sizeof b->telemetry_frame;
     s.stream_tx = b->stream_tx; s.stream_tx_capacity = sizeof b->stream_tx;
     s.stream_rx = b->stream_rx; s.stream_rx_capacity = sizeof b->stream_rx;
-    status = dmp_endpoint_init(&b->endpoint, &s, 10000U);
-    if (status != DMP_OK) { fprintf(stderr, "endpoint init: %d\n", (int)status); return 1; }
     memset(grants, 0, sizeof grants);
     grants[0].principal = 10U; grants[0].service_id = 1U;
-    grants[0].permit = DMP_ENDPOINT_PERMIT_TELEM | DMP_ENDPOINT_PERMIT_RESULT;
+    grants[0].permit = DMP_ENDPOINT_PERMIT_DATA | DMP_ENDPOINT_PERMIT_RESULT;
     grants[1].principal = 20U; grants[1].service_id = 1U; grants[1].permit = DMP_ENDPOINT_PERMIT_REQ;
     grants[2].principal = 10U; grants[2].service_id = 2U;
     grants[2].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT;
     grants[3].principal = 20U; grants[3].service_id = 2U;
     grants[3].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT;
+    s.maximum_grants = grants;
+    s.maximum_grant_count = sizeof grants / sizeof grants[0];
+    status = dmp_endpoint_init(&b->endpoint, &s, 10000U);
+    if (status != DMP_OK) { fprintf(stderr, "endpoint init: %d\n", (int)status); return 1; }
     if (dmp_endpoint_set_grants(&b->endpoint, grants, 4U) != DMP_OK) return 1;
     if (allocations.live != dmp_provider_retained(provider)) {
         fputs("provider allocator accounting mismatch\n", stderr);

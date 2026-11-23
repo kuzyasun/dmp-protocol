@@ -39,8 +39,8 @@ class HostBindingManifestTests(unittest.TestCase):
 
     def test_frozen_tcp_manifests_match_exact_digests_and_independent_bounds(self):
         expected = {
-            DIRECT: ("PEER-TCP-STREAM-R", 16, 263, 81965),
-            MIXED: ("MIXED-TCP-STREAM-R-SIM-PACKET", 32, 256, 90428),
+            DIRECT: ("PEER-TCP-STREAM-R", 16, 263, 82614),
+            MIXED: ("MIXED-TCP-STREAM-R-SIM-PACKET", 32, 256, 91285),
         }
         for name, (profile_id, fragments, encoded, endpoint_ram) in expected.items():
             with self.subTest(manifest=name):

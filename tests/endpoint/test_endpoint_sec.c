@@ -226,11 +226,13 @@ struct node {
     dmp_endpoint_freshness_slot freshness[NODE_FRESHNESS];
     uint8_t assembly_payload[NODE_ASSEMBLIES * NODE_PAYLOAD];
     uint8_t assembly_metadata[NODE_ASSEMBLIES * DMP_REASSEMBLY_METADATA_BYTES];
+#if defined(DMP_P23_TARGET)
+    uint8_t fragment_message[DMP_SAMPLE1_TELEM_BYTES * NODE_PEERS];
+#else
     uint8_t fragment_message[NODE_PAYLOAD * NODE_PEERS];
+    dmp_reassembly_completion data_completions[NODE_PEERS * 10U];
+#endif
     uint8_t fragment_frame[NODE_CORE];
-    uint8_t telemetry_payload[NODE_PAYLOAD * NODE_PEERS];
-    uint8_t telemetry_next[NODE_PAYLOAD * NODE_PEERS];
-    uint8_t telemetry_frame[NODE_CORE];
     uint8_t stream_tx[NODE_STREAM];
     uint8_t stream_rx[NODE_STREAM * NODE_PEERS];
 };
@@ -286,9 +288,6 @@ typedef struct port_ctx {
 
 typedef struct {
     uint64_t durable_epoch;
-    uint64_t published_epoch;
-    uint32_t published_index;
-    uint32_t published_value;
     uint8_t locked;
 } sample1_store;
 
@@ -356,8 +355,8 @@ static uint8_t g_endpoint_test_alt_resp_ephemeral[32];
 #endif
 
 static const uint8_t DIRECT_SHA[DMP_PROFILE_SHA256_BYTES] = {
-    0x29, 0xcb, 0x7b, 0x91, 0xee, 0x0c, 0x26, 0x9b, 0xc1, 0x4a, 0xc4, 0x3e, 0x3a, 0x7c, 0x8f, 0xd8,
-    0xbd, 0xcf, 0xe1, 0x1e, 0x9e, 0x05, 0x2e, 0x8b, 0xd9, 0xe6, 0xaf, 0x00, 0xfb, 0x89, 0xc3, 0xbf};
+    0x95, 0x49, 0xbe, 0x2e, 0x7f, 0x37, 0x2d, 0x6d, 0xb7, 0xfb, 0xda, 0xa6, 0x41, 0xe3, 0x1d, 0xb3,
+    0x27, 0x7b, 0x50, 0x04, 0x74, 0x0c, 0x46, 0x8d, 0x4a, 0x72, 0xec, 0x48, 0xf0, 0xab, 0x0f, 0x66};
 
 #if !defined(DMP_P23_TARGET)
 static const uint8_t READ_RSP[SAMPLE1_READ_BYTES] = {
@@ -485,28 +484,20 @@ static dmp_sample1_port_result sample1_store_reserve(
     return DMP_SAMPLE1_PORT_ACCEPTED;
 }
 
-static dmp_sample1_port_result sample1_store_publish(
-    void *user, dmp_sample1_principal principal, uint64_t sample_epoch,
-    uint32_t sample_index, const uint8_t payload[DMP_SAMPLE1_TELEM_BYTES])
-{
-    sample1_store *store = user;
-    (void)principal;
-    if (store == NULL || store->locked == 0U || payload == NULL ||
-        sample_epoch != store->durable_epoch || sample_index == 0U) {
-        return DMP_SAMPLE1_PORT_FAILED;
-    }
-    store->published_epoch = sample_epoch;
-    store->published_index = sample_index;
-    store->published_value = (uint32_t)payload[12] |
-                             ((uint32_t)payload[13] << 8U) |
-                             ((uint32_t)payload[14] << 16U) |
-                             ((uint32_t)payload[15] << 24U);
-    return DMP_SAMPLE1_PORT_ACCEPTED;
+static dmp_time_ms endpoint_test_now(void *user) {
+  const node *self = user;
+  return self->wire.now;
 }
 
 static void on_notice(void *user, const dmp_endpoint_notice *notice) {
   node *self = user;
   if (self == NULL || notice == NULL) {
+    return;
+  }
+  if (notice->event == DMP_ENDPOINT_DATA_RELEASED || notice->event == DMP_ENDPOINT_DATA_CREDIT) {
+    if (self->sample_endpoint != NULL) {
+      (void)dmp_sample1_endpoint_handle_notice(self->sample_endpoint, notice, self->wire.now);
+    }
     return;
   }
   self->app.last_notice_association = notice->association;
@@ -554,7 +545,7 @@ static void on_notice(void *user, const dmp_endpoint_notice *notice) {
     }
     return;
   }
-  if (notice->event == DMP_ENDPOINT_TELEMETRY) {
+  if ((notice->event == DMP_ENDPOINT_DATA && notice->service_id == 1U)) {
     self->app.telems++;
     self->app.last_peer = notice->peer;
     self->app.telem_n = notice->payload.size <= sizeof self->app.telem
@@ -565,7 +556,7 @@ static void on_notice(void *user, const dmp_endpoint_notice *notice) {
     }
     return;
   }
-  if (notice->event == DMP_ENDPOINT_ASSEMBLED) {
+  if (notice->event == DMP_ENDPOINT_ASSEMBLED || notice->event == DMP_ENDPOINT_DATA) {
     self->app.assembled++;
     self->app.body_n = notice->payload.size <= sizeof self->app.body
                            ? notice->payload.size
@@ -810,6 +801,7 @@ static void p23_apply_profile_config(dmp_config *config) {
   config->response_timeout_ms = 2304U;
   config->send_horizon_ms = 10752U;
   config->receipt_delay_ms = 110U;
+  config->receipt_repeat_gap_ms = 110U;
   config->receipt_limit = 3U;
   config->dedup_ms = 11000U;
   config->rejection_ms = 11000U;
@@ -1001,6 +993,20 @@ static void fill_direct(dmp_config *config, uint32_t chunk,
   }
 }
 
+#define OPAQUE_ACTIONS (DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_DATA | DMP_ENDPOINT_PERMIT_RESULT)
+#if !defined(DMP_P23_TARGET)
+static const dmp_endpoint_grant fixture_maximum_grants[] = {
+    {ID_INIT, 0U, DMP_ENDPOINT_PERMIT_CONTROL}, {ID_RESP, 0U, DMP_ENDPOINT_PERMIT_CONTROL},
+    {ID_INIT, 1U, OPAQUE_ACTIONS}, {ID_RESP, 1U, OPAQUE_ACTIONS},
+    {ID_INIT, 2U, OPAQUE_ACTIONS}, {ID_RESP, 2U, OPAQUE_ACTIONS},
+    {0x30U, 1U, OPAQUE_ACTIONS}, {0x30U, 2U, OPAQUE_ACTIONS},
+    {34U, 1U, OPAQUE_ACTIONS}, {34U, 2U, OPAQUE_ACTIONS},
+    {35U, 1U, OPAQUE_ACTIONS}, {35U, 2U, OPAQUE_ACTIONS},
+    {36U, 1U, OPAQUE_ACTIONS}, {36U, 2U, OPAQUE_ACTIONS},
+    {40U, 1U, OPAQUE_ACTIONS}, {40U, 2U, OPAQUE_ACTIONS},
+};
+#endif
+
 static int install_manifest_grants(node *self) {
 #if defined(DMP_P23_TARGET)
   return dmp_endpoint_set_grants(&self->endpoint, p23_target_grants,
@@ -1012,16 +1018,16 @@ static int install_manifest_grants(node *self) {
   memset(grants, 0, sizeof grants);
   grants[0].principal = ID_INIT;
   grants[0].service_id = 1U;
-  grants[0].permit = DMP_ENDPOINT_PERMIT_TELEM | DMP_ENDPOINT_PERMIT_RESULT;
+  grants[0].permit = DMP_ENDPOINT_PERMIT_DATA | DMP_ENDPOINT_PERMIT_RESULT;
   grants[1].principal = ID_RESP;
   grants[1].service_id = 1U;
   grants[1].permit = DMP_ENDPOINT_PERMIT_REQ;
   grants[2].principal = ID_INIT;
   grants[2].service_id = 2U;
-  grants[2].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT;
+  grants[2].permit = OPAQUE_ACTIONS;
   grants[3].principal = ID_RESP;
   grants[3].service_id = 2U;
-  grants[3].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT;
+  grants[3].permit = OPAQUE_ACTIONS;
   if (g_p23_profile_id == P23_PROFILE_RADIO_SELECTIVE ||
       g_p23_profile_id == P23_PROFILE_RADIO_RETRY_ALL ||
       g_p23_profile_id == P23_PROFILE_MIXED ||
@@ -1054,6 +1060,28 @@ static int boot_node_slots(node *self, int producer, uint32_t chunk,
   fill_direct(&input, chunk, fragments);
   p23_apply_profile_config(&input);
   p23_apply_direct_profile_config(&input);
+  input.data[0] = (dmp_data_policy){.max_bytes = SAMPLE1_TELEM_BYTES, .processing_ms = 10U,
+                                   .modes = DMP_DATA_BEST_EFFORT, .validate = true};
+  input.data[1] = (dmp_data_policy){.max_bytes = input.message_bytes, .processing_ms = 10U,
+                                   .modes = DMP_DATA_ACKNOWLEDGED};
+  if (g_p23_profile_id == P23_PROFILE_NONE && input.fragments >= 2U &&
+      input.freshness_required_mask == 0U) {
+    input.data[1].modes |= DMP_DATA_BEST_EFFORT;
+    input.data[1].best_effort_fragmentation = true;
+    input.data_completions_per_peer = 10U;
+  }
+  if (input.data[1].max_bytes > input.fragments * input.chunk_bytes) {
+    input.data[1].max_bytes = input.fragments * input.chunk_bytes;
+  }
+  input.data_local_attempts = 2U;
+  input.data_local_lifetime_ms = input.queue_ms + (input.burst_span_ms ? input.burst_span_ms : 1024U);
+  input.data_settle_ms = input.queue_ms + input.frame_tx_ms + 25U;
+  if (input.data_completions_per_peer != 0U) {
+    input.data_completion_ms = input.data_local_lifetime_ms + 25U;
+  }
+  if (input.origin_route != 0U) {
+    input.receipt_repeat_gap_ms = input.receipt_delay_ms;
+  }
   if (g_endpoint_test_assembly_quota_override != 0U) {
     input.assemblies_per_peer = g_endpoint_test_assembly_quota_override;
     input.assembly_slots = g_endpoint_test_assembly_quota_override * input.peers;
@@ -1087,6 +1115,9 @@ static int boot_node_slots(node *self, int producer, uint32_t chunk,
   self->transport.caps.synchronous_completion = admitted.synchronous_completion;
   memset(&storage, 0, sizeof storage);
   storage.profile = &admitted;
+#if defined(DMP_P23_TARGET)
+  storage.profile_authority = &p23_target_config;
+#endif
   storage.framing_mode = p23_uses_packet_endpoint()
                              ? DMP_ENDPOINT_FRAMING_PACKET
                              : DMP_ENDPOINT_FRAMING_STREAM_R;
@@ -1098,6 +1129,18 @@ static int boot_node_slots(node *self, int producer, uint32_t chunk,
   storage.transport = &self->transport;
   storage.notice = on_notice;
   storage.notice_user = self;
+  storage.validate_data = dmp_sample1_validate_data;
+  storage.read_time = endpoint_test_now;
+  storage.read_time_user = self;
+#if defined(DMP_P23_TARGET)
+  storage.maximum_grants = p23_target_grants;
+  storage.maximum_grant_count = sizeof p23_target_grants / sizeof p23_target_grants[0];
+#else
+  storage.maximum_grants = fixture_maximum_grants;
+  storage.maximum_grant_count = sizeof fixture_maximum_grants / sizeof fixture_maximum_grants[0];
+  storage.data_completions = self->data_completions;
+  storage.data_completion_capacity = sizeof self->data_completions / sizeof self->data_completions[0];
+#endif
   storage.validate_request_user = self;
   if (g_validate_sample1_requests) {
     storage.validate_request = validate_sample1_request;
@@ -1146,12 +1189,7 @@ static int boot_node_slots(node *self, int producer, uint32_t chunk,
   storage.fragment_message_capacity = sizeof self->fragment_message;
   storage.fragment_frame = self->fragment_frame;
   storage.fragment_frame_capacity = sizeof self->fragment_frame;
-  storage.telemetry_payload = self->telemetry_payload;
-  storage.telemetry_payload_capacity = sizeof self->telemetry_payload;
-  storage.telemetry_next = self->telemetry_next;
-  storage.telemetry_next_capacity = sizeof self->telemetry_next;
-  storage.telemetry_frame = self->telemetry_frame;
-  storage.telemetry_frame_capacity = sizeof self->telemetry_frame;
+
   storage.stream_tx = self->stream_tx;
   storage.stream_tx_capacity = sizeof self->stream_tx;
   storage.stream_rx = self->stream_rx;
@@ -2066,7 +2104,7 @@ static int wire_opens_type(wire *from, dmp_hs *receiver, uint32_t attempt,
         open_status = dmp_hs_open_logical(receiver, attempt, &incoming, plain,
                                           sizeof plain, &plain_size, &view);
         if (open_status != DMP_HS_OK) {
-            if (wanted_type == DMP_TYPE_TELEM) {
+            if (wanted_type == DMP_TYPE_DATA) {
                 (void)fprintf(stderr,
                               "wire telemetry frame %d failed authenticated open: status=%d len=%zu core=%zu epochs=%llu/%llu\n",
                               i, (int)open_status, from->q[i].len, core_size,
@@ -2076,7 +2114,7 @@ static int wire_opens_type(wire *from, dmp_hs *receiver, uint32_t attempt,
             continue;
         }
         if (view.fields.type != wanted_type) {
-            if (wanted_type == DMP_TYPE_TELEM) {
+            if (wanted_type == DMP_TYPE_DATA) {
                 (void)fprintf(stderr,
                               "wire telemetry frame %d opened with unexpected type=%u\n",
                               i, (unsigned)view.fields.type);
@@ -2844,7 +2882,7 @@ static int test_reassembly(void)
         body[n] = (uint8_t)(0x40U + (uint8_t)(n & 0x0fU));
     }
     left.wire.now = now;
-    CHECK(dmp_endpoint_submit_fragmented(&left.endpoint, 2U, span(body, sizeof body), now) == DMP_OK);
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 2U, false, span(body, sizeof body), (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) == DMP_OK);
     CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK);
     CHECK(left.wire.n >= 1);
     CHECK(left.wire.q[0].len <= sizeof stolen);
@@ -2864,7 +2902,7 @@ static int test_reassembly(void)
     }
     memset(conflict_bytes, 0xff, sizeof conflict_bytes);
     left.wire.now = now;
-    CHECK(dmp_endpoint_submit_fragmented(&left.endpoint, 2U, span(body, sizeof body), now) == DMP_OK);
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 2U, false, span(body, sizeof body), (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) == DMP_OK);
     for (i = 0; i < 24 && left.wire.n < expected_fragments; i++) {
         CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK);
     }
@@ -2927,7 +2965,7 @@ static int test_ttl(void)
     session env;
     port_ctx port;
     uint32_t index = 0U;
-    uint8_t payload[2] = {0x11, 0x22};
+    uint8_t payload[SAMPLE1_TELEM_BYTES];
     uint8_t ext[16];
     uint8_t sealed[MTU];
     uint8_t ttl_only[MTU];
@@ -2951,8 +2989,9 @@ static int test_ttl(void)
     CHECK(bind_pair(&env, index) == 0);
     CHECK(dmp_hs_epochs(env.initiator, index, &epoch_i, &epoch_r) == 1);
     (void)epoch_r;
+    CHECK(sample1_telem(payload, 1U, 2U, 300U) == sizeof payload);
     memset(&spec, 0, sizeof spec);
-    spec.fields.type = (uint8_t)DMP_TYPE_TELEM;
+    spec.fields.type = (uint8_t)DMP_TYPE_DATA;
     spec.fields.options = (uint8_t)(DMP_OPT_SEQ | DMP_OPT_ROUTE);
     spec.fields.seq = 1U;
     spec.fields.route.mode = 1U;
@@ -3143,11 +3182,11 @@ static int protected_header_mutation_case(unsigned mutation, dmp_time_ms now)
     dmp_frame_view view;
     dmp_core_limits limits = { MTU, MESSAGE, 32U };
     dmp_endpoint_grant grants[5] = {
-        { ID_INIT, 1U, DMP_ENDPOINT_PERMIT_TELEM | DMP_ENDPOINT_PERMIT_RESULT },
+        { ID_INIT, 1U, DMP_ENDPOINT_PERMIT_DATA | DMP_ENDPOINT_PERMIT_RESULT },
         { ID_RESP, 1U, DMP_ENDPOINT_PERMIT_REQ },
         { ID_INIT, 2U, DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT },
         { ID_RESP, 2U, DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT },
-        { ID_INIT, 2U, DMP_ENDPOINT_PERMIT_TELEM },
+        { ID_INIT, 2U, DMP_ENDPOINT_PERMIT_DATA },
     };
     dmp_status status;
 
@@ -3174,7 +3213,7 @@ static int protected_header_mutation_case(unsigned mutation, dmp_time_ms now)
     extensions[extensions_size++] = 2U;
 
     memset(&spec, 0, sizeof spec);
-    spec.fields.type = (uint8_t)DMP_TYPE_TELEM;
+    spec.fields.type = (uint8_t)DMP_TYPE_DATA;
     spec.fields.options = (uint8_t)(DMP_OPT_SEQ | DMP_OPT_ROUTE | DMP_OPT_EXT |
                                     DMP_OPT_PAYLOAD_DESC);
     spec.fields.route.mode = 1U;
@@ -3227,7 +3266,7 @@ static int protected_header_mutation_case(unsigned mutation, dmp_time_ms now)
     CHECK(wrap_core(mutated, sealed_size, wrapped, sizeof wrapped, &wrapped_size) == 1);
     status = dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_size), now);
     CHECK(status == DMP_AUTHENTICATION_FAILURE);
-    CHECK(right.app.telems == 0);
+    CHECK(right.app.assembled == 0 && right.app.telems == 0);
 
     CHECK(wrap_core(sealed, sealed_size, wrapped, sizeof wrapped, &wrapped_size) == 1);
     status = dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_size), now);
@@ -3237,7 +3276,8 @@ static int protected_header_mutation_case(unsigned mutation, dmp_time_ms now)
         close_session(&env);
         return 1;
     }
-    CHECK(right.app.telems == 1);
+    CHECK(right.app.assembled == 1 && right.app.telems == 0);
+    CHECK(right.app.body_n == sizeof payload && memcmp(right.app.body, payload, sizeof payload) == 0);
     close_session(&env);
     return 0;
 }
@@ -3721,7 +3761,7 @@ static int test_protected_sample_initialization(void)
     right.sample_state = &state;
 
     CHECK(sample1_telem(telem, 9U, 1U, 100U) == sizeof telem);
-    CHECK(dmp_endpoint_submit_telem(&left.endpoint, 1U, span(telem, sizeof telem), now) == DMP_OK);
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 1U, false, span(telem, sizeof telem), (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) == DMP_OK);
     left.wire.now = now;
     CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK);
     CHECK(deliver_all(&left, &right, now) == 0);
@@ -3756,7 +3796,7 @@ static int test_protected_sample_initialization(void)
     CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK);
 
     CHECK(sample1_telem(telem, 9U, 3U, 300U) == sizeof telem);
-    CHECK(dmp_endpoint_submit_telem(&left.endpoint, 1U, span(telem, sizeof telem), now + 1U) ==
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 1U, false, span(telem, sizeof telem), (dmp_bytes){0}, now + 1U, &(dmp_reliability_handle){0}) ==
           DMP_OK);
     left.wire.now = now + 1U;
     CHECK(dmp_endpoint_poll(&left.endpoint, now + 1U) == DMP_OK);
@@ -3773,7 +3813,7 @@ static int test_protected_sample_initialization(void)
     CHECK(left.app.accepts == 2 && left.app.have_pending);
 
     CHECK(sample1_telem(telem, 9U, 4U, 400U) == sizeof telem);
-    CHECK(dmp_endpoint_submit_telem(&left.endpoint, 1U, span(telem, sizeof telem), now + 2U) ==
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 1U, false, span(telem, sizeof telem), (dmp_bytes){0}, now + 2U, &(dmp_reliability_handle){0}) ==
           DMP_OK);
     left.wire.now = now + 2U;
     CHECK(dmp_endpoint_poll(&left.endpoint, now + 2U) == DMP_OK);
@@ -3965,11 +4005,15 @@ static int test_protected_single_peer_service_and_bounds(void)
     uint8_t sealed[FRAME_CAP];
     uint8_t wrapped[FRAME_CAP];
     uint8_t small = 0x5aU;
+    const uint8_t service_two[] = {17U, 1U, 2U};
+    /* Fixed header, worst SEQ, cipher, worst CID/PN, SERVICE_ID and tag. */
+    const size_t worst_data_overhead = 3U + 5U + 1U + 5U + 4U + sizeof service_two + 16U;
     dmp_frame_spec spec;
     dmp_reliability_handle request;
     size_t sealed_n = 0U;
     size_t wrapped_n = 0U;
     size_t exact_frame_payload;
+    size_t admitted_frame_payload;
     size_t i;
     dmp_time_ms now = 20000U;
 
@@ -4007,16 +4051,17 @@ static int test_protected_single_peer_service_and_bounds(void)
     CHECK(left.endpoint.profile.message_bytes == MAX_MESSAGE &&
           right.endpoint.profile.message_bytes == MAX_MESSAGE);
 
-    /* Service 1 (default) is admitted here; service 2 (explicit) is exercised
-     * below by the exact-maximum request. */
+    /* Service 1 (default) accepts SAMPLE-1 requests. Service 2 (explicit)
+     * carries the opaque boundary probe and the exact-maximum request. */
     CHECK(dmp_endpoint_submit_req(&right.endpoint, 1U, span(&small, 1U), now,
                                   &request) == DMP_OK);
-    /* Seal a protected default-service telemetry frame whose decoded core is
+    /* Seal a protected opaque DATA frame whose decoded Core is
      * exactly forward_mtu. The next byte exceeds the Core bound and is rejected. */
     memset(&spec, 0, sizeof(spec));
-    spec.fields.type = (uint8_t)DMP_TYPE_TELEM;
-    spec.fields.options = DMP_OPT_SEQ;
+    spec.fields.type = (uint8_t)DMP_TYPE_DATA;
+    spec.fields.options = DMP_OPT_SEQ | DMP_OPT_EXT;
     spec.fields.seq = 700U;
+    spec.extensions = span(service_two, sizeof service_two);
     spec.payload = span(payload, 0U);
     CHECK(dmp_hs_seal_logical(env.initiator, index, &spec, sealed, sizeof(sealed),
                               &sealed_n) == DMP_HS_OK);
@@ -4052,10 +4097,11 @@ static int test_protected_single_peer_service_and_bounds(void)
         CHECK(dmp_hs_failed_aead(env.responder, 0U) == failed_aead);
         for (i = 0U; i < sizeof wrapped; ++i) CHECK(wrapped[i] == 0xa5U);
     }
-    /* The exact record is still eligible because the short output did not commit PN. */
+    /* Authentication still succeeds because the short open did not commit
+     * PN. The logical DATA cap uses the worst header, even on a short PN. */
     CHECK(wrap_core(sealed, sealed_n, wrapped, sizeof(wrapped), &wrapped_n));
-    CHECK(dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n), now) == DMP_OK);
-    CHECK(right.app.telems == 1);
+    CHECK(dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n), now) == DMP_LIMIT_EXHAUSTED);
+    CHECK(right.app.assembled == 0);
 
     spec.fields.seq++;
     spec.payload = span(payload, exact_frame_payload + 1U);
@@ -4065,7 +4111,17 @@ static int test_protected_single_peer_service_and_bounds(void)
     CHECK(wrap_core(sealed, sealed_n, wrapped, sizeof(wrapped), &wrapped_n));
     CHECK(dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n), now + 1U) ==
           DMP_MALFORMED);
-    CHECK(right.app.telems == 1);
+    CHECK(right.app.assembled == 0);
+
+    admitted_frame_payload = right.endpoint.profile.forward_mtu - worst_data_overhead;
+    CHECK(admitted_frame_payload < exact_frame_payload);
+    spec.fields.seq++;
+    spec.payload = span(payload, admitted_frame_payload);
+    CHECK(dmp_hs_seal_logical(env.initiator, index, &spec, sealed, sizeof(sealed),
+                              &sealed_n) == DMP_HS_OK);
+    CHECK(wrap_core(sealed, sealed_n, wrapped, sizeof(wrapped), &wrapped_n));
+    CHECK(dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n), now + 1U) == DMP_OK);
+    CHECK(right.app.assembled == 1 && right.app.body_n == admitted_frame_payload);
 
     for (i = 0U; i < MAX_MESSAGE; ++i) {
         payload[i] = (uint8_t)(i * 17U + 3U);
@@ -4096,7 +4152,7 @@ static int test_protected_different_sender_not_dispatched(void)
     uint32_t peer_id = 0U;
     uint64_t local_epoch = 0U;
     uint64_t peer_epoch = 0U;
-    uint8_t payload = 0x6dU;
+    uint8_t payload[SAMPLE1_TELEM_BYTES];
     uint8_t sealed[FRAME_CAP];
     uint8_t wrapped[FRAME_CAP];
     size_t sealed_size = 0U;
@@ -4142,12 +4198,13 @@ static int test_protected_different_sender_not_dispatched(void)
                                   &peer_epoch));
     CHECK(namespace_id == LOCAL_NS && local_id == 0x22U && peer_id == ID_RESP &&
           local_epoch != 0U && peer_epoch != 0U);
+    CHECK(sample1_telem(payload, 1U, 2U, 300U) == sizeof payload);
 
     memset(&spec, 0, sizeof spec);
-    spec.fields.type = (uint8_t)DMP_TYPE_TELEM;
+    spec.fields.type = (uint8_t)DMP_TYPE_DATA;
     spec.fields.options = DMP_OPT_SEQ;
     spec.fields.seq = 1U;
-    spec.payload = span(&payload, sizeof payload);
+    spec.payload = span(payload, sizeof payload);
     CHECK(dmp_hs_seal_logical(other.initiator, other_index, &spec, sealed,
                               sizeof sealed, &sealed_size) == DMP_HS_OK);
     CHECK(wrap_core(sealed, sealed_size, wrapped, sizeof wrapped,
@@ -4161,10 +4218,10 @@ static int test_protected_different_sender_not_dispatched(void)
 
     /* The rejected sender must not disrupt the intended authenticated peer. */
     memset(&spec, 0, sizeof spec);
-    spec.fields.type = (uint8_t)DMP_TYPE_TELEM;
+    spec.fields.type = (uint8_t)DMP_TYPE_DATA;
     spec.fields.options = DMP_OPT_SEQ;
     spec.fields.seq = 1U;
-    spec.payload = span(&payload, sizeof payload);
+    spec.payload = span(payload, sizeof payload);
     CHECK(dmp_hs_seal_logical(target.initiator, target_index, &spec, sealed,
                               sizeof sealed, &sealed_size) == DMP_HS_OK);
     CHECK(wrap_core(sealed, sealed_size, wrapped, sizeof wrapped,
@@ -4232,7 +4289,7 @@ static int test_protected_sample_result_other_peer(void)
     memset(grants, 0, sizeof grants);
     grants[0].principal = ID_INIT;
     grants[0].service_id = 1U;
-    grants[0].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_TELEM |
+    grants[0].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_DATA |
                        DMP_ENDPOINT_PERMIT_RESULT;
     grants[1].principal = ID_RESP;
     grants[1].service_id = 1U;
@@ -4469,7 +4526,7 @@ static int test_protected_sample1_epoch_endpoint(void)
     left_grants[0].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT;
     left_grants[1].principal = ID_RESP;
     left_grants[1].service_id = 1U;
-    left_grants[1].permit = DMP_ENDPOINT_PERMIT_TELEM | DMP_ENDPOINT_PERMIT_RESULT;
+    left_grants[1].permit = DMP_ENDPOINT_PERMIT_DATA | DMP_ENDPOINT_PERMIT_RESULT;
     left_grants[2].principal = ID_INIT;
     left_grants[2].service_id = 2U;
     left_grants[2].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT;
@@ -4483,7 +4540,6 @@ static int test_protected_sample1_epoch_endpoint(void)
     hooks.try_enter = sample1_store_try_enter;
     hooks.leave = sample1_store_leave;
     hooks.reserve_next = sample1_store_reserve;
-    hooks.publish_telem = sample1_store_publish;
     CHECK(dmp_sample1_endpoint_init(&sample, &right.endpoint, principal,
                                     &hooks) == DMP_SAMPLE1_OWNER_OK);
     right.app.producer = 0;
@@ -4494,7 +4550,7 @@ static int test_protected_sample1_epoch_endpoint(void)
     grants[0].permit = DMP_ENDPOINT_PERMIT_REQ;
     grants[1].principal = ID_RESP;
     grants[1].service_id = 1U;
-    grants[1].permit = DMP_ENDPOINT_PERMIT_RESULT | DMP_ENDPOINT_PERMIT_TELEM;
+    grants[1].permit = DMP_ENDPOINT_PERMIT_RESULT | DMP_ENDPOINT_PERMIT_DATA;
     grants[2].principal = ID_INIT;
     grants[2].service_id = 2U;
     grants[2].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT;
@@ -4512,8 +4568,9 @@ static int test_protected_sample1_epoch_endpoint(void)
           DMP_SAMPLE1_OWNER_OK);
     CHECK(dmp_sample1_endpoint_publish(&sample, UINT32_C(0x11223344), now) ==
           DMP_SAMPLE1_OWNER_OK);
-    CHECK(store.published_epoch == 1U && store.published_index == 1U &&
-          store.published_value == UINT32_C(0x11223344));
+    CHECK(dmp_sample1_endpoint_flush(&sample, now) == DMP_SAMPLE1_OWNER_OK);
+    CHECK(sample.owner.epoch == 1U && sample.owner.sample_index == 1U &&
+          sample.owner.sample_value == UINT32_C(0x11223344));
     right.wire.now = now;
     CHECK(dmp_endpoint_poll(&right.endpoint, now) == DMP_OK);
     /* Complete the delimiter before submitting the first borrowed application frame. */
@@ -4675,6 +4732,7 @@ static int test_protected_sample1_epoch_endpoint(void)
     /* A borrowed epoch-1 frame must settle before epoch 2 can activate. */
     CHECK(dmp_sample1_endpoint_publish(&sample, UINT32_C(0xAABBCCDD), now + 4U) ==
           DMP_SAMPLE1_OWNER_OK);
+    CHECK(dmp_sample1_endpoint_flush(&sample, now + 4U) == DMP_SAMPLE1_OWNER_OK);
     right.wire.completion_outcome = DMP_TX_POSSIBLY_TRANSMITTED;
     right.wire.now = now + 4U;
     CHECK(dmp_endpoint_poll(&right.endpoint, now + 4U) == DMP_OK);
@@ -4800,8 +4858,9 @@ static int test_protected_sample1_epoch_endpoint(void)
     right.wire.completion_outcome = DMP_TX_TRANSMITTED;
     CHECK(dmp_sample1_endpoint_publish(&sample, UINT32_C(0x55667788), replacement_now + 3U) ==
           DMP_SAMPLE1_OWNER_OK);
-    CHECK(store.published_epoch == 2U && store.published_index == 1U &&
-          store.published_value == UINT32_C(0x55667788));
+    CHECK(dmp_sample1_endpoint_flush(&sample, replacement_now + 3U) == DMP_SAMPLE1_OWNER_OK);
+    CHECK(sample.owner.epoch == 2U && sample.owner.sample_index == 1U &&
+          sample.owner.sample_value == UINT32_C(0x55667788));
     right.wire.n = 0;
     right.wire.now = replacement_now + 3U;
     CHECK(dmp_endpoint_poll(&right.endpoint, replacement_now + 3U) == DMP_OK);
@@ -4809,7 +4868,7 @@ static int test_protected_sample1_epoch_endpoint(void)
     CHECK(complete_pending_completions(&right.wire, replacement_now + 3U) == 0);
     CHECK(dmp_endpoint_poll(&right.endpoint, replacement_now + 3U) == DMP_OK);
     CHECK(wire_opens_type(&right.wire, replacement.initiator,
-                          replacement_index, DMP_TYPE_TELEM, opened,
+                          replacement_index, DMP_TYPE_DATA, opened,
                           sizeof opened, &opened_size, replacement_now + 3U));
     CHECK(opened_size == DMP_SAMPLE1_TELEM_BYTES &&
           sample1_load_u64(opened) == 2U && sample1_load_u32(opened + 8U) == 1U &&
@@ -5297,7 +5356,7 @@ static int test_protected_multi_peer_routing_profile(uint32_t scratch_slots)
     uint8_t plain[FRAME_CAP];
     uint8_t drain_telem_frame[FRAME_CAP];
     uint8_t payload;
-    uint8_t drain_telem_payload = 0xD3U;
+    uint8_t drain_telem_payload[SAMPLE1_TELEM_BYTES];
     uint8_t response;
     size_t sealed_size;
     size_t wrapped_size;
@@ -5378,7 +5437,7 @@ static int test_protected_multi_peer_routing_profile(uint32_t scratch_slots)
                                             LOCAL_NS, ID_RESP) == DMP_OK);
     grants[0].principal = peer_ids[0];
     grants[0].service_id = 1U;
-    grants[0].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_TELEM;
+    grants[0].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_DATA;
     grants[1].principal = ID_RESP;
     grants[1].service_id = 1U;
     grants[1].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT;
@@ -5411,7 +5470,7 @@ static int test_protected_multi_peer_routing_profile(uint32_t scratch_slots)
         }
         grants[0].principal = peer_ids[i];
         grants[0].service_id = 1U;
-        grants[0].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_TELEM;
+        grants[0].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_DATA;
         grants[1].principal = ID_RESP;
         grants[1].service_id = 1U;
         grants[1].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT;
@@ -5670,26 +5729,25 @@ static int test_protected_multi_peer_routing_profile(uint32_t scratch_slots)
     /* An output selected for peer 2 advances the scheduler to peer 3, even
      * after the initial peer scan has completed. */
     {
-        uint8_t telem = 0xC3U;
+        uint8_t data = 0xC3U;
         grants[0].principal = peer_ids[2];
         grants[0].service_id = 1U;
-        grants[0].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_TELEM;
+        grants[0].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_DATA;
         grants[1].principal = ID_RESP;
         grants[1].service_id = 1U;
-        grants[1].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT |
-                           DMP_ENDPOINT_PERMIT_TELEM;
+        grants[1].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT;
         grants[2].principal = peer_ids[2];
         grants[2].service_id = 2U;
         grants[2].permit = DMP_ENDPOINT_PERMIT_REQ;
         grants[3].principal = ID_RESP;
         grants[3].service_id = 2U;
-        grants[3].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT;
+        grants[3].permit = OPAQUE_ACTIONS;
         CHECK(dmp_endpoint_set_peer_grants(&right.endpoint, handles[2], grants,
                                            4U) == DMP_OK);
         right.wire.n = 0;
         right.endpoint.poll_peer_cursor = 0U;
-        CHECK(dmp_endpoint_submit_telem_to(&right.endpoint, handles[2], 1U,
-                                           span(&telem, sizeof telem), now + 50U) ==
+        CHECK(dmp_endpoint_submit_data_to(&right.endpoint, handles[2], 2U, false,
+                                           span(&data, 1U), (dmp_bytes){0}, now + 50U, &(dmp_reliability_handle){0}) ==
               DMP_OK);
         CHECK(dmp_endpoint_poll(&right.endpoint, now + 50U) == DMP_OK);
         CHECK(right.wire.n == 1);
@@ -5702,7 +5760,7 @@ static int test_protected_multi_peer_routing_profile(uint32_t scratch_slots)
     {
         dmp_reliability_handle pending;
         uint8_t request = 0xA1U;
-        uint8_t telem = 0xB2U;
+        uint8_t telem[SAMPLE1_TELEM_BYTES];
         dmp_time_ms submit_at = endpoint_now +
                                 right.endpoint.profile.result_cache_ms + 10U;
         dmp_time_ms expire_at = 0U;
@@ -5738,7 +5796,7 @@ static int test_protected_multi_peer_routing_profile(uint32_t scratch_slots)
         memset(&spec, 0, sizeof spec);
         spec.fields.type = DMP_TYPE_REQ;
         spec.fields.options = DMP_OPT_SEQ | DMP_OPT_ACK_REQ;
-        spec.fields.seq = 2U;
+        spec.fields.seq = 200U;
         spec.payload = span(&request, 1U);
         CHECK(dmp_hs_seal_logical(peers[0].initiator, indices[0], &spec,
                                   sealed, sizeof sealed, &sealed_size) == DMP_HS_OK);
@@ -5748,10 +5806,11 @@ static int test_protected_multi_peer_routing_profile(uint32_t scratch_slots)
         combined_size = wrapped_size;
 
         memset(&spec, 0, sizeof spec);
-        spec.fields.type = DMP_TYPE_TELEM;
+        spec.fields.type = DMP_TYPE_DATA;
         spec.fields.options = DMP_OPT_SEQ;
-        spec.fields.seq = 3U;
-        spec.payload = span(&telem, 1U);
+        spec.fields.seq = 201U;
+        CHECK(sample1_telem(telem, 1U, 2U, 0xB2U) == sizeof telem);
+        spec.payload = span(telem, sizeof telem);
         CHECK(dmp_hs_seal_logical(peers[0].initiator, indices[0], &spec,
                                   sealed, sizeof sealed, &sealed_size) == DMP_HS_OK);
         CHECK(wrap_core(sealed, sealed_size, wrapped, sizeof wrapped,
@@ -5802,14 +5861,15 @@ static int test_protected_multi_peer_routing_profile(uint32_t scratch_slots)
      * one accepted-TX budget, including synchronous transport completions. */
     {
         uint8_t request_payload = 0xA5U;
-        uint8_t telem_payload = 0x5AU;
+        uint8_t data_payload = 0x5AU;
         dmp_reliability_handle scheduled_request;
         uint8_t observed_types[2] = {0U, 0U};
         dmp_time_ms at = endpoint_now + 5U;
         int wire_before;
 
-        grants[1].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT |
-                           DMP_ENDPOINT_PERMIT_TELEM;
+        grants[0].principal = peer_ids[0];
+        grants[2].principal = peer_ids[0];
+        grants[3].permit = OPAQUE_ACTIONS;
         CHECK(dmp_endpoint_set_peer_grants(&right.endpoint, handles[0], grants, 4U) == DMP_OK);
         for (i = 0U; i < 4U; i++) {
             if (right.endpoint.peers[i].sync_pending != 0U) {
@@ -5824,8 +5884,9 @@ static int test_protected_multi_peer_routing_profile(uint32_t scratch_slots)
         CHECK(dmp_endpoint_submit_req_to(&right.endpoint, handles[0], 2U,
                                          span(&request_payload, 1U), at,
                                          &scheduled_request) == DMP_OK);
-        CHECK(dmp_endpoint_submit_telem_to(&right.endpoint, handles[0], 1U,
-                                           span(&telem_payload, 1U), at) == DMP_OK);
+        CHECK(dmp_endpoint_submit_data_to(&right.endpoint, handles[0], 2U, false,
+                                           span(&data_payload, 1U), (dmp_bytes){0},
+                                           at, &(dmp_reliability_handle){0}) == DMP_OK);
         for (i = 0U; i < 2U; i++) {
             wire_before = right.wire.n;
             right.wire.now = at + i;
@@ -5835,13 +5896,13 @@ static int test_protected_multi_peer_routing_profile(uint32_t scratch_slots)
                                            right.wire.q[wire_before].len, at + i,
                                            &observed_types[i], NULL));
         }
-        CHECK((observed_types[0] == DMP_TYPE_REQ && observed_types[1] == DMP_TYPE_TELEM) ||
-              (observed_types[0] == DMP_TYPE_TELEM && observed_types[1] == DMP_TYPE_REQ));
+        CHECK((observed_types[0] == DMP_TYPE_REQ && observed_types[1] == DMP_TYPE_DATA) ||
+              (observed_types[0] == DMP_TYPE_DATA && observed_types[1] == DMP_TYPE_REQ));
         /* This is an outbound sender handle. Abandon is for app-held inbound
          * requests after their association has closed. */
         CHECK(dmp_reliability_cancel(&right.endpoint.reliability,
                                      scheduled_request, at + 2U) == DMP_OK);
-        grants[1].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT;
+        grants[3].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT;
         CHECK(dmp_endpoint_set_peer_grants(&right.endpoint, handles[0], grants, 4U) == DMP_OK);
         right.wire.n = 0;
         endpoint_now = at + 2U;
@@ -5851,10 +5912,11 @@ static int test_protected_multi_peer_routing_profile(uint32_t scratch_slots)
      * The shared endpoint must support four active plus four draining routes. */
     rotate_at = endpoint_now + 10U;
     memset(&spec, 0, sizeof spec);
-    spec.fields.type = DMP_TYPE_TELEM;
+    spec.fields.type = DMP_TYPE_DATA;
     spec.fields.options = DMP_OPT_SEQ;
-    spec.fields.seq = 77U;
-    spec.payload = span(&drain_telem_payload, sizeof drain_telem_payload);
+    spec.fields.seq = 202U;
+    CHECK(sample1_telem(drain_telem_payload, 1U, 4U, 0xD3U) == sizeof drain_telem_payload);
+    spec.payload = span(drain_telem_payload, sizeof drain_telem_payload);
     CHECK(dmp_hs_seal_logical(peers[0].initiator, indices[0], &spec, sealed,
                               sizeof sealed, &sealed_size) == DMP_HS_OK);
     CHECK(wrap_core(sealed, sealed_size, wrapped, sizeof wrapped, &wrapped_size));
@@ -5992,7 +6054,7 @@ static int test_protected_multi_peer_routing_profile(uint32_t scratch_slots)
           right.endpoint.peers[replacement.slot].drain_reservation_live == 0U);
     grants[0].principal = 0x30U;
     grants[0].service_id = 1U;
-    grants[0].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_TELEM;
+    grants[0].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_DATA;
     grants[1].principal = ID_RESP;
     grants[1].service_id = 1U;
     grants[1].permit = DMP_ENDPOINT_PERMIT_RESULT;
@@ -6037,12 +6099,13 @@ static int test_protected_multi_peer_routing_profile(uint32_t scratch_slots)
 
     {
         int telems_before_replacement = right.app.telems;
+        uint8_t replacement_sample[SAMPLE1_TELEM_BYTES];
         memset(&spec, 0, sizeof spec);
-        spec.fields.type = DMP_TYPE_TELEM;
+        spec.fields.type = DMP_TYPE_DATA;
         spec.fields.options = DMP_OPT_SEQ;
         spec.fields.seq = 1U;
-        payload = 0x7cU;
-        spec.payload = span(&payload, sizeof payload);
+        CHECK(sample1_telem(replacement_sample, 1U, 1U, 0x7CU) == sizeof replacement_sample);
+        spec.payload = span(replacement_sample, sizeof replacement_sample);
         CHECK(dmp_hs_seal_logical(peers[4].initiator, replacement_index, &spec,
                                   sealed, sizeof sealed, &sealed_size) == DMP_HS_OK);
         CHECK(wrap_core(sealed, sealed_size, wrapped, sizeof wrapped,
@@ -6181,6 +6244,7 @@ static int test_protected_sample_late_assoc(void)
     uint32_t new_cid = 0U;
     uint32_t ack_cid = 0U;
     uint32_t request_cid = 0U;
+    uint32_t old_request_seq = 0U;
     uint8_t req[SAMPLE1_READ_BYTES];
     uint8_t response[SAMPLE1_READ_BYTES];
     uint8_t wrapped[FRAME_CAP];
@@ -6218,6 +6282,8 @@ static int test_protected_sample_late_assoc(void)
     CHECK(right.wire.n == 1);
     CHECK(stream_protection(right.wire.q[0].frame, right.wire.q[0].len, now, &old_cid, NULL,
                             NULL) == 1);
+    CHECK(protected_frame_type_seq(right.wire.q[0].frame, right.wire.q[0].len, now,
+                                    NULL, &old_request_seq));
     CHECK(deliver_all(&right, &left, now) == 0);
     CHECK(left.app.accepts == 1 && left.app.have_pending);
     old_pending = left.app.pending;
@@ -6291,14 +6357,16 @@ static int test_protected_sample_late_assoc(void)
     CHECK(deliver_all(&right, &left, now + 3U) == 0);
     CHECK(left.app.accepts == 2 && left.app.have_pending);
 
-    /* A reply that names the new READ but is protected by the old draining
-     * association resolves to the old local epoch and must not complete it. */
+    /* Both associations allocated the same first application SEQ. An old-SA
+     * response references the old request and cannot replace its result or
+     * complete the new request with the same numeric sequence. */
     current_request_key = right.senders[current_handle.slot].own;
+    CHECK(current_request_key.seq == old_request_seq);
     CHECK(sample1_read_rsp(response, 41U, 5U, 500U) == sizeof(response));
     CHECK(seal_sample_result(&env, index, left.results[result_slot].result.seq + 1U,
                              current_request_key.seq, 1U, span(response, sizeof(response)),
                              wrapped, &wrapped_n));
-    CHECK(dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n), now + 4U) == DMP_OK);
+    CHECK(dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n), now + 4U) == DMP_MALFORMED);
     CHECK(right.app.results == 1 && right.senders[current_handle.slot].live != 0U &&
           right.app.sample_update_attempts == 1U && right.wire.n == 0);
     CHECK(state.synchronized == 0 && state.epoch == 41U && state.index == 7U &&
@@ -6470,18 +6538,18 @@ static int exercise_protected_sample_init_retry(int require_retry_success)
     first_producer_request = left.app.pending;
     first_key = right.senders[first.slot].own;
 
+    /* Complete the READ while the producer still owns its acceptance record.
+     * Hold the authenticated response on the wire until the reader expires. */
+    CHECK(sample1_read_rsp(response, 9U, 1U, 100U) == sizeof response);
+    CHECK(dmp_endpoint_complete(&left.endpoint, first_producer_request, false, 0U,
+                                span(response, sizeof response), now + 1U) == DMP_OK);
+    left.app.have_pending = 0;
+    left.wire.now = now + 1U;
+    CHECK(dmp_endpoint_poll(&left.endpoint, now + 1U) == DMP_OK);
+    CHECK(left.wire.n == 1);
     right.wire.now = first_deadline;
     CHECK(dmp_endpoint_poll(&right.endpoint, first_deadline) == DMP_OK);
     CHECK(right.app.unknowns == 1 && right.app.results == 0);
-    CHECK(sample1_read_rsp(response, 9U, 1U, 100U) == sizeof response);
-    late_status = dmp_endpoint_complete(&left.endpoint, first_producer_request, false, 0U,
-                                        span(response, sizeof response), first_deadline);
-    CHECK(late_status == DMP_OK);
-    /* Producer completion may queue the response at the deadline. The
-     * consumer's expired correlation must still reject it on delivery. */
-    left.app.have_pending = 0;
-    left.wire.now = first_deadline;
-    CHECK(dmp_endpoint_poll(&left.endpoint, first_deadline) == DMP_OK);
     CHECK(deliver_all(&left, &right, first_deadline) == 0);
     CHECK(state.synchronized == 0 && right.app.results == 0);
 
@@ -6715,7 +6783,13 @@ static int test_protected_sample_invalid_telem(void)
     sample_tracker state = {0};
     uint32_t index = 0U;
     uint8_t telem[SAMPLE1_TELEM_BYTES + 1U] = {0};
+    uint8_t sealed[MTU];
+    uint8_t wrapped[FRAME_CAP];
+    size_t sealed_n = 0U;
+    size_t wrapped_n = 0U;
+    dmp_frame_spec spec = {0};
     dmp_time_ms now = 20000U;
+    dmp_status status;
 
     if (fixture == NULL || !make_pair(&env, &port, fixture, NULL, NULL, 0) ||
         !drive_nn(&env, &index) || !activate(&env, index)) {
@@ -6726,24 +6800,43 @@ static int test_protected_sample_invalid_telem(void)
     CHECK(boot_node(&right, 0, 64U, 16U, now) == 0);
     CHECK(bind_pair(&env, index) == 0);
 
-    /* The endpoint transports opaque bytes; the application rejects both
-     * short and schema-invalid SAMPLE-1 TELEM payloads before state changes. */
-    CHECK(dmp_endpoint_submit_telem(&left.endpoint, 1U, span(telem, 15U), now) == DMP_OK);
+    /* A short frame is within the transmit cap, but the pre-acceptance
+     * SAMPLE-1 validator rejects it before any delivery or receipt. */
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 1U, false, span(telem, 15U), (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) == DMP_OK);
     left.wire.now = now;
     CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK);
-    CHECK(deliver_all(&left, &right, now) == 0);
-    CHECK(right.app.telems == 1);
+    CHECK(left.wire.n == 1);
+    CHECK(deliver_one(&left, &right, 0, now, &status) == 0 && status == DMP_MALFORMED);
+    left.wire.n = 0;
+    CHECK(right.app.telems == 0 && right.wire.n == 0);
     CHECK(sample_observe_telem(&state, span(telem, 15U)) != 0);
     CHECK(state.synchronized == 0 && state.violations == 0);
 
-    CHECK(dmp_endpoint_submit_telem(&left.endpoint, 1U, span(telem, sizeof telem), now + 1U) ==
-          DMP_OK);
-    left.wire.now = now + 1U;
-    CHECK(dmp_endpoint_poll(&left.endpoint, now + 1U) == DMP_OK);
-    CHECK(deliver_all(&left, &right, now + 1U) == 0);
-    CHECK(right.app.telems == 2);
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 1U, false, span(telem, sizeof telem),
+                                   (dmp_bytes){0}, now + 1U, &(dmp_reliability_handle){0}) ==
+          DMP_LIMIT_EXHAUSTED);
+    CHECK(left.wire.n == 0);
+    spec.fields.type = DMP_TYPE_DATA;
+    spec.fields.options = DMP_OPT_SEQ;
+    spec.fields.seq = 700U;
+    spec.payload = span(telem, sizeof telem);
+    CHECK(dmp_hs_seal_logical(env.initiator, index, &spec, sealed, sizeof sealed, &sealed_n) ==
+          DMP_HS_OK);
+    CHECK(wrap_core(sealed, sealed_n, wrapped, sizeof wrapped, &wrapped_n));
+    CHECK(dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n), now + 1U) ==
+          DMP_LIMIT_EXHAUSTED);
+    CHECK(right.app.telems == 0 && right.wire.n == 0);
     CHECK(sample_observe_telem(&state, span(telem, sizeof telem)) != 0);
     CHECK(state.synchronized == 0 && state.violations == 0);
+
+    CHECK(sample1_telem(telem, 9U, 1U, 300U) == SAMPLE1_TELEM_BYTES);
+    spec.fields.seq++;
+    spec.payload = span(telem, SAMPLE1_TELEM_BYTES);
+    CHECK(dmp_hs_seal_logical(env.initiator, index, &spec, sealed, sizeof sealed, &sealed_n) ==
+          DMP_HS_OK);
+    CHECK(wrap_core(sealed, sealed_n, wrapped, sizeof wrapped, &wrapped_n));
+    CHECK(dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n), now + 2U) == DMP_OK);
+    CHECK(right.app.telems == 1 && right.wire.n == 0);
 
     close_session(&env);
     return 0;
@@ -6821,7 +6914,7 @@ static int run_protected_sample_fragmented_result(int valid_result)
             right.wire.now = now + 2U + fragment;
             status = dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n),
                                      now + 2U + fragment);
-            CHECK(status == DMP_DUPLICATE);
+            CHECK(status == DMP_CANCELLED);
             CHECK(right.endpoint.reassembly.storage.assemblies[0].live == 0U);
         }
         CHECK(right.app.results == 0 && right.senders[request.slot].live != 0U &&
@@ -7126,7 +7219,6 @@ static int test_retained_rejection_reassembly(void)
     size_t wrapped_n = 0U;
     int queued;
     uint32_t validator_calls;
-    uint32_t wire_status = 0U;
     dmp_frame_spec spec;
     dmp_time_ms now = 20000U;
 
@@ -7168,27 +7260,27 @@ static int test_retained_rejection_reassembly(void)
     CHECK(dmp_hs_seal_logical(env.responder, index, &spec, sealed, sizeof sealed, &sealed_n) ==
           DMP_HS_OK);
     CHECK(wrap_core(sealed, sealed_n, wrapped, sizeof wrapped, &wrapped_n) == 1);
-    CHECK(dmp_endpoint_rx(&left.endpoint, span(wrapped, wrapped_n), now) == DMP_INCOMPLETE);
+    CHECK(dmp_endpoint_rx(&left.endpoint, span(wrapped, wrapped_n), now) == DMP_MALFORMED);
 
     spec.fields.fragment.index = 1U;
     spec.payload = span(fragmented_body + 16U, 16U);
     CHECK(dmp_hs_seal_logical(env.responder, index, &spec, sealed, sizeof sealed, &sealed_n) ==
           DMP_HS_OK);
     CHECK(wrap_core(sealed, sealed_n, wrapped, sizeof wrapped, &wrapped_n) == 1);
-    CHECK(dmp_endpoint_rx(&left.endpoint, span(wrapped, wrapped_n), now) == DMP_OK);
+    CHECK(dmp_endpoint_rx(&left.endpoint, span(wrapped, wrapped_n), now) == DMP_MALFORMED);
     CHECK(g_sample1_validator_calls == validator_calls);
     CHECK(left.app.accepts == 0);
     CHECK(left.app.assembled == 0);
     CHECK(left.endpoint.reassembly.storage.assemblies[0].live == 0U);
     CHECK(left.endpoint.reassembly.storage.tombstones[0].state ==
-          DMP_REASSEMBLY_TOMBSTONE_REJECTED);
+          DMP_REASSEMBLY_TOMBSTONE_UNUSED);
 
     left.wire.now = now;
     CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK);
-    CHECK(left.wire.n == queued + 1);
-    CHECK(protected_err_status(left.wire.q[queued].frame, left.wire.q[queued].len, now,
-                               &wire_status));
-    CHECK(wire_status == 7U);
+    CHECK(left.wire.n == queued);
+    CHECK(expect_request_rejection(&env, 122U, DMP_OPT_ACK_REQ,
+                                   span(&invalid_opcode, sizeof invalid_opcode), 0, 7U, now));
+    CHECK(g_sample1_validator_calls == validator_calls);
     close_session(&env);
     return 0;
 }
@@ -7669,7 +7761,7 @@ static int test_rotation(void)
         const uint8_t data[] = {0xA1U, 0xB2U, 0xC3U};
         int old_submits;
         right.wire.drop_remaining = 1;
-        CHECK(dmp_endpoint_submit_data(&right.endpoint, 2U, span(data, sizeof data), span(NULL, 0U),
+        CHECK(dmp_endpoint_submit_data(&right.endpoint, 2U, true, span(data, sizeof data), span(NULL, 0U),
                                        now, &handle) == DMP_OK);
         right.wire.now = now;
         CHECK(dmp_endpoint_poll(&right.endpoint, now) == DMP_OK);
@@ -7709,7 +7801,7 @@ static int test_rotation(void)
         CHECK(dmp_endpoint_poll(&right.endpoint, now + 100U) == DMP_OK);
         CHECK(right.wire.submits == old_submits);
         CHECK(right.wire.n == 0);
-        CHECK(dmp_endpoint_submit_data(&right.endpoint, 2U, span(data, sizeof data), span(NULL, 0U),
+        CHECK(dmp_endpoint_submit_data(&right.endpoint, 2U, true, span(data, sizeof data), span(NULL, 0U),
                                        now + 100U, &handle) == DMP_OK);
         right.wire.now = now + 100U;
         CHECK(dmp_endpoint_poll(&right.endpoint, now + 100U) == DMP_OK);
@@ -7722,8 +7814,8 @@ static int test_rotation(void)
         {
             uint8_t telem[SAMPLE1_TELEM_BYTES];
             CHECK(sample1_telem(telem, 42U, 1U, 900U) == sizeof telem);
-            CHECK(dmp_endpoint_submit_telem(&left.endpoint, 1U,
-                                            span(telem, sizeof telem), now + 100U) == DMP_OK);
+            CHECK(dmp_endpoint_submit_data(&left.endpoint, 1U, false,
+                                            span(telem, sizeof telem), (dmp_bytes){0}, now + 100U, &(dmp_reliability_handle){0}) == DMP_OK);
             left.wire.now = now + 100U;
             CHECK(dmp_endpoint_poll(&left.endpoint, now + 100U) == DMP_OK);
             CHECK(deliver_all(&left, &right, now + 100U) == 0);
@@ -7921,7 +8013,7 @@ static int test_drain_retain(void)
     uint32_t next_resp = 0U;
     uint32_t later_init = 0U;
     uint32_t later_resp = 0U;
-    uint8_t body[16];
+    uint8_t body[64];
     uint8_t rejected_body[32];
     uint8_t ext[3];
     uint8_t sealed[MTU];
@@ -7972,8 +8064,8 @@ static int test_drain_retain(void)
     spec.fields.options = (uint8_t)(DMP_OPT_SEQ | DMP_OPT_FRAG | DMP_OPT_EXT);
     spec.fields.seq = 8U;
     spec.fields.fragment.index = 0U;
-    spec.fields.fragment.chunk_size = 16U;
-    spec.fields.fragment.total_size = 32U;
+    spec.fields.fragment.chunk_size = sizeof body;
+    spec.fields.fragment.total_size = 320U;
     spec.extensions = span(ext, sizeof ext);
     spec.payload = span(body, sizeof body);
     env.now = accept_at;
@@ -8130,7 +8222,7 @@ static int test_context(void)
     uint64_t boot = 0U;
     uint8_t bootstrap[512];
     uint8_t replay_eph[32];
-    uint8_t payload[2] = {0x41, 0x42};
+    uint8_t payload[SAMPLE1_TELEM_BYTES];
     uint8_t sealed[MTU];
     uint8_t wrapped[FRAME_CAP];
     uint8_t fresh_wrapped[FRAME_CAP];
@@ -8157,8 +8249,9 @@ static int test_context(void)
     boot = dmp_hs_boot_epoch(env.initiator, index);
     CHECK(old_cid != 0U);
     CHECK(boot != 0U);
+    CHECK(sample1_telem(payload, 1U, 2U, 300U) == sizeof payload);
     memset(&spec, 0, sizeof spec);
-    spec.fields.type = (uint8_t)DMP_TYPE_TELEM;
+    spec.fields.type = (uint8_t)DMP_TYPE_DATA;
     spec.fields.options = (uint8_t)DMP_OPT_SEQ;
     spec.fields.seq = 4U;
     spec.payload = span(payload, sizeof payload);
@@ -8323,7 +8416,7 @@ enum {
   P23_OP_COMPLETE = 5,
   P23_OP_POLL = 6,
   P23_OP_COMPLETE_SAMPLE = 7,
-  P23_OP_SUBMIT_TELEM = 8,
+  P23_OP_SUBMIT_SAMPLE = 8,
   P23_OP_SUBMIT_FRESH_REQ = 9,
   P23_OP_SUBMIT_FRESH_DATA = 10,
   P23_OP_COMPLETE_TX = 11,
@@ -8730,10 +8823,10 @@ static const uint8_t *p23_expected_profile_hash(uint8_t profile_id) {
 /* SHA-256 of tests/peer/fixtures/r7-tombstone-pressure.json. Keep this
  * test-only identity separate from production deployment profile hashes. */
 static const uint8_t p23_hash_radio_tombstone_pressure[32] = {
-    0x0aU, 0xb1U, 0x02U, 0xc8U, 0xb1U, 0x3bU, 0x99U, 0xb5U,
-    0x06U, 0x53U, 0x9aU, 0x78U, 0xa8U, 0x7bU, 0xf5U, 0xf0U,
-    0xc4U, 0xf5U, 0x4dU, 0x9cU, 0x3eU, 0x7cU, 0x04U, 0xdfU,
-    0xd5U, 0x92U, 0x35U, 0xa1U, 0x77U, 0x95U, 0x7aU, 0xe3U};
+    0x03U, 0x66U, 0xbfU, 0x0cU, 0x1dU, 0xe8U, 0x13U, 0xb9U,
+    0xcaU, 0xd3U, 0xbeU, 0xdfU, 0xf5U, 0xb2U, 0xd0U, 0x74U,
+    0xd1U, 0x6bU, 0xa6U, 0x2cU, 0x89U, 0x7bU, 0x3eU, 0x48U,
+    0x1dU, 0xd1U, 0xfdU, 0xafU, 0x3aU, 0xbaU, 0xa6U, 0x98U};
 #endif
 
 static uint8_t p23_profile_id_for_hash(const uint8_t *profile_hash) {
@@ -8892,16 +8985,16 @@ static int p23_init(const uint8_t *profile_hash, const uint8_t *credential,
     memset(grants, 0, sizeof grants);
     grants[0].principal = ID_RESP;
     grants[0].service_id = 1U;
-    grants[0].permit = DMP_ENDPOINT_PERMIT_TELEM | DMP_ENDPOINT_PERMIT_RESULT;
+    grants[0].permit = DMP_ENDPOINT_PERMIT_DATA | DMP_ENDPOINT_PERMIT_RESULT;
     grants[1].principal = ID_INIT;
     grants[1].service_id = 1U;
     grants[1].permit = DMP_ENDPOINT_PERMIT_REQ;
     grants[2].principal = ID_INIT;
     grants[2].service_id = 2U;
-    grants[2].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT;
+    grants[2].permit = OPAQUE_ACTIONS;
     grants[3].principal = ID_RESP;
     grants[3].service_id = 2U;
-    grants[3].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT;
+    grants[3].permit = OPAQUE_ACTIONS;
     if (dmp_endpoint_set_grants(&right.endpoint, grants, 4U) != DMP_OK) {
       close_session(&p23_env);
       p23_initialized = 0;
@@ -9204,7 +9297,7 @@ static int p23_submit_data(uint32_t service_id, const uint8_t *payload,
     return 0;
   }
   if (!p23_set_time(now)) return 0;
-  status = dmp_endpoint_submit_data(&right.endpoint, service_id,
+  status = dmp_endpoint_submit_data(&right.endpoint, service_id, true,
                                     span(payload, payload_size),
                                     span(token, token_size), now, &handle);
   if (status != DMP_OK) {
@@ -9261,8 +9354,8 @@ static int p23_submit_telem(uint32_t service_id, const uint8_t *payload,
     return 0;
   }
   if (!p23_set_time(now)) return 0;
-  status = dmp_endpoint_submit_telem(&right.endpoint, service_id,
-                                     span(payload, payload_size), now);
+  status = dmp_endpoint_submit_data(&right.endpoint, service_id, false,
+                                     span(payload, payload_size), (dmp_bytes){0}, now, &(dmp_reliability_handle){0});
   if (status != DMP_OK) {
     p23_endpoint_status = status;
     return 0;
@@ -9326,7 +9419,7 @@ static int p23_emit_response(uint8_t operation_status, p23_batch *batch,
   scalar[1] = (uint8_t)p23_bound;
   scalar[2] = (uint8_t)(right.app.have_pending != 0);
   scalar[3] = p23_initialized != 0 && right.endpoint.peers != NULL
-                  ? right.endpoint.peers[0].frag_live
+                  ? right.endpoint.peers[0].data.live
                   : 0U;
   if (!p23_append(body, body_capacity, &length, scalar, 4U)) {
     return 0;
@@ -9474,7 +9567,7 @@ static int p23_dispatch(uint8_t operation, const uint8_t *input,
            p23_complete_sample(now, input + 12U, payload_size) &&
            p23_drain_wire(batch);
   }
-  if (operation == P23_OP_SUBMIT_TELEM) {
+  if (operation == P23_OP_SUBMIT_SAMPLE) {
     if (input_size < 16U) {
       return 0;
     }

@@ -13,12 +13,14 @@ import subprocess
 EMBEDDED_DIR = Path(__file__).resolve().parents[2] / "embedded" / "espnow_dmp"
 PROFILES_DIR = Path(__file__).resolve().parents[3] / "profiles" / "deployments"
 FIRMWARE_MAIN = EMBEDDED_DIR / "main" / "main.c"
+TYPED_PROFILES = EMBEDDED_DIR / "qualification_profiles.h"
 DMP_COMPONENT_CMAKE = Path(__file__).resolve().parents[2] / "embedded" / "components" / "dmp" / "CMakeLists.txt"
 sys.path.insert(0, str(EMBEDDED_DIR))
 
 from serial_dmp_common import (
     MULTI_PEER_PROFILE_HASH,
     RETRY_2_PROFILE_HASH,
+    service2_frame_count,
     validate_ready_event,
 )
 
@@ -28,6 +30,13 @@ class TestProfileGeometry(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, str(Path(__file__).resolve().parents[3] /
                                  "tools" / "generate_embedded_profile_hashes.py"), "--check"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_generated_endpoint_and_runner_profile_inputs_are_current(self):
+        result = subprocess.run(
+            [sys.executable, str(EMBEDDED_DIR / "generate_profiles.py"), "--check"],
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -54,8 +63,13 @@ class TestProfileGeometry(unittest.TestCase):
 
     def test_embedded_composition_selects_the_installed_sec1_context(self):
         source = FIRMWARE_MAIN.read_text(encoding="utf-8")
-        self.assertIn("g_profile_config.security_mode = DMP_PROFILE_SECURITY_SEC1;", source)
+        self.assertIn(".security_mode = DMP_PROFILE_SECURITY_SEC1,",
+                      TYPED_PROFILES.read_text(encoding="utf-8"))
+        self.assertIn("g_profile_config = profile->config;", source)
         self.assertIn("context.security = 1U;", source)
+        self.assertIn("storage.maximum_grants = g_state.maximum_grants;", source)
+        self.assertIn("storage.validate_data = dmp_sample1_validate_data;", source)
+        self.assertIn("storage.read_time = hw_hs_now_ms;", source)
         self.assertIn("dmp_endpoint_init(&g_endpoint, &storage, now)", source)
         repository_root = Path(__file__).resolve().parents[3]
         endpoint_tests = (repository_root / "tests" / "endpoint" / "test_endpoint_sec.c").read_text(
@@ -84,7 +98,7 @@ class TestProfileGeometry(unittest.TestCase):
         self.assertEqual(services[1]["result_bytes"], 17)
 
     def test_embedded_profile_timing_matches_manifests(self):
-        source = FIRMWARE_MAIN.read_text(encoding="utf-8")
+        source = TYPED_PROFILES.read_text(encoding="utf-8")
         fields = (
             "frame_tx_ms",
             "queue_ms",
@@ -111,32 +125,13 @@ class TestProfileGeometry(unittest.TestCase):
             "tombstone_ms",
             "late_result_ms",
             "receipt_limit",
+            "data_local_lifetime_ms",
+            "data_completion_ms",
+            "data_settle_ms",
+            "receipt_repeat_gap_ms",
         )
         retry2_path = PROFILES_DIR / "test-direct-sample-retry-2-nnpsk0.json"
         multi_path = PROFILES_DIR / "test-direct-multi-peer-nnpsk0.json"
-        timing_start = source.index(
-            "    /* Keep runtime scheduling bounds",
-            source.index("static bool init_dmp_stack"),
-        )
-        retry_start = source.index(
-            '    if (strcmp(profile_name, "retry-2") == 0) {\n'
-            "        g_profile_config.queue_ms",
-            timing_start,
-        )
-        multi_start = source.index(
-            "    } else {\n        g_profile_config.queue_ms = 1000U;",
-            retry_start,
-        )
-        timing_end = source.index(
-            "\n    }\n\n    g_profile_config.recovery[0]",
-            multi_start,
-        )
-        common_source = source[timing_start:retry_start]
-        timing_sources = {
-            "retry-2": source[retry_start:multi_start],
-            "multi-peer": source[multi_start:timing_end],
-        }
-
         for profile_name, manifest_path in (
             ("retry-2", retry2_path),
             ("multi-peer", multi_path),
@@ -147,10 +142,19 @@ class TestProfileGeometry(unittest.TestCase):
                 **{field: manifest["timing"][field] for field in fields if field != "frame_tx_ms"},
             }
             self.assertEqual(set(expected), set(fields))
+            profile_start = source.index(f'.name = "{profile_name}"')
+            config_end = source.index(".service2_one_frame_bytes", profile_start)
+            initializer = source[profile_start:config_end]
             for field, value in expected.items():
-                assignment = rf"g_profile_config\.{field}\s*=\s*{value}U;"
+                assignment = rf"\.{field}\s*=\s*{value}U,"
                 with self.subTest(profile=profile_name, field=field):
-                    self.assertRegex(common_source + timing_sources[profile_name], assignment)
+                    self.assertRegex(initializer, assignment)
+
+    def test_service2_uses_one_frame_until_the_exact_data_mtu_boundary(self):
+        for profile, chunk, fragment_count in (("retry-2", 64, 4), ("multi-peer", 128, 2)):
+            with self.subTest(profile=profile):
+                self.assertEqual(1, service2_frame_count(profile, 219, chunk))
+                self.assertEqual(fragment_count, service2_frame_count(profile, 220, chunk))
 
     def test_embedded_handshake_buffers_cover_encoded_mtu(self):
         source = FIRMWARE_MAIN.read_text(encoding="utf-8")
@@ -202,7 +206,8 @@ class TestProfileGeometry(unittest.TestCase):
         self.assertIn("dmp_handshake_qual_diagnostic", firmware)
         self.assertIn('"provider-write"', handshake)
         self.assertIn('"boot-epoch-hash"', handshake)
-        self.assertIn("hs_cfg.budget.episode_work = 1000U", firmware)
+        self.assertIn("hs_cfg.budget = profile->handshake_budget;", firmware)
+        self.assertIn(".episode_work = 2000U,", TYPED_PROFILES.read_text(encoding="utf-8"))
 
     def test_multi_peer_manifest_geometry(self):
         multipeer_path = PROFILES_DIR / "test-direct-multi-peer-nnpsk0.json"

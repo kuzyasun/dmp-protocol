@@ -1,13 +1,13 @@
 # DMP v2 — Device Messaging Protocol Specification
 
-**Status:** implementation draft, revision 11\
-**Date:** 2026-09-26\
+**Status:** first-release contract, revision 12\
+**Date:** 2026-11-20\
 **Wire major version:** 2\
-**Document revision:** 11; not encoded in the VT byte\
+**Document revision:** 12; not encoded in the VT byte\
 **Payload:** opaque bytes; no required serializer\
 **Scope:** packet framing, stream bindings, message identity, optional delivery and fragmentation, transport-independent routing profiles
 
-> This unreleased draft uses document revision 11, SEC-1 profile revision 5 and BOOT_VERSION=2. Peers MUST explicitly agree on this revision and the selected modules/profile: VT=2 alone does not identify a compatible draft. Revision 11 makes SEC-1 optional in the reference deployment families, requires CRC32C on every NONE Core frame, and defines plaintext context/restart rules. It does not change SEC-1 bootstrap layout or protected-frame rules. Old manifest digests must not be reinterpreted under the new policy. Other draft encodings/policies are unsupported and MUST NOT be autodetected. A released wire format will require a stable version/profile compatibility policy.
+> This contract uses document revision 12, SEC-1 profile revision 6 and BOOT_VERSION=2. Peers MUST agree on the exact selected deployment. DATA carries application bytes with optional acknowledgement and fragmentation. Every NONE Core frame requires CRC32C. SEC-1 retains its bootstrap layout, protected framing and authenticated header rules.
 
 The informative [design tradeoffs and evaluation guide](DMP_v2_Design_Tradeoffs.md) records the prior-art review, candidate extensions and measurement plan. It does not allocate additional interoperable features.
 
@@ -50,7 +50,7 @@ DMP connects devices, gateways and applications over packet transports or explic
 
 Conformance is modular:
 
-| Module | Revision 11 status | Dependency |
+| Module | Revision 12 status | Dependency |
 |---|---|---|
 | Core packet encoder/parser | Defined | Agreed application/binding context |
 | Payload descriptor and extensions | Defined | Registry/profile agreement |
@@ -118,9 +118,9 @@ VT = (2 << 5) | TYPE
 | 2 | ERR | Correlated rejection/failure; STATUS required |
 | 3 | HELLO | SEC-1 bootstrap/confirmation; otherwise unsupported unless separately specified |
 | 4 | EVENT | Asynchronous event |
-| 5 | TELEM | Telemetry |
+| 5 | Reserved | Reject at endpoint; eligible for ordinary opaque relay forwarding |
 | 6 | ACK | Complete message accepted by final DMP endpoint |
-| 7 | DATA | Generic application bytes |
+| 7 | DATA | Application bytes, with optional acknowledgement and fragmentation |
 | 8 | FRAG_STATUS | SELECTIVE-32 missing-fragment feedback; integrity/authentication follows the endpoint instance mode; not a success receipt |
 | 9–23 | Reserved | Reject at endpoint unless assigned by a later agreed revision |
 | 24–31 | Profile-defined | Meaning requires an agreed application profile |
@@ -220,7 +220,9 @@ For a NONE endpoint instance, the application/platform MUST supply one fresh ran
 
 A local `(namespace, node_id, epoch)` has one monotonically increasing SEQ allocator shared across all peers, services and message types, including ACK and FRAG_STATUS. SEQ MUST NOT wrap. Endpoint instances sharing an allocator may share this identity; instances with independent allocators MUST use distinct epochs. A new local epoch requires explicit endpoint/context replacement and the applicable outstanding-work termination rules. A receiving packet MUST NOT select or replace a configured epoch.
 
-SEQ is REQUIRED for ACK_REQ, ACK, every REQ/RSP/ERR, FRAG, SECURITY and all DMP mesh forwarding. Simple best-effort DATA/EVENT/TELEM may omit it when none of those features requires identity.
+SEQ is REQUIRED for ACK_REQ, ACK, every REQ/RSP/ERR, FRAG, SECURITY and all DMP mesh forwarding. Simple best-effort DATA/EVENT may omit it when none of those features requires identity. In the protected SEC-1 traffic namespace own SEQ zero is reserved in each direction for FINISH or READY. Reject any other protected traffic record that claims own SEQ zero, including while waiting for READY.
+
+For locally received frames with an own key in an established namespace, compare the key against the applicable active assemblies, retained fences, and retained acceptance and correlation records before message-specific mutation. Apply the existing identity and authorization domains. TYPE, ACK_REQ, service, FRAG presence and geometry, the payload descriptor and other immutable fields are compared metadata. A mismatch MUST NOT deliver data, send a receipt, reserve an assembly, bind or consume an S7 token, prepare a grant or rejection, insert history, or affect feedback. This applies when the retained or incoming record is DATA and the other is a different type. Check the frame's own SEQ independently of its REPLY_TO. Packet replay marking after AEAD remains an earlier, separate transition.
 
 ## 6. Extensions and registries
 
@@ -339,6 +341,19 @@ DMP ACK_REQ to group/broadcast destinations is forbidden in the base profile to 
 
 Underlying reliable streams do not prove operation execution. Applications may choose ACK_REQ=0 on such bindings and define their own result policy. Once ACK_REQ=1 is selected, the receipt/result rules of this section remain mandatory; a reliable transport does not waive them. Public UDP bindings additionally require congestion-aware sending; bounded retries alone do not constitute a complete Internet congestion-control policy.
 
+### DATA delivery
+
+The sender chooses ACK_REQ once for the entire DATA message within the resolved service's admitted modes. The endpoint applies the same logical receive interface in all four combinations.
+
+| ACK_REQ | One frame | Fragmented |
+|---|---|---|
+| 0 | Deliver once per admitted frame with no receipt state | Deliver after full reassembly; retain a completion fence and send no feedback |
+| 1 | Reserve reliable acceptance history, deliver once and offer ACK | Reassemble using retry-all or eligible SELECTIVE-32, then reserve acceptance history, deliver once and offer ACK |
+
+Before DATA can change message state, bound and check the frame's structure and integrity or authenticated SEC-1 packet replay, resolve the configured source and application service, check source permission, mode and profile geometry, then check retained keys under §5. For a new S7-required identity, check token eligibility without mutation before any schema validation or binding. Before final new-message acceptance, apply required schema validation to the complete bytes and recheck applicable local receive deadlines and required token freshness using the receiver's monotonic time after validation. The assembly deadline applies only to fragmented messages. The sender's local deadline is absent from the wire. The serialized application validation callback may inspect the bytes for the call and MUST return an acceptance decision without reentering the endpoint. Opaque services apply their protocol and profile checks. Rejected messages have no DATA delivery callback or success ACK. The logical delivery callback supplies the resolved service and source, with payload bytes borrowed for that call only.
+
+An accepted reliable duplicate can repeat its receipt under the retained receipt budget even after its S7 lease expires, provided current authorization, integrity, geometry and retained identity/metadata checks succeed. It does not trigger new validation or application delivery. A repeated ACK keeps the original ACK's own SEQ and REPLY_TO. SEC-1 protects each newly sent copy with a fresh PN. Relay cooldown, forward count and expiry apply to the repeated ACK's shared identity. In routed profiles eligible repeats obey the admitted minimum repeat gap after the previous ACK's local terminal completion. Copies received earlier do not spend the repeat budget. Unfragmented best-effort DATA adds no acceptance history. A key untracked by any other applicable record has no logical duplicate-delivery guarantee in this case.
+
 ### 8.1 Reliable request/result exchange
 
 Every admitted REQ with ACK_REQ uses this exchange behavior and requires SEQ. A service that does not support reliable request/result exchange must reject it before execution. REQ, RSP, ERR, ACK and REPLY_TO retain their defined message meanings. Each request has at most one terminal application result; progress events, streaming results and cancellation commands require separate application definitions. Implementations that support only telemetry or generic reliable DATA/EVENT need not implement the request/result module.
@@ -372,6 +387,8 @@ A result timeout, local cancellation or lost result ACK does not undo a remote o
 ### 8.2 Timing and retention contract
 
 Each deployment MUST state finite bounds for queue residence, one-way accepted delivery delay, request processing, receipt delay, retry horizons and late results. Define each horizon from a specified event (for example, first transmission or result creation); implementations MUST NOT silently reset an absolute deadline on a duplicate.
+
+An accepted DATA receipt awaiting a return opportunity stays scheduled in its retained acceptance record. Its latest legal start is the earlier of acceptance plus the profile's receipt delay and the retained record's expiry. Temporary adapter or control-capacity backpressure keeps that deadline. A matching retry can request another receipt under the retained identity and repeat budget. Pending offers for the same identity share their existing latest start.
 
 The receipt timeout MUST accommodate the applicable transmission schedule, forward delivery, receiver receipt delay and return delivery. A fragmented attempt cannot time out solely because its earlier slices were sent while later slices are still within the admitted transmission schedule. Sender APIs distinguish queued, transmitting, awaiting receipt and awaiting result; expiry may cancel unsent work in any state.
 
@@ -408,7 +425,7 @@ TO_ROOT is valid only when the context selects one concrete root. Anycast/failov
 
 A node may be an endpoint, relay, gateway or a combination. Leaf nodes need not relay. Forwarding requires SEQ, ROUTE and a resolvable full message identity. A radio address is only a local neighbor locator.
 
-The selected mesh profile, network namespace, eligible relay roles, limits and retry policy are configured consistently. Mesh-control traffic cannot be smuggled into arbitrary TELEM fields; any discovery/control messages need their own specified service and schema.
+The selected mesh profile, network namespace, eligible relay roles, limits and retry policy are configured consistently. Mesh discovery and control each require an explicitly specified service and schema.
 
 ### 10.2 Static unicast
 
@@ -477,6 +494,8 @@ While an assembly is incomplete, a conflicting plaintext slice for an already re
 The deployment defines maximum frame size, message size, fragment count, concurrent assemblies, per-origin active-assembly and terminal-tombstone quotas, and an absolute reassembly lifetime beginning with the first accepted slice. Inactivity timeouts may shorten that lifetime. Duplicates do not extend either lifetime. On expiry, the receiver releases payload storage and records a bounded tombstone for that message identity and association until that identity context is retired. If a completed fragmented message is terminally rejected before dispatch, the receiver likewise releases payload storage and retains a bounded tombstone so a fresh-PN replay cannot reopen the same identity. It MUST NOT reopen an expired or terminally rejected identity or evict its tombstone; a full tombstone quota refuses new assemblies for that peer. Quota failures reject new state rather than evicting active assemblies or terminal tombstones.
 
 Endpoint success ACK is sent only after full reassembly, complete validation and acceptance. All accepted-message deduplication rules in §7 then apply to later copies of any structurally valid, metadata-matching fragment. A cached ACK may be resent without reconstructing the message or retaining fragment payloads/hashes solely for that purpose. The ACK refers to the original accepted logical identity; the duplicate's bytes are not executed or newly accepted. Release reassembly storage when its application ownership allows, independently of receipt-record retention.
+
+For DATA, release assembly payload and active metadata immediately after the delivery callback returns. Retain the original on-wire immutable metadata, including FRAG geometry, in reliable acceptance history or the best-effort completion fence. A matching completed best-effort fragment is suppressed without a receipt or repair; conflicting metadata is rejected until the fence expires. When full DATA fails schema, deadline, freshness or final history admission, convert the already reserved fence to terminal rejection and release the payload in the same transition. Later copies cannot reopen that identity. The deployment sizes the finite completion horizon and capacity independently of active payload slots. Refuse a first slice if its required fence cannot be preserved. Only context retirement reclaims expired-incomplete or rejected fences; successful completion fences reclaim capacity at their declared horizon. SELECTIVE-32 timers and feedback are armed only for eligible acknowledged messages.
 
 Transparent relays MUST NOT re-fragment existing frames. An adapter must fit within the effective path MTU, use native lower-layer segmentation, or return a too-large outcome. Terminating gateways may reassemble and originate a new transfer under §17. A local reassembly bitmap is not a success acknowledgement; only an explicitly selected SELECTIVE-32 service emits FRAG_STATUS under the recovery annex.
 
@@ -589,7 +608,7 @@ CRC32C parameters: polynomial 0x1EDC6F41, reflected implementation polynomial 0x
 
 Coverage is every current core-frame byte from VT through the final payload byte; exclude the four-byte CRC trailer and any stream envelope. A relay modifying TTL MUST recompute this checksum. This checksum detects accidental corruption of the current forwarded frame. Because a relay can recompute it, it is not immutable-origin proof or cryptographic authentication.
 
-Every Core frame emitted or accepted by a NONE endpoint instance MUST set INTEGRITY and carry this CRC32C descriptor and trailer, including DATA, EVENT, TELEM, REQ, RSP, ERR, ACK, every fragment and FRAG_STATUS. A receiver validates the CRC before the frame may affect identity admission, reliability, feedback, reassembly, deduplication or application delivery. Missing/wrong descriptor or CRC failure is a local drop/rejection; it MUST NOT acknowledge, terminate or otherwise mutate an active exchange. Stream R also retains its independent mandatory outer CRC32C, so its NONE frames intentionally have both checks.
+Every Core frame emitted or accepted by a NONE endpoint instance MUST set INTEGRITY and carry this CRC32C descriptor and trailer, including DATA, EVENT, REQ, RSP, ERR, ACK, every fragment and FRAG_STATUS. A receiver validates the CRC before the frame may affect identity admission, reliability, feedback, reassembly, deduplication or application delivery. Missing/wrong descriptor or CRC failure is a local drop/rejection; it MUST NOT acknowledge, terminate or otherwise mutate an active exchange. Stream R also retains its independent mandatory outer CRC32C, so its NONE frames intentionally have both checks.
 
 INTEGRITY and SECURITY together are forbidden by Core/SEC-1. SEC-1 supplies a 16-byte authentication tag instead of a core CRC trailer; do not add Core CRC to protected records. Native link checksums and the mandatory Stream R envelope checksum have independent scope and can surround a SEC-1 frame. CRC32C does not authenticate a plaintext sender.
 
@@ -597,7 +616,7 @@ INTEGRITY and SECURITY together are forbidden by Core/SEC-1. SEC-1 supplies a 16
 
 Security mode is a required configuration value fixed for one endpoint instance before traffic: `NONE` or `SEC-1`. Every admitted peer/service of that instance uses the selected mode. Separate endpoint instances may select different modes. Mixed-mode peers/services in one instance, mode inference from received bytes, automatic downgrade, and retry-time mode changes are forbidden. A mode mismatch is rejected; it never falls back to NONE.
 
-`SECURITY=0` is plaintext mode, not an authenticated association. It requires the §13 Core CRC32C and explicit configured identity/context. Direct un-routed origin frames carry CONTEXT and ORIGIN_ID; routed origin frames carry CONTEXT and ROUTE source/destination. ACK, RSP, ERR and FRAG_STATUS use the full plaintext REPLY_TO tuple. A local configured node/service mapping and a valid CRC establish only configuration consistency. They do not prove the remote principal, confidentiality, cryptographic freshness, or resistance to spoofing/replay. Unknown origins and epochs cannot create or replace peer contexts from packet input. Applications install/replace bounded contexts through the endpoint API; replacement retires the old generation and applies the existing callback, pending-operation, late-reply and unknown-outcome rules.
+`SECURITY=0` is plaintext mode, not an authenticated association. It requires the §13 Core CRC32C and explicit configured identity/context. Direct un-routed origin frames carry CONTEXT and ORIGIN_ID; routed origin frames carry CONTEXT and ROUTE source/destination. ACK, RSP, ERR and FRAG_STATUS use the full plaintext REPLY_TO tuple. A local configured node/service mapping and a valid CRC establish only configuration consistency. They do not prove the remote principal, confidentiality, cryptographic freshness, or resistance to spoofing/replay. Unknown origins and epochs cannot create or replace peer contexts from packet input. Applications install/replace bounded contexts through the endpoint API; replacement retires the old generation and applies the existing callback, pending-operation, late-reply and unknown-outcome rules. Reclaiming receive fences for a configured NONE peer requires retiring its wire identity and installing a fresh remote epoch. A local handle-generation change alone cannot retire fences while the same remote origin/epoch can still be received.
 
 SECURITY=1 uses the normative [SEC-1 security annex](DMP_v2_Security_Profile.md). It defines both provisioned pairwise PSKs and authenticated public-key pairing, using Noise with fresh ephemeral key agreement. ChaCha20-Poly1305 is mandatory for SEC-1 endpoints; AES-256-GCM is optional. Both use full 16-byte tags. Core-only implementations may return unsupported; they MUST NOT dispatch ciphertext as a guessed payload codec.
 
@@ -695,6 +714,8 @@ Each adapter MUST document whether submission copies frame bytes or borrows them
 
 Cancellation requests do not themselves return ownership. A successful cancellation completion means that no driver/DMA access or future transmission from that submission remains possible; if cancellation cannot prevent transmission, its outcome must say so. Completion after disconnect, reset or timeout still has to settle each accepted submission exactly once. Submission handles MUST distinguish late completions from a later reuse of the same pool slot. Link-driver adapters MUST serialize access or otherwise make these ownership transitions race-free.
 
+A DATA adapter MUST declare a finite terminal settlement bound measured from the first applicable cancellation request, disconnect or submission deadline. The callback is still required if cancellation itself is refused. Exceeding that bound is an integration failure. It does not return a buffer or grant replacement credit. The matching callback must still settle the token when it arrives.
+
 Local transmission completion releases that encoded frame buffer; it is not a DMP receipt or operation result. Reliable sending separately retains the immutable logical message and the state needed for its allowed retries. SEC-1 retries require fresh PN and re-encryption, so an in-flight protected frame cannot be rewritten for a retry. Sensitive logical/plaintext buffers must remain valid for their retry lifetime and be erased when their last owner releases them. Shared immutable forwarding buffers require explicit references or copies when multiple interfaces are in flight.
 
 An adapter MUST return bounded backpressure rather than wait indefinitely in a protocol callback. Caller-owned fixed pools are RECOMMENDED for predictable memory use. Zero-copy forwarding is an implementation option; authenticated decryption, framing or reassembly may still require separate storage. No zero-copy claim overrides the ownership rules above.
@@ -720,7 +741,7 @@ Terminating gateways that reassemble/re-fragment or translate schemas must use a
 
 The core has no persistent-connection requirement. A deployment may use leaf sleep schedules, native low-power buffering or configured receive windows. A sleeping node is not a reliable always-available relay merely because it supports the mesh parser.
 
-Queues are bounded by bytes/count and lifetime. Applications distinguish replaceable telemetry from nonreplaceable commands; a local queue may coalesce unsent telemetry only before immutable message identity/security material is committed, or by explicitly canceling the old message and allocating a new one.
+Queues are bounded by bytes, count and lifetime. Applications own sampling cadence, semantic ordering, and replacement of pending updates. An accepted DATA submission has immutable content for its lifetime. Replacement of a pending application update does not replace bytes already admitted by the endpoint.
 
 Origin expiry bounds retries and local queue residence, but does not automatically expire delayed remote copies. Commands requiring end-to-end expiry must carry a profile-defined authenticated deadline or use an agreed maximum-age protocol with an explicit clock model. Wall-clock timestamps and relative age are not interchangeable. No generic on-wire EXPIRY encoding is allocated in this revision.
 
@@ -751,6 +772,12 @@ The local send API SHOULD accept a monotonic latest-start deadline. At each queu
 On expiry, stop new submissions and request cancellation of queued adapter work under §16.2. If no bytes of any attempt could have reached the peer, report local expiry before transmission. If any fragment/attempt may have been transmitted, report the unresolved remote outcome as unknown; cancellation cannot retract it. Do not free in-flight buffers before completion or discard already required acceptance/deduplication records. Remote command freshness continues to use the application policy and, where selected, SEC-1 freshness tokens.
 
 The API MUST distinguish local queue admission, local transmission, peer receipt and application result. Expose bounded counters for queue refusals, expired/coalesced samples, retransmissions, assembly timeouts, high-water memory usage, security admission drops and authentication failures. Diagnostics MUST NOT expose secrets or confidential payloads; externally accessible diagnostics require service authorization. Service-name lookup may come from a generated deployment manifest, but does not imply an on-wire dynamic alias or discovery protocol.
+
+One DATA submit operation takes the destination, resolved service, explicit ACK choice, complete payload and optional S7 token, and returns a generation-safe transfer handle on admission. Check policy, worst admitted headers and complete payload geometry before committing sequence/storage. Accepted submission copies the logical payload once into caller-provisioned bounded endpoint storage. Admission refusal creates no transfer or completion obligation; the caller retains its bytes in either case.
+
+For best-effort DATA, compute one absolute deadline from successful logical admission and the profile's local lifetime. Check it before every adapter submission. BUSY and retryable definitely-unsent outcomes consume the profile's local attempt allowance for that slice; defer any retry to a subsequent eligible turn without extending the deadline. A possibly transmitted slice is never retried by the best-effort policy. Stop at permanent failure, infeasibility, attempt exhaustion, cancellation or deadline. Acknowledged DATA retains its existing reliable retry and receipt horizons. No new submission begins at or after the applicable deadline.
+
+Report local TX as complete only if all slices obtain confirmed local success, including an in-flight final slice whose terminal success arrives after the submission deadline. Report definite unsent only if no slice could have been transmitted; otherwise incomplete transmission is partial or uncertain. Final local TX classification waits for any outstanding terminal outcomes. A matching peer ACK is a separate event and can precede local terminal completion. Stop new work when terminal, request cancellation of outstanding work where applicable, and keep adapter-owned bytes pinned until its terminal callback. Register each live adapter token before invoking the adapter, including synchronous COPY or BORROW completion. Settle a live token once even after peer/context replacement; discard only unknown or settled adapter tokens at that boundary. Release actual resources before the once-only transfer release event and the coalescible credit signal. Credit must also wake a waiter without a transfer when shared capacity returns. Callbacks schedule another serialized loop turn; a stale publisher generation cannot affect a newer one.
 
 ## 19. Capability configuration and HELLO
 
@@ -848,15 +875,15 @@ Unsupported modules SHOULD be removable at build time, including routing, reasse
 
 ## 22. Wire examples and conformance vectors
 
-All examples below use revision 11 encodings. Contextual identities are explicitly stated where omitted on wire. Protected examples and all cryptographic inputs/outputs are supplied separately in §22.11 and the normative annex. SELECTIVE-32 header/plaintext examples and mandatory loss cases are in its annex §R6; complete protected feedback vectors are an implementation verification deliverable. NONE examples additionally require the Core CRC32C descriptor and trailer; SEC-1 examples retain their authentication tag without Core INTEGRITY.
+All examples below use revision 12 encodings. Contextual identities are explicitly stated where omitted on wire. Protected examples and all cryptographic inputs/outputs are supplied separately in §22.11 and the normative annex. SELECTIVE-32 header/plaintext examples and mandatory loss cases are in its annex §R6; complete protected feedback vectors are an implementation verification deliverable. NONE examples additionally require the Core CRC32C descriptor and trailer; SEC-1 examples retain their authentication tag without Core INTEGRITY.
 
-### 22.1 Minimal telemetry
+### 22.1 Minimal best-effort DATA
 
 ```text
-45 02 AA BB
+47 02 AA BB
 ```
 
-VT=0x45 (v2, TELEM), HDR_LEN=2, opaque payload `AA BB`. Header overhead: 2 bytes.
+VT=0x47 (v2, DATA), HDR_LEN=2, opaque payload `AA BB`. Header overhead: 2 bytes.
 
 ### 22.2 Reliable direct request
 
@@ -876,10 +903,10 @@ The receiver's ACK, with independently allocated SEQ=8:
 
 OPTIONS=SEQ|EXT. EXT_TAG=5 means extension 1 REPLY_TO with C=1,U=0. EXT_LEN=11 includes the fixed eight-byte epoch. Referenced identity `(1,10,7,42)`. ACK's own identity is `(1,20,9,8)` from its direction's binding context. Payload is empty. SECURITY=0 requires this full reference even though the binding supplies implicit own identity.
 
-### 22.3 Explicit-context routed telemetry
+### 22.3 Explicit-context routed best-effort DATA
 
 ```text
-45 11 85 51 30 1B 0B 09 01 07 00 00 00 00 00 00 00 AA
+47 11 85 51 30 1B 0B 09 01 07 00 00 00 00 00 00 00 AA
 ```
 
 SEQ=81, route TTL=3/TO_ROOT, source=27. CONTEXT tag=11 (ID 2, C=1,U=1), length=9, namespace=1, epoch=7 as u64LE. HDR_LEN=17; payload `AA`. Identity `(1,27,7,81)`. With the same context unambiguously preconfigured and CONTEXT omitted, the header would be six bytes instead of seventeen.
@@ -919,9 +946,9 @@ COBS input [11 00 22]: encoded [02 11 02 22], delimiter excluded
 COBS input [11 repeated 254 times]: FF [11 repeated 254 times] 01 (256 bytes)
 COBS input [11 repeated 255 times]: FF [11 repeated 254 times] 02 11 (257 bytes)
 COBS input [11 repeated 508 times]: FF [11 repeated 254 times] FF [11 repeated 254 times] 01 (511 bytes)
-Stream L carrying minimal telemetry: 44 4D 50 04 45 02 AA BB
-Core telemetry with CRC32C: 45 04 10 01 AA BB A3 D5 0E BD
-Stream R carrying minimal telemetry, including initial sync: 00 09 45 02 AA BB 39 EE 4C 1F 00
+Stream L carrying minimal DATA: 44 4D 50 04 47 02 AA BB
+Core DATA with CRC32C: 47 04 10 01 AA BB 60 75 82 66
+Stream R carrying minimal DATA, including initial sync: 00 09 47 02 AA BB B8 CD 2B A0 00
 ```
 
 The repetition notation specifies exact octets, not literal bracket text; COBS lengths exclude the delimiter. The shortened 254/508-byte-run encodings with their final `01` removed are noncanonical and MUST be rejected under §15.2. Stream R vectors must also cover CRC validation, the initial synchronization delimiter, zero bytes adjacent to full blocks and oversized candidate recovery. Application headers cannot substitute for those binding tests.

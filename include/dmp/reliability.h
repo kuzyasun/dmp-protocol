@@ -34,8 +34,15 @@ typedef enum {
     DMP_REL_EVENT_DATA_ACCEPTED,
     DMP_REL_EVENT_DATA_DELIVERED,
     DMP_REL_EVENT_DATA_UNKNOWN,
-    DMP_REL_EVENT_DATA_LOCAL_UNSENT
+    DMP_REL_EVENT_DATA_LOCAL_UNSENT,
+    DMP_REL_EVENT_DATA_RELEASED
 } dmp_reliability_event;
+
+typedef enum {
+    DMP_REL_DATA_LOCAL_COMPLETE = 0,
+    DMP_REL_DATA_LOCAL_UNSENT,
+    DMP_REL_DATA_LOCAL_UNCERTAIN
+} dmp_reliability_data_local_outcome;
 
 typedef enum {
     DMP_REL_SENDER_REQUEST = 0,
@@ -57,14 +64,15 @@ typedef struct {
     uint32_t service_id;
     uint32_t wire_status;
     dmp_bytes payload;
+    /* Meaningful only on DATA_RELEASED. */
+    dmp_reliability_data_local_outcome data_local_outcome;
 } dmp_reliability_notice;
 
 /* Notices are synchronous, serialized callbacks and must not reenter the
- * engine. For REQUEST_ACCEPTED and RESULT, payload is verified plaintext copied
- * to receive_payload and is valid only until this callback returns. Never
- * expose frame->payload for SECURITY frames. LATE_RESULT always has an empty
- * payload and is diagnostic only; it never repeats RESULT or the application
- * result callback. */
+ * engine. Accepted receive notices expose verified plaintext only until the
+ * callback returns. LATE_RESULT is diagnostic with an empty payload.
+ * DATA_DELIVERED reports peer acceptance. DATA_RELEASED follows once its sender
+ * and adapter slots are reusable, and carries the final local TX outcome. */
 typedef void (*dmp_reliability_notice_fn)(
     void *user, const dmp_reliability_notice *notice);
 
@@ -100,10 +108,10 @@ typedef dmp_status (*dmp_reliability_encode_fn)(
     void *context, const dmp_reliability_logical *logical, dmp_buffer out,
     size_t *written);
 
-/* frame remains the structural wire view. plaintext is supplied separately
- * because frame->payload is ciphertext for SECURITY frames. The caller must
- * already have verified integrity/authentication and resolved the association
- * and service. P10 accepts direct, unfragmented request/result traffic only. */
+/* The caller verifies integrity/authentication and resolves the association
+ * and service. Keep the original wire view including FRAG. Supply complete
+ * logical plaintext for new reliable acceptance, or the current slice for
+ * preflight and retained DATA duplicate processing. */
 typedef struct {
     const dmp_frame_view *frame;
     uint32_t service_id;
@@ -112,8 +120,8 @@ typedef struct {
      * already represented by the resolved service, descriptor, or full source/
      * REPLY_TO identity. Include unknown safe extensions exactly; exclude the
      * SECURITY TLV/PN and any per-transmission integrity value. Do not include
-     * ROUTE or FRAG (unsupported in P10). Empty is valid only when no such TLV
-     * is present. Matching retransmissions must supply identical bytes. */
+     * ROUTE or FRAG fields. Empty is valid only when no such TLV is present.
+     * Matching retransmissions must supply identical bytes. */
     dmp_bytes immutable_metadata;
 } dmp_reliability_input;
 
@@ -160,6 +168,7 @@ typedef struct {
     uint32_t chunk_size;
     uint32_t total_size;
     uint32_t sending_index;
+    uint32_t confirmed_mask;
     uint8_t feedback_valid;
     uint8_t burst_inflight;
     uint8_t burst_counted;
@@ -167,6 +176,7 @@ typedef struct {
     uint8_t freshness_live;
     uint8_t message_type;
     uint8_t context_retained;
+    uint8_t cancel_requested;
     uint8_t freshness_token[16];
 } dmp_reliability_sender_slot;
 
@@ -194,29 +204,40 @@ typedef struct {
 } dmp_reliability_result_slot;
 
 typedef struct {
+    /* Exclusive TX deadline while scheduled, otherwise repeat eligibility. */
+    dmp_time_ms next_time;
+    uint32_t seq;
+    uint32_t count;
+    uint8_t seq_valid;
+    uint8_t pending;
+    uint8_t scheduled;
+} dmp_reliability_receipt;
+
+typedef struct {
+    dmp_payload_descriptor descriptor;
+    uint32_t chunk_size;
+    uint32_t total_size;
+    uint8_t options;
+    uint8_t type;
+} dmp_reliability_rx_shape;
+
+typedef struct {
     uint64_t generation;
     uint8_t live;
     uint8_t decision; /* dmp_reliability_history_decision */
-    uint8_t type;
-    uint8_t ack_req;
-    uint8_t descriptor_flags;
     uint8_t context_retained;
-    uint8_t reserved[3];
     dmp_peer_handle peer;
     dmp_identity_handle context;
     uint32_t service_id;
-    uint32_t descriptor_codec;
-    uint32_t descriptor_schema;
-    uint32_t descriptor_version;
     uint16_t metadata_len;
-    uint16_t reserved2;
+    dmp_reliability_rx_shape shape;
     dmp_message_key source;
     dmp_message_origin destination;
     uint32_t wire_status;
     dmp_time_ms deadline;
     uint32_t result_slot;
     uint64_t result_generation;
-    uint32_t receipt_count;
+    dmp_reliability_receipt receipt;
 } dmp_reliability_history_slot;
 
 typedef struct {
@@ -231,6 +252,8 @@ typedef struct {
     dmp_reliability_handle request;
     dmp_message_key request_key;
     dmp_message_key result_key;
+    dmp_reliability_rx_shape result_shape;
+    dmp_reliability_receipt receipt;
     uint16_t result_metadata_len;
     uint16_t reserved2;
     uint32_t service_id;
@@ -243,18 +266,22 @@ typedef struct {
     uint8_t live;
     uint8_t control;
     uint8_t completion_ready;
-    uint8_t reserved;
+    uint8_t receipt_kind;
     uint8_t context_retained;
+    bool receipt_cancel_requested;
     dmp_peer_handle peer;
     dmp_identity_handle context;
     dmp_tx_token token;
     dmp_tx_outcome outcome;
-    dmp_time_ms completed_at;
+    union {
+        dmp_time_ms not_after;
+        dmp_time_ms completed_at;
+    };
     size_t frame_len;
     uint32_t sender_slot;
     uint64_t sender_generation;
-    uint32_t result_slot;
-    uint64_t result_generation;
+    uint32_t receipt_slot;
+    uint64_t receipt_generation;
 } dmp_reliability_adapter_slot;
 
 /* Every capacity is measured in elements or bytes, as its field name states.
@@ -301,6 +328,7 @@ typedef struct {
     uint8_t closing;
     uint8_t context_retained;
     uint8_t route_selected;
+    bool sender_credit_pending;
     uint32_t poll_peer_cursor;
     dmp_peer_handle selected_peer;
     dmp_identity_handle selected_context;
@@ -399,8 +427,8 @@ dmp_status dmp_reliability_abandon_request(dmp_reliability *engine,
 
 /* Process one already integrity/authentication/context/application-validated
  * input. Resolve and match full identity and service before changing exchange
- * state. A new REQ must have ACK_REQ, SEQ and supported direct/unfragmented
- * shape. An ACK-less REQ is recognized only when replaying a matching retained
+ * state. A new REQ must have ACK_REQ, SEQ and a complete logical plaintext.
+ * An ACK-less REQ is recognized only when replaying a matching retained
  * protocol rejection.
  * Check its history key before admission: a cached rejection repeats only that
  * rejection, a cached acceptance never dispatches again, and metadata mismatch
@@ -423,12 +451,33 @@ dmp_status dmp_reliability_on_rx(dmp_reliability *engine,
  * matching retained request/result identity exists, DMP_OK when unseen, and
  * rejects metadata conflicts locally. retained_rejection is true only for a
  * matching cached rejection, and false for an accepted request/result or an
- * unseen identity. It may expire old records but does not accept a new request
- * or emit a notice. */
+ * unseen identity. It does not mutate retained state or emit a notice. */
 dmp_status dmp_reliability_req_is_retained(dmp_reliability *engine,
                                            const dmp_reliability_input *input,
                                            bool *retained_rejection,
                                            dmp_time_ms now);
+
+/* Read-only check of the frame's own key against non-expired reliable receive
+ * records. OK means unseen (including frames without SEQ). DUPLICATE means
+ * the retained immutable metadata matches. MALFORMED means a conflict.
+ * retained_rejection is optional. This operation never emits or expires state. */
+dmp_status dmp_reliability_own_is_retained(const dmp_reliability *engine,
+                                          const dmp_reliability_input *input,
+                                          bool *retained_rejection, dmp_time_ms now);
+
+/* Read-only new reliable DATA admission preflight with the complete payload.
+ * DUPLICATE means already accepted. Other outcomes match on_rx admission
+ * failures. Call with the same route/input/time after application checks and
+ * token binding without running any intervening state-mutating operation. */
+dmp_status dmp_reliability_data_can_accept(const dmp_reliability *engine,
+                                           const dmp_reliability_input *input,
+                                           dmp_time_ms now);
+
+/* Offer a receipt only for an existing matching DATA record. Plaintext may
+ * be the original slice. An unseen key produces no acceptance or history. */
+dmp_status dmp_reliability_repeat_data_receipt(dmp_reliability *engine,
+                                               const dmp_reliability_input *input,
+                                               dmp_time_ms now);
 
 /* Cache and send a protocol rejection for a request rejected before acceptance.
  * status must be 1..7. ACK_REQ may be absent only for a request being rejected;

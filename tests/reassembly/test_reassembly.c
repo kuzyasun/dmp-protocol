@@ -64,6 +64,7 @@ typedef struct {
     dmp_identity_handle ctx;
     dmp_reassembly_slot assemblies[MAX_ASM];
     dmp_reassembly_tombstone tombstones[MAX_TOMB];
+    dmp_reassembly_completion completions[MAX_TOMB];
     uint8_t payloads[MAX_ASM * MAX_MSG];
     uint8_t metadata[MAX_ASM * DMP_REASSEMBLY_METADATA_BYTES];
 } rig;
@@ -154,6 +155,7 @@ static frag base_frag(uint32_t seq, uint32_t index, uint32_t chunk, uint32_t tot
     memset(&frame, 0, sizeof frame);
     frame.ctx = g.ctx;
     frame.type = DMP_TYPE_DATA;
+    frame.extra = DMP_OPT_ACK_REQ;
     frame.seq = seq;
     frame.index = index;
     frame.chunk = chunk;
@@ -168,7 +170,10 @@ static frag base_frag(uint32_t seq, uint32_t index, uint32_t chunk, uint32_t tot
     return frame;
 }
 
-static dmp_status apply(const frag *frame, dmp_time_ms now, dmp_reassembly_handle *completed)
+typedef enum { APPLY, CHECK_ADMISSION, CHECK_RETAINED } fragment_operation;
+
+static dmp_status run_fragment(const frag *frame, dmp_time_ms now,
+                               fragment_operation operation, dmp_reassembly_handle *completed)
 {
     dmp_frame_view view;
     dmp_reassembly_input input;
@@ -254,7 +259,21 @@ static dmp_status apply(const frag *frame, dmp_time_ms now, dmp_reassembly_handl
     input.service_id = frame->service;
     input.plaintext = span(frame->plain, frame->nplain);
     input.immutable_metadata = span(frame->meta, frame->nmeta);
+    if (operation == CHECK_ADMISSION) {
+        return dmp_reassembly_can_accept_fragment(&g.engine, &input, now);
+    }
+    if (operation == CHECK_RETAINED) {
+        dmp_message_key source;
+        dmp_status status = dmp_identity_source_key(&view, &g.table, frame->ctx, now, &source);
+
+        return status == DMP_OK ? dmp_reassembly_preflight(&g.engine, source, &input, now) : status;
+    }
     return dmp_reassembly_on_fragment(&g.engine, &input, now, completed);
+}
+
+static dmp_status apply(const frag *frame, dmp_time_ms now, dmp_reassembly_handle *completed)
+{
+    return run_fragment(frame, now, APPLY, completed);
 }
 
 static int open_peer(uint32_t origin, uint64_t epoch, int secured, dmp_identity_handle *out)
@@ -298,6 +317,7 @@ static int gate_profile(void)
 }
 
 static int g_selective_boot;
+static uint32_t g_completion_boot;
 
 static int boot(uint32_t assemblies, uint32_t tombstones, uint32_t per_asm, uint32_t per_tomb,
                 uint32_t fragments, uint32_t chunk_bytes, uint32_t mtu, uint32_t assembly_ms,
@@ -316,8 +336,8 @@ static int boot(uint32_t assemblies, uint32_t tombstones, uint32_t per_asm, uint
     g.profile.default_service = 1U;
     g.profile.service_id[0] = 1U;
     g.profile.service_id[1] = 2U;
-    /* Reassembly does not read peers. 1 keeps slots >= peers * per-peer for the
-     * ordinary one-slot fixture. Assembly and tombstone quotas stay as passed. */
+    /* One peer keeps the ordinary per-peer and global quotas independently
+     * configurable, including the completion quota. */
     g.profile.peers = 1U;
     g.profile.operations_per_service = 1U;
     g.profile.assemblies_per_peer = per_asm;
@@ -333,6 +353,16 @@ static int boot(uint32_t assemblies, uint32_t tombstones, uint32_t per_asm, uint
     g.profile.return_mtu = mtu;
     g.profile.encoded_mtu = mtu;
     g.profile.assembly_ms = assembly_ms;
+    if (g_completion_boot != 0U) {
+        g.profile.data[0].max_bytes = MAX_MSG;
+        g.profile.data[0].modes = DMP_DATA_BEST_EFFORT | DMP_DATA_ACKNOWLEDGED;
+        g.profile.data[0].best_effort_fragmentation = true;
+        g.profile.data_completions_per_peer = g_completion_boot;
+        g.profile.data_completion_ms = 30U;
+        g.profile.data_local_lifetime_ms = 10U;
+        g.profile.data_local_attempts = 2U;
+        g.profile.data_settle_ms = 1U;
+    }
     if (g_selective_boot) {
         g.profile.recovery[0] = DMP_PROFILE_RECOVERY_SELECTIVE32;
         g.profile.recovery[1] = DMP_PROFILE_RECOVERY_SELECTIVE32;
@@ -375,6 +405,8 @@ static int boot(uint32_t assemblies, uint32_t tombstones, uint32_t per_asm, uint
     storage.payload_capacity = (size_t)assemblies * MAX_MSG;
     storage.metadata = g.metadata;
     storage.metadata_capacity = (size_t)assemblies * DMP_REASSEMBLY_METADATA_BYTES;
+    storage.data_completions = g.completions;
+    storage.data_completion_capacity = MAX_TOMB;
     if (gate_profile() != 0) {
         return 1;
     }
@@ -429,6 +461,8 @@ static int test_init_bounds(void)
     storage.payload_capacity = MAX_MSG;
     storage.metadata = g.metadata;
     storage.metadata_capacity = DMP_REASSEMBLY_METADATA_BYTES;
+    storage.data_completions = NULL;
+    storage.data_completion_capacity = 0U;
     CHECK(dmp_identity_table_init(&g.table, g.ids, 1U) == DMP_OK);
     CHECK(dmp_reassembly_init(&g.engine, &storage, &g.profile, &g.table) == DMP_INVALID_ARGUMENT);
     CHECK(g.engine.generation == 99U);
@@ -508,6 +542,8 @@ static int test_extra_storage(void)
     storage.payload_capacity = sizeof g.payloads;
     storage.metadata = g.metadata;
     storage.metadata_capacity = sizeof g.metadata;
+    storage.data_completions = g.completions;
+    storage.data_completion_capacity = MAX_TOMB;
     CHECK(gate_profile() == 0);
     CHECK(dmp_reassembly_init(&g.engine, &storage, &g.profile, &g.table) == DMP_OK);
     CHECK(g.assemblies[1].live == 9U);
@@ -1534,6 +1570,209 @@ static int test_selective_tail(void)
     return 0;
 }
 
+static int test_best_effort_completion(void)
+{
+    const uint8_t head[16] = {0x11U};
+    const uint8_t tail[16] = {0x22U};
+    dmp_reassembly_handle a_handle = sentinel();
+    dmp_reassembly_handle b_handle = sentinel();
+    dmp_reassembly_handle c_handle = sentinel();
+    dmp_reassembly_message message;
+    dmp_identity_handle other;
+    frag a;
+    frag b;
+    frag probe;
+    size_t expired = 1U;
+
+    g_selective_boot = 1;
+    g_completion_boot = 2U;
+    CHECK(boot(1U, 3U, 1U, 3U, 8U, 16U, MAX_MTU, 1000U, 0) == 0);
+    g_selective_boot = 0;
+    g_completion_boot = 0U;
+    CHECK(g.engine.storage.data_completion_capacity == 2U);
+
+    a = base_frag(10U, 0U, 16U, 32U, head, sizeof head);
+    a.extra = 0U;
+    a.meta = META_A;
+    a.nmeta = sizeof META_A;
+    save_state();
+    CHECK(run_fragment(&a, 10U, CHECK_RETAINED, NULL) == DMP_OK);
+    CHECK(run_fragment(&a, 10U, CHECK_ADMISSION, NULL) == DMP_OK);
+    CHECK(same_state() && g.completions[0].live == 0U);
+    CHECK(apply(&a, 10U, &a_handle) == DMP_INCOMPLETE);
+    CHECK(g.completions[0].live == 1U && g.tombstones[0].completion_slot == 1U);
+    CHECK(run_fragment(&a, 11U, CHECK_RETAINED, NULL) == DMP_INCOMPLETE);
+    save_state();
+    probe = a;
+    probe.type = DMP_TYPE_REQ;
+    probe.no_frag = 1;
+    CHECK(run_fragment(&probe, 11U, CHECK_RETAINED, NULL) == DMP_MALFORMED);
+    probe = a;
+    probe.extra = DMP_OPT_ACK_REQ;
+    CHECK(run_fragment(&probe, 11U, CHECK_RETAINED, NULL) == DMP_MALFORMED);
+    probe = a;
+    probe.no_frag = 1;
+    CHECK(run_fragment(&probe, 11U, CHECK_RETAINED, NULL) == DMP_MALFORMED);
+    CHECK(same_state());
+    CHECK(apply(&a, 12U, &a_handle) == DMP_DUPLICATE);
+    CHECK(dmp_reassembly_poll(&g.engine, 13U, &expired) == DMP_OK && expired == 0U);
+    CHECK(g.assemblies[0].collection_armed == 0U && g.assemblies[0].status_expected == 0U &&
+          g.assemblies[0].status_count == 0U);
+
+    a.index = 1U;
+    a.plain = tail;
+    CHECK(apply(&a, 14U, &a_handle) == DMP_OK);
+    CHECK(dmp_reassembly_get(&g.engine, a_handle, &message) == DMP_OK);
+    CHECK((message.fields.options & DMP_OPT_FRAG) == 0U);
+    CHECK(memcmp(message.payload.data, head, sizeof head) == 0);
+    CHECK(memcmp(message.payload.data + sizeof head, tail, sizeof tail) == 0);
+    CHECK(dmp_reassembly_release(&g.engine, a_handle) == DMP_INVALID_ARGUMENT);
+    CHECK(dmp_reassembly_finish_data(&g.engine, a_handle, 14U) == DMP_OK);
+    CHECK(dmp_reassembly_get(&g.engine, a_handle, &message) == DMP_STALE_HANDLE);
+    CHECK(g.assemblies[0].live == 0U && g.ids[g.ctx.slot].retained == 0U);
+    CHECK(g.payloads[0] == 0U && g.metadata[0] == 0U);
+    CHECK(g.tombstones[0].state == DMP_REASSEMBLY_TOMBSTONE_COMPLETED_DATA);
+    CHECK(g.completions[0].deadline == 44U);
+
+    b = a;
+    b.seq = 11U;
+    b.index = 0U;
+    b.plain = head;
+    CHECK(apply(&b, 15U, &b_handle) == DMP_INCOMPLETE);
+    CHECK(run_fragment(&a, 16U, CHECK_RETAINED, NULL) == DMP_DUPLICATE);
+    CHECK(apply(&a, 16U, &c_handle) == DMP_DUPLICATE && untouched(c_handle));
+    CHECK(g.assemblies[0].source.seq == b.seq && g.assemblies[0].received_bitmap == 1U);
+    b.index = 1U;
+    b.plain = tail;
+    CHECK(apply(&b, 17U, &b_handle) == DMP_OK && b_handle.slot == a_handle.slot);
+    CHECK(dmp_reassembly_get(&g.engine, b_handle, &message) == DMP_OK);
+    CHECK(message.payload.size == sizeof head + sizeof tail);
+    CHECK(dmp_reassembly_finish_data(&g.engine, b_handle, 17U) == DMP_OK);
+
+    probe = a;
+    probe.type = DMP_TYPE_EVENT;
+    CHECK(run_fragment(&probe, 18U, CHECK_RETAINED, NULL) == DMP_MALFORMED);
+    probe = a;
+    probe.extra = DMP_OPT_ACK_REQ;
+    CHECK(run_fragment(&probe, 18U, CHECK_RETAINED, NULL) == DMP_MALFORMED);
+    probe = a;
+    probe.no_frag = 1;
+    CHECK(run_fragment(&probe, 18U, CHECK_RETAINED, NULL) == DMP_MALFORMED);
+    probe = a;
+    probe.chunk = 8U;
+    probe.nplain = 8U;
+    CHECK(run_fragment(&probe, 18U, CHECK_RETAINED, NULL) == DMP_MALFORMED);
+    probe = a;
+    probe.meta = META_B;
+    CHECK(run_fragment(&probe, 18U, CHECK_RETAINED, NULL) == DMP_MALFORMED);
+    CHECK(open_peer(PEER_ID, PEER_EPOCH, 0, &other));
+    probe = a;
+    probe.ctx = other;
+    CHECK(run_fragment(&probe, 18U, CHECK_RETAINED, NULL) == DMP_OK);
+
+    probe = a;
+    probe.seq = 12U;
+    CHECK(run_fragment(&probe, 43U, CHECK_ADMISSION, NULL) == DMP_QUOTA_EXHAUSTED);
+    CHECK(apply(&probe, 43U, &c_handle) == DMP_QUOTA_EXHAUSTED);
+    CHECK(run_fragment(&a, 43U, CHECK_RETAINED, NULL) == DMP_DUPLICATE);
+    CHECK(g.completions[0].deadline == 44U);
+    CHECK(run_fragment(&a, 44U, CHECK_RETAINED, NULL) == DMP_OK);
+    CHECK(run_fragment(&probe, 44U, CHECK_ADMISSION, NULL) == DMP_OK);
+    CHECK(g.tombstones[0].state == DMP_REASSEMBLY_TOMBSTONE_COMPLETED_DATA);
+    CHECK(apply(&probe, 44U, &c_handle) == DMP_INCOMPLETE && untouched(c_handle));
+    CHECK(g.tombstones[0].state == DMP_REASSEMBLY_TOMBSTONE_RESERVED);
+    CHECK(g.tombstones[0].source.seq == probe.seq);
+    CHECK(dmp_reassembly_poll(&g.engine, 47U, &expired) == DMP_OK && expired == 0U);
+    CHECK(g.completions[1].live == 0U && g.tombstones[1].state == DMP_REASSEMBLY_TOMBSTONE_UNUSED);
+    return 0;
+}
+
+static int test_best_effort_terminal_fences(void)
+{
+    const uint8_t body[16] = {0x33U};
+    dmp_reassembly_handle handle = sentinel();
+    frag frame;
+    frag probe;
+    size_t expired = 0U;
+
+    g_completion_boot = 1U;
+    CHECK(boot(1U, 2U, 1U, 2U, 8U, 16U, MAX_MTU, 100U, 0) == 0);
+    g_completion_boot = 0U;
+    frame = base_frag(20U, 0U, 16U, 32U, body, sizeof body);
+    frame.extra = 0U;
+    probe = frame;
+    probe.service = 2U;
+    probe.ext = SVC2;
+    probe.next = sizeof SVC2;
+    CHECK(run_fragment(&probe, 1U, CHECK_ADMISSION, NULL) == DMP_UNSUPPORTED);
+    CHECK(apply(&probe, 1U, &handle) == DMP_UNSUPPORTED && untouched(handle));
+    CHECK(apply(&frame, 2U, &handle) == DMP_INCOMPLETE);
+    CHECK(dmp_reassembly_poll(&g.engine, 102U, &expired) == DMP_OK && expired == 1U);
+    CHECK(g.assemblies[0].live == 0U && g.completions[0].live == 0U);
+    CHECK(g.tombstones[0].state == DMP_REASSEMBLY_TOMBSTONE_EXPIRED);
+    probe = frame;
+    probe.type = DMP_TYPE_REQ;
+    probe.no_frag = 1;
+    CHECK(run_fragment(&probe, 103U, CHECK_RETAINED, NULL) == DMP_DEADLINE_EXPIRED);
+    CHECK(apply(&frame, 103U, &handle) == DMP_DEADLINE_EXPIRED);
+
+    frame.seq = 21U;
+    CHECK(run_fragment(&frame, 103U, CHECK_ADMISSION, NULL) == DMP_OK);
+    CHECK(apply(&frame, 103U, &handle) == DMP_INCOMPLETE);
+    frame.index = 1U;
+    CHECK(apply(&frame, 104U, &handle) == DMP_OK);
+    CHECK(dmp_reassembly_reject(&g.engine, handle) == DMP_OK);
+    CHECK(g.assemblies[0].live == 0U && g.completions[0].live == 0U);
+    CHECK(g.tombstones[1].state == DMP_REASSEMBLY_TOMBSTONE_REJECTED);
+    CHECK(run_fragment(&frame, 105U, CHECK_ADMISSION, NULL) == DMP_CANCELLED);
+    probe = frame;
+    probe.type = DMP_TYPE_EVENT;
+    probe.no_frag = 1;
+    CHECK(run_fragment(&probe, 105U, CHECK_RETAINED, NULL) == DMP_CANCELLED);
+
+    frame.seq = 22U;
+    CHECK(run_fragment(&frame, 200U, CHECK_ADMISSION, NULL) == DMP_QUOTA_EXHAUSTED);
+    CHECK(apply(&frame, 200U, &handle) == DMP_QUOTA_EXHAUSTED);
+    CHECK(dmp_identity_context_begin_drain(&g.table, g.ctx, 200U) == DMP_OK);
+    CHECK(dmp_identity_context_retire(&g.table, g.ctx, 200U) == DMP_OK);
+    CHECK(dmp_reassembly_context_retired(&g.engine, g.ctx) == DMP_OK);
+    CHECK(open_peer(PEER_ID, PEER_EPOCH + 1U, 0, &frame.ctx));
+    CHECK(apply(&frame, 201U, &handle) == DMP_INCOMPLETE);
+    return 0;
+}
+
+static int test_acknowledged_data_finalization(void)
+{
+    const uint8_t body[16] = {0x44U};
+    dmp_reassembly_handle handle = sentinel();
+    frag event;
+    frag data;
+
+    CHECK(boot(1U, 1U, 1U, 1U, 8U, 16U, MAX_MTU, 100U, 0) == 0);
+    data = base_frag(30U, 0U, 16U, 32U, body, sizeof body);
+    event = data;
+    event.type = DMP_TYPE_EVENT;
+    CHECK(apply(&event, 1U, &handle) == DMP_INCOMPLETE);
+    CHECK(run_fragment(&data, 2U, CHECK_RETAINED, NULL) == DMP_MALFORMED);
+    event.index = 1U;
+    CHECK(apply(&event, 2U, &handle) == DMP_OK);
+    CHECK(dmp_reassembly_finish_data(&g.engine, handle, 2U) == DMP_INVALID_ARGUMENT);
+    CHECK(dmp_reassembly_release(&g.engine, handle) == DMP_OK);
+
+    data.seq = 31U;
+    CHECK(apply(&data, 3U, &handle) == DMP_INCOMPLETE);
+    data.index = 1U;
+    CHECK(apply(&data, 4U, &handle) == DMP_OK);
+    CHECK(dmp_reassembly_finish_data(&g.engine, handle, 4U) == DMP_OK);
+    CHECK(dmp_reassembly_finish_data(&g.engine, handle, 4U) == DMP_STALE_HANDLE);
+    CHECK(g.ids[g.ctx.slot].retained == 0U && g.assemblies[0].live == 0U);
+    CHECK(g.tombstones[0].state == DMP_REASSEMBLY_TOMBSTONE_UNUSED);
+    CHECK(run_fragment(&data, 5U, CHECK_RETAINED, NULL) == DMP_OK);
+    data.seq = 32U;
+    CHECK(apply(&data, 5U, &handle) == DMP_INCOMPLETE);
+    return 0;
+}
+
 int main(void)
 {
     if (test_init_bounds() != 0) {
@@ -1579,6 +1818,10 @@ int main(void)
         return 1;
     }
     if (test_selective_tail() != 0) {
+        return 1;
+    }
+    if (test_best_effort_completion() != 0 || test_best_effort_terminal_fences() != 0 ||
+        test_acknowledged_data_finalization() != 0) {
         return 1;
     }
     return 0;

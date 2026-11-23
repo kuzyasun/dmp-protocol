@@ -30,6 +30,7 @@ enum {
 typedef struct {
     dmp_endpoint endpoint;
     dmp_endpoint_peer_state peers[MAX_PEERS];
+    dmp_endpoint_grant grants[2U * (MAX_PEERS + 1U)];
     dmp_identity_slot identities[MAX_PEERS * 2];
     dmp_reliability_sender_slot senders[SENDER_SLOTS];
     uint8_t sender_payload[SENDER_SLOTS * MESSAGE_BYTES];
@@ -48,9 +49,6 @@ typedef struct {
     uint8_t assembly_metadata[MAX_PEERS * DMP_MAX_HEADER_BYTES];
     uint8_t fragment_message[MAX_PEERS * MESSAGE_BYTES];
     uint8_t fragment_frame[ENCODED_MTU];
-    uint8_t telemetry_payload[MAX_PEERS * MESSAGE_BYTES];
-    uint8_t telemetry_next[MAX_PEERS * MESSAGE_BYTES];
-    uint8_t telemetry_frame[ENCODED_MTU];
     dmp_admitted_profile profile;
     dmp_transport transport;
 } fixture;
@@ -84,6 +82,13 @@ static void make_profile(dmp_config *profile, uint32_t peers)
     profile->default_service = 1U;
     profile->service_id[0] = 1U;
     profile->service_id[1] = 2U;
+    profile->data[0] = (dmp_data_policy){.max_bytes = 16U,
+                                         .modes = DMP_DATA_BEST_EFFORT};
+    profile->data[1] = (dmp_data_policy){.max_bytes = MESSAGE_BYTES,
+                                         .modes = DMP_DATA_ACKNOWLEDGED};
+    profile->data_local_attempts = 2U;
+    profile->data_local_lifetime_ms = 1088U;
+    profile->data_settle_ms = 90U;
     profile->recovery[0] = DMP_PROFILE_RECOVERY_RETRY_ALL;
     profile->recovery[1] = DMP_PROFILE_RECOVERY_RETRY_ALL;
     profile->security_mode = DMP_PROFILE_SECURITY_NONE;
@@ -166,6 +171,15 @@ static int boot(fixture *f, uint32_t peers)
     storage.context = initial;
     storage.transport = &f->transport;
     storage.notice = discard_notice;
+    for (uint32_t i = 0U; i <= peers; i++) {
+        uint32_t principal = i == 0U ? 10U : (i == 1U ? 20U : 99U + i);
+        f->grants[2U * i] = (dmp_endpoint_grant){principal, 1U,
+            DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_DATA | DMP_ENDPOINT_PERMIT_RESULT};
+        f->grants[2U * i + 1U] = (dmp_endpoint_grant){principal, 2U,
+            DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_DATA | DMP_ENDPOINT_PERMIT_RESULT};
+    }
+    storage.maximum_grants = f->grants;
+    storage.maximum_grant_count = 2U * (peers + 1U);
     storage.senders = f->senders;
     storage.sender_capacity = SENDER_SLOTS;
     storage.sender_payload = f->sender_payload;
@@ -200,12 +214,12 @@ static int boot(fixture *f, uint32_t peers)
     storage.fragment_message_capacity = sizeof f->fragment_message;
     storage.fragment_frame = f->fragment_frame;
     storage.fragment_frame_capacity = sizeof f->fragment_frame;
-    storage.telemetry_payload = f->telemetry_payload;
-    storage.telemetry_payload_capacity = sizeof f->telemetry_payload;
-    storage.telemetry_next = f->telemetry_next;
-    storage.telemetry_next_capacity = sizeof f->telemetry_next;
-    storage.telemetry_frame = f->telemetry_frame;
-    storage.telemetry_frame_capacity = sizeof f->telemetry_frame;
+
+
+
+
+
+
     CHECK(dmp_endpoint_init(&f->endpoint, &storage, 100U) == DMP_OK);
     return 0;
 }
@@ -243,7 +257,7 @@ static int test_capacity(uint32_t peers)
         CHECK(f.endpoint.peers[0].handle.generation == admitted[0].generation);
         CHECK(f.endpoint.peer_count == peers);
 
-        CHECK(dmp_endpoint_submit_data_to(&f.endpoint, admitted[0], 2U,
+        CHECK(dmp_endpoint_submit_data_to(&f.endpoint, admitted[0], 2U, true,
                                           (dmp_bytes){&body, 1U},
                                           (dmp_bytes){NULL, 0U}, 210U, &work) == DMP_OK);
         for (i = 0U; i < SENDER_SLOTS; i++) {
@@ -401,7 +415,7 @@ static int report_layout(uint32_t peers)
                   sizeof(f.correlations) + sizeof(f.history_metadata) +
                   sizeof(f.correlation_metadata) + sizeof(f.adapters) +
                   sizeof(f.frames) + sizeof(f.receive_payload) +
-                  sizeof(f.fragment_frame) + sizeof(f.telemetry_frame);
+                  sizeof(f.fragment_frame) + sizeof(f.fragment_frame);
     per_peer_bytes = sizeof(dmp_endpoint_peer_state) +
                      2U * sizeof(dmp_identity_slot) +
                      sizeof(dmp_reassembly_slot) +

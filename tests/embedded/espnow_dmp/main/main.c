@@ -14,7 +14,6 @@
 #include "dmp/integrity.h"
 #include "dmp/stream.h"
 #include "dmp/transport.h"
-#include "../profile_hashes.h"
 
 #include "handshake.h"
 #include "handshake_transport.h"
@@ -62,7 +61,6 @@
 #define QUAL_RAW_MTU_PROBE_HEADER_BYTES 22U
 #define QUAL_MAX_PEERS 4U
 #define QUAL_MAX_PAYLOAD_BYTES 4096U
-#define QUAL_CHUNK_BYTES 128U
 #define QUAL_SERVICE_SAMPLE1 1U
 #define QUAL_SERVICE_DATA 2U
 #define QUAL_SESSION_BYTES 8U
@@ -93,16 +91,27 @@ static const uint8_t TEST_ONLY_PSK[32] = {
 };
 
 
-#define TEST_ONLY_NAMESPACE_ID 1U
-#define RETRY_2_CONTROLLER_NODE_ID 10U
-#define RETRY_2_PEER_NODE_ID 20U
-#define MULTI_PEER_CONTROLLER_NODE_ID 20U
 #define QUAL_MAX_ADAPTER_SLOTS 3U
 #define QUAL_MAX_ASSEMBLY_SLOTS QUAL_MAX_PEERS
 #define QUAL_MAX_TOMBSTONE_SLOTS (QUAL_MAX_PEERS * 16U)
+#define QUAL_GRANTS_PER_PAIR (2U * DMP_PROFILE_SERVICE_COUNT)
+#define QUAL_PROFILE_GRANT_CAPACITY ((QUAL_MAX_PEERS + 1U) * DMP_PROFILE_SERVICE_COUNT)
 
-static const uint32_t MULTI_PEER_NODE_IDS[QUAL_MAX_PEERS] = { 10U, 35U, 34U, 36U };
 static const uint8_t RAW_MTU_PROBE_MAGIC[8] = { 'D', 'M', 'P', 'M', 'T', 'U', '1', 0U };
+
+typedef struct {
+    const char *name;
+    uint32_t producer;
+    uint32_t consumers[QUAL_MAX_PEERS];
+    dmp_config config;
+    uint32_t service2_one_frame_bytes;
+    uint32_t bootstrap_fragments;
+    uint8_t cipher;
+    dmp_hs_budget handshake_budget;
+    dmp_endpoint_grant grants[QUAL_PROFILE_GRANT_CAPACITY];
+} qual_profile;
+
+#include "../qualification_profiles.h"
 
 typedef enum {
     EVENT_RX = 1,
@@ -160,8 +169,11 @@ typedef struct {
     uint32_t espnow_version;
     uint32_t handshake_scratch_slots;
     char profile_name[32];
-    uint8_t active_profile_hash[32];
+    const qual_profile *active_profile;
+    dmp_endpoint_grant maximum_grants[QUAL_PROFILE_GRANT_CAPACITY];
+    size_t maximum_grant_count;
     bool stack_initialized;
+    bool sample_flush_pending;
 
     qual_peer_entry peers[QUAL_MAX_PEERS];
     uint32_t peer_count;
@@ -194,11 +206,20 @@ static QueueHandle_t g_commands = NULL;
 static dmp_qual_tx_completion_slot g_tx_completion;
 static uint32_t g_tx_callback_duplicates;
 
+static const qual_profile *lookup_profile(const char *name)
+{
+    for (size_t i = 0U; i < sizeof QUAL_PROFILES / sizeof QUAL_PROFILES[0]; ++i) {
+        if (strcmp(name, QUAL_PROFILES[i].name) == 0) {
+            return &QUAL_PROFILES[i];
+        }
+    }
+    return NULL;
+}
+
 static uint32_t profile_controller_node_id(const char *profile_name)
 {
-    return strcmp(profile_name, "retry-2") == 0
-               ? RETRY_2_CONTROLLER_NODE_ID
-               : MULTI_PEER_CONTROLLER_NODE_ID;
+    const qual_profile *profile = lookup_profile(profile_name);
+    return profile != NULL ? profile->producer : 0U;
 }
 
 static const char *profile_sample1_epoch_key(const char *profile_name)
@@ -213,15 +234,14 @@ static const char *profile_sample1_anchor_key(const char *profile_name)
 
 static uint32_t profile_peer_capacity(const char *profile_name)
 {
-    return strcmp(profile_name, "retry-2") == 0 ? 1U : QUAL_MAX_PEERS;
+    const qual_profile *profile = lookup_profile(profile_name);
+    return profile != NULL ? profile->config.peers : 0U;
 }
 
 static uint32_t profile_peer_node_id(const char *profile_name, uint32_t index)
 {
-    if (strcmp(profile_name, "retry-2") == 0) {
-        return index == 0U ? RETRY_2_PEER_NODE_ID : 0U;
-    }
-    return index < QUAL_MAX_PEERS ? MULTI_PEER_NODE_IDS[index] : 0U;
+    const qual_profile *profile = lookup_profile(profile_name);
+    return profile != NULL && index < profile->config.peers ? profile->consumers[index] : 0U;
 }
 
 static bool profile_role_node_id_valid(const char *profile_name, qual_role role,
@@ -268,14 +288,11 @@ static dmp_reassembly_tombstone g_tombstones[QUAL_MAX_TOMBSTONE_SLOTS];
 static dmp_endpoint_freshness_slot g_freshness[8];
 static uint8_t g_assembly_payload[QUAL_MAX_ASSEMBLY_SLOTS * QUAL_MAX_PAYLOAD_BYTES];
 static uint8_t g_assembly_metadata[QUAL_MAX_ASSEMBLY_SLOTS * DMP_REASSEMBLY_METADATA_BYTES];
-static uint8_t g_fragment_message[QUAL_MAX_PEERS * QUAL_MAX_PAYLOAD_BYTES];
-static uint8_t g_fragment_frame[256];
-static uint8_t g_telemetry_payload[QUAL_MAX_PEERS * QUAL_MAX_PAYLOAD_BYTES];
-static uint8_t g_telemetry_next[QUAL_MAX_PEERS * QUAL_MAX_PAYLOAD_BYTES];
+static uint8_t g_data_staging[QUAL_MAX_PEERS * DMP_SAMPLE1_TELEM_BYTES];
+static uint8_t g_data_frame[QUAL_DECODED_CORE_MTU_BYTES];
 static portMUX_TYPE g_callback_diag_mux = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t g_rx_callback_count;
 static uint32_t g_rx_callback_queue_drops;
-static uint8_t g_telemetry_frame[256];
 #if CONFIG_IDF_TARGET_ESP32S3
 static uint8_t g_raw_mtu_probe_buffer[QUAL_ESPNOW_V2_PAYLOAD_MTU_BYTES];
 #define QUAL_RAW_MTU_PROBE_BUFFER_BYTES QUAL_ESPNOW_V2_PAYLOAD_MTU_BYTES
@@ -492,7 +509,7 @@ static int hw_hs_commit_pin(void *ctx, const dmp_hs_pin_record *record)
 static bool cb_allow_first_provisioning(void *user, dmp_sample1_principal principal)
 {
     (void)user;
-    return principal.namespace_id == TEST_ONLY_NAMESPACE_ID;
+    return principal.namespace_id == g_profile_config.namespace_id;
 }
 
 static dmp_sample1_endpoint g_sample_endpoint;
@@ -513,9 +530,7 @@ static size_t qualification_static_storage_bytes(void)
            sizeof(g_receive_payload) + sizeof(g_stream_tx) + sizeof(g_stream_rx) +
            sizeof(g_assemblies) + sizeof(g_tombstones) + sizeof(g_freshness) +
            sizeof(g_assembly_payload) + sizeof(g_assembly_metadata) +
-           sizeof(g_fragment_message) + sizeof(g_fragment_frame) +
-           sizeof(g_telemetry_payload) + sizeof(g_telemetry_next) +
-           sizeof(g_telemetry_frame) + QUAL_RAW_MTU_PROBE_BUFFER_BYTES +
+           sizeof(g_data_staging) + sizeof(g_data_frame) + QUAL_RAW_MTU_PROBE_BUFFER_BYTES +
            sizeof(g_test_transfer_payload) +
            sizeof(g_sample_endpoint) + sizeof(g_sample_anchor) +
            sizeof(g_sample_store) + sizeof(g_entropy_sample) +
@@ -674,16 +689,23 @@ static void sample1_hook_leave(void *user)
     (void)user;
 }
 
-static dmp_sample1_port_result sample1_hook_dummy_publish(
-    void *user, dmp_sample1_principal principal, uint64_t epoch,
-    uint32_t index, const uint8_t payload[DMP_SAMPLE1_TELEM_BYTES])
+static void sample1_schedule_flush(void *user)
 {
     (void)user;
-    (void)principal;
-    (void)epoch;
-    (void)index;
-    (void)payload;
-    return DMP_SAMPLE1_PORT_ACCEPTED;
+    g_state.sample_flush_pending = true;
+}
+
+static uint32_t validate_sample1_request(void *user, const dmp_frame_view *frame,
+                                         uint32_t service_id, dmp_bytes payload)
+{
+    (void)user;
+    if (service_id != QUAL_SERVICE_SAMPLE1) return 0U;
+    if ((frame->fields.options & DMP_OPT_PAYLOAD_DESC) != 0U) return 2U;
+    if (payload.size != 1U || payload.data == NULL ||
+        (payload.data[0] != DMP_SAMPLE1_READ_OPCODE && payload.data[0] != DMP_SAMPLE1_STATUS_OPCODE)) {
+        return 7U;
+    }
+    return 0U;
 }
 
 /* SAMPLE-1 NVS epoch check */
@@ -718,7 +740,7 @@ static void execute_nvs_check(void)
                                      &dmp_sample1_nvs_anchor_ops, &anchor);
 
     dmp_sample1_principal principal = {
-        .namespace_id = TEST_ONLY_NAMESPACE_ID,
+        .namespace_id = g_profile_config.namespace_id,
         .origin_id = profile_controller_node_id(g_state.profile_name)
     };
     bool has_prev = false;
@@ -751,6 +773,15 @@ static void execute_nvs_check(void)
 }
 
 /* Endpoint notice callback */
+static uint32_t service2_frame_count(size_t payload_bytes)
+{
+    if (payload_bytes <= g_state.active_profile->service2_one_frame_bytes) {
+        return 1U;
+    }
+    uint32_t chunk = g_profile_config.chunk_bytes;
+    return (uint32_t)((payload_bytes + chunk - 1U) / chunk);
+}
+
 static void on_endpoint_notice(void *user, const dmp_endpoint_notice *notice)
 {
     (void)user;
@@ -759,14 +790,16 @@ static void on_endpoint_notice(void *user, const dmp_endpoint_notice *notice)
     char session[QUAL_SESSION_BYTES * 2U + 1U];
     format_session(session);
 
-    if (notice->event == DMP_ENDPOINT_ASSEMBLED) {
+    if (g_sample_endpoint.initialized != 0U &&
+        ((notice->event == DMP_ENDPOINT_REQUEST && notice->service_id == QUAL_SERVICE_SAMPLE1) ||
+         notice->event == DMP_ENDPOINT_DATA_RELEASED || notice->event == DMP_ENDPOINT_DATA_CREDIT)) {
+        (void)dmp_sample1_endpoint_handle_notice(&g_sample_endpoint, notice, hw_hs_now_ms(NULL));
+    }
+
+    if (notice->event == DMP_ENDPOINT_DATA && notice->service_id == QUAL_SERVICE_DATA) {
         ++g_state.stats_assembled_transfers;
         uint32_t chunk_bytes = g_profile_config.chunk_bytes;
-        if (chunk_bytes == 0U) {
-            ESP_LOGE(TAG, "assembled Service-2 message without an active profile chunk size");
-            return;
-        }
-        uint32_t fragments = (uint32_t)((notice->payload.size + chunk_bytes - 1U) / chunk_bytes);
+        uint32_t fragments = service2_frame_count(notice->payload.size);
         bool match = true;
         for (size_t i = 0; i < notice->payload.size; ++i) {
             uint8_t expected = (uint8_t)((i * 31U + 17U) & 0xFFU);
@@ -787,13 +820,6 @@ static void on_endpoint_notice(void *user, const dmp_endpoint_notice *notice)
                "\"service_id\":%" PRIu32 ",\"bytes\":%u}\n",
                session, (unsigned)notice->peer.slot, notice->service_id,
                (unsigned)notice->payload.size);
-        if (notice->service_id == QUAL_SERVICE_SAMPLE1 && g_sample1_active) {
-            dmp_time_ms now = (dmp_time_ms)(esp_timer_get_time() / 1000LL);
-            dmp_sample1_owner_result res = dmp_sample1_endpoint_handle_notice(&g_sample_endpoint, notice, now);
-            if (res == DMP_SAMPLE1_OWNER_OK) {
-                (void)dmp_sample1_endpoint_flush(&g_sample_endpoint, now);
-            }
-        }
     } else if (notice->event == DMP_ENDPOINT_RESULT) {
         printf("{\"event\":\"rx_result\",\"session\":\"%s\",\"peer_handle\":%u,"
                "\"service_id\":%" PRIu32 ",\"wire_status\":%" PRIu32 ",\"bytes\":%u}\n",
@@ -811,11 +837,15 @@ static void on_endpoint_notice(void *user, const dmp_endpoint_notice *notice)
                    load_u32_le(notice->payload.data + 9U),
                    load_u32_le(notice->payload.data + 13U));
         }
-    } else if (notice->event == DMP_ENDPOINT_TELEMETRY) {
-        printf("{\"event\":\"rx_telemetry\",\"session\":\"%s\",\"peer_handle\":%u,"
+    } else if (notice->event == DMP_ENDPOINT_DATA && notice->service_id == QUAL_SERVICE_SAMPLE1) {
+        printf("{\"event\":\"sample1_data\",\"session\":\"%s\",\"peer_handle\":%u,"
                "\"service_id\":%" PRIu32 ",\"bytes\":%u}\n",
                session, (unsigned)notice->peer.slot, notice->service_id,
                (unsigned)notice->payload.size);
+    } else if (notice->event == DMP_ENDPOINT_DATA_DELIVERED && notice->service_id == QUAL_SERVICE_DATA) {
+        printf("{\"event\":\"transfer_acknowledged\",\"session\":\"%s\",\"peer_handle\":%u,"
+               "\"service_id\":%" PRIu32 ",\"sequence\":%" PRIu32 "}\n",
+               session, (unsigned)notice->peer.slot, notice->service_id, notice->source.seq);
     }
 }
 
@@ -847,7 +877,6 @@ static dmp_status espnow_transport_submit(void *context,
     if (g_state.tx_live) {
         return DMP_BUSY;
     }
-
     g_state.tx_live = true;
     g_state.current_tx_peer_idx = peer_idx;
     g_state.current_tx_complete = submission->complete;
@@ -856,14 +885,17 @@ static dmp_status espnow_transport_submit(void *context,
     g_state.current_tx_len = submission->frame.size;
     memcpy(g_state.current_tx_mac, g_state.peers[peer_idx].mac, 6);
 
-    if (submission->frame.size > g_state.max_observed_tx_frame_bytes) {
-        g_state.max_observed_tx_frame_bytes = submission->frame.size;
+    if (dmp_deadline_reached(hw_hs_now_ms(NULL), submission->not_after)) {
+        g_state.tx_live = false;
+        return DMP_DEADLINE_EXPIRED;
     }
-
     esp_err_t err = esp_now_send(g_state.peers[peer_idx].mac, submission->frame.data, submission->frame.size);
     if (err != ESP_OK) {
         g_state.tx_live = false;
         return DMP_BUSY;
+    }
+    if (submission->frame.size > g_state.max_observed_tx_frame_bytes) {
+        g_state.max_observed_tx_frame_bytes = submission->frame.size;
     }
     return DMP_OK;
 }
@@ -1016,110 +1048,31 @@ static void log_ready(void)
 static bool init_dmp_stack(const char *profile_name)
 {
     if (profile_name == NULL) return false;
+    const qual_profile *profile = lookup_profile(profile_name);
+    if (profile == NULL) return false;
     (void)snprintf(g_state.profile_name, sizeof(g_state.profile_name), "%s", profile_name);
 
-    memset(&g_profile_config, 0, sizeof g_profile_config);
-    g_profile_config.security_mode = DMP_PROFILE_SECURITY_SEC1;
-    g_profile_config.namespace_id = TEST_ONLY_NAMESPACE_ID;
-    g_profile_config.node_id[0] = g_state.local_node_id;
+    g_state.active_profile = profile;
+    g_profile_config = profile->config;
+    g_profile_config.node_id[0] = profile->producer;
     g_profile_config.node_id[1] = g_state.role == ROLE_CONTROLLER
-                                      ? profile_peer_node_id(profile_name, 0U)
-                                      : profile_controller_node_id(profile_name);
-    if (strcmp(profile_name, "retry-2") == 0) {
-        memcpy(g_state.active_profile_hash, DMP_RETRY_2_PROFILE_HASH_BYTES,
-               sizeof(DMP_RETRY_2_PROFILE_HASH_BYTES));
+                                      ? profile->consumers[0] : g_state.local_node_id;
+    if (g_state.role == ROLE_PEER) {
         g_profile_config.peers = 1U;
-        g_profile_config.message_bytes = 1024U;
-        g_profile_config.chunk_bytes = 64U;
-        g_profile_config.fragments = 16U;
-        g_profile_config.encoded_mtu = QUAL_STREAM_R_ENCODED_MTU_BYTES;
-        g_profile_config.forward_mtu = QUAL_DECODED_CORE_MTU_BYTES;
-        g_profile_config.return_mtu = QUAL_DECODED_CORE_MTU_BYTES;
-        g_profile_config.default_service = QUAL_SERVICE_SAMPLE1;
-        g_profile_config.service_id[0] = QUAL_SERVICE_SAMPLE1;
-        g_profile_config.service_id[1] = QUAL_SERVICE_DATA;
-    } else if (strcmp(profile_name, "multi-peer") == 0) {
-        memcpy(g_state.active_profile_hash, DMP_MULTI_PEER_PROFILE_HASH_BYTES,
-               sizeof(DMP_MULTI_PEER_PROFILE_HASH_BYTES));
-        g_profile_config.peers = QUAL_MAX_PEERS;
-        g_profile_config.message_bytes = QUAL_MAX_PAYLOAD_BYTES;
-        g_profile_config.chunk_bytes = QUAL_CHUNK_BYTES;
-        g_profile_config.fragments = 32U;
-        g_profile_config.encoded_mtu = QUAL_STREAM_R_ENCODED_MTU_BYTES;
-        g_profile_config.forward_mtu = QUAL_DECODED_CORE_MTU_BYTES;
-        g_profile_config.return_mtu = QUAL_DECODED_CORE_MTU_BYTES;
-        g_profile_config.default_service = QUAL_SERVICE_SAMPLE1;
-        g_profile_config.service_id[0] = QUAL_SERVICE_SAMPLE1;
-        g_profile_config.service_id[1] = QUAL_SERVICE_DATA;
-    } else {
-        return false;
+        g_profile_config.assembly_slots = g_profile_config.assemblies_per_peer;
+        g_profile_config.assembly_tombstone_slots = g_profile_config.assembly_tombstones_per_peer;
     }
 
-    /* Keep runtime scheduling bounds aligned with the selected deployment
-     * manifest. Stream R endpoint initialization needs frame and record bounds;
-     * the reliability and reassembly layers also consume the remaining timers. */
-    g_profile_config.frame_tx_ms = 1U;
-    g_profile_config.forward_delay_ms = 20U;
-    g_profile_config.return_delay_ms = 20U;
-    g_profile_config.feedback_guard_ms = 4U;
-    g_profile_config.record_margin_ms = 5U;
-    g_profile_config.max_bursts = 3U;
-    g_profile_config.max_probes = 0U;
-    g_profile_config.max_status = 0U;
-    g_profile_config.jitter_ms = 0U;
-    g_profile_config.receipt_limit = 3U;
-    g_profile_config.late_result_ms = 64U;
-    if (strcmp(profile_name, "retry-2") == 0) {
-        g_profile_config.queue_ms = 64U;
-        g_profile_config.receipt_delay_ms = 110U;
-        g_profile_config.burst_span_ms = 1024U;
-        g_profile_config.feedback_delay_ms = 110U;
-        g_profile_config.response_timeout_ms = 1280U;
-        g_profile_config.send_horizon_ms = 5632U;
-        g_profile_config.collect_ms = 5652U;
-        g_profile_config.assembly_ms = 5657U;
-        g_profile_config.dedup_ms = 6000U;
-        g_profile_config.rejection_ms = 6000U;
-        g_profile_config.result_cache_ms = 6000U;
-        g_profile_config.result_deadline_ms = 12000U;
-        g_profile_config.correlation_ms = 12288U;
-        g_profile_config.tombstone_ms = 12288U;
-    } else {
-        g_profile_config.queue_ms = 1000U;
-        g_profile_config.receipt_delay_ms = 1500U;
-        g_profile_config.burst_span_ms = 35000U;
-        g_profile_config.feedback_delay_ms = 1500U;
-        g_profile_config.response_timeout_ms = 2000U;
-        g_profile_config.send_horizon_ms = 120000U;
-        g_profile_config.collect_ms = 120100U;
-        g_profile_config.assembly_ms = 120105U;
-        g_profile_config.dedup_ms = 130000U;
-        g_profile_config.rejection_ms = 130000U;
-        g_profile_config.result_cache_ms = 130000U;
-        g_profile_config.result_deadline_ms = 250000U;
-        g_profile_config.correlation_ms = 260000U;
-        g_profile_config.tombstone_ms = 260000U;
+    /* The producer may pair with every declared consumer. A consumer may
+     * pair only with the producer. Seal that role's maximum before init. */
+    g_state.maximum_grant_count = 0U;
+    for (size_t i = 0U; i < (profile->config.peers + 1U) * DMP_PROFILE_SERVICE_COUNT; ++i) {
+        const dmp_endpoint_grant *grant = &profile->grants[i];
+        if (g_state.role == ROLE_CONTROLLER || grant->principal == g_state.local_node_id ||
+            grant->principal == profile->producer) {
+            g_state.maximum_grants[g_state.maximum_grant_count++] = *grant;
+        }
     }
-
-    g_profile_config.recovery[0] = DMP_PROFILE_RECOVERY_RETRY_ALL;
-    g_profile_config.recovery[1] = DMP_PROFILE_RECOVERY_RETRY_ALL;
-    g_profile_config.origin_route = 1U;
-    g_profile_config.origin_ttl = 2U;
-    g_profile_config.tx_borrow = true;
-    g_profile_config.synchronous_completion = false;
-    g_profile_config.operations_per_service = 1U;
-    g_profile_config.control_slots = 2U;
-    g_profile_config.adapter_slots = QUAL_MAX_ADAPTER_SLOTS;
-    g_profile_config.sender_slots = 4U;
-    g_profile_config.result_slots = 4U;
-    g_profile_config.history_slots = 8U;
-    g_profile_config.correlation_slots = 4U;
-    g_profile_config.application_queue_slots =
-        strcmp(profile_name, "retry-2") == 0 ? 2U : 1U;
-    g_profile_config.assemblies_per_peer = 1U;
-    g_profile_config.assembly_slots = g_profile_config.peers;
-    g_profile_config.assembly_tombstones_per_peer = 16U;
-    g_profile_config.assembly_tombstone_slots = g_profile_config.peers * 16U;
 
     dmp_status status = dmp_config_admit(&g_profile_config, &g_admitted_profile);
     if (status != DMP_OK) {
@@ -1151,9 +1104,9 @@ static bool init_dmp_stack(const char *profile_name)
     g_transport.context = &g_state;
     g_transport.submit = espnow_transport_submit;
     g_transport.cancel = espnow_transport_cancel;
-    g_transport.caps.max_frame_bytes = QUAL_STREAM_R_ENCODED_MTU_BYTES;
-    g_transport.caps.ownership = DMP_TX_BORROW;
-    g_transport.caps.synchronous_completion = 0;
+    g_transport.caps.max_frame_bytes = g_profile_config.encoded_mtu;
+    g_transport.caps.ownership = g_profile_config.tx_borrow ? DMP_TX_BORROW : DMP_TX_COPY;
+    g_transport.caps.synchronous_completion = g_profile_config.synchronous_completion;
 
     /* Endpoint storage */
     dmp_endpoint_storage storage;
@@ -1167,8 +1120,8 @@ static bool init_dmp_stack(const char *profile_name)
 
     dmp_identity_context_config context;
     memset(&context, 0, sizeof context);
-    context.local.namespace_id = TEST_ONLY_NAMESPACE_ID;
-    context.peer.namespace_id = TEST_ONLY_NAMESPACE_ID;
+    context.local.namespace_id = g_profile_config.namespace_id;
+    context.peer.namespace_id = g_profile_config.namespace_id;
     context.local.origin_id = g_state.local_node_id;
     context.peer.origin_id = g_state.role == ROLE_CONTROLLER
                                  ? profile_peer_node_id(profile_name, 0U)
@@ -1178,6 +1131,11 @@ static bool init_dmp_stack(const char *profile_name)
     storage.transport = &g_transport;
     storage.notice = on_endpoint_notice;
     storage.notice_user = &g_state;
+    storage.validate_request = validate_sample1_request;
+    storage.validate_data = dmp_sample1_validate_data;
+    storage.read_time = hw_hs_now_ms;
+    storage.maximum_grants = g_state.maximum_grants;
+    storage.maximum_grant_count = g_state.maximum_grant_count;
 
     /* Shared admission arena for multi-peer endpoints */
     if (g_admission_storage == NULL) {
@@ -1190,10 +1148,10 @@ static bool init_dmp_stack(const char *profile_name)
     }
     storage.handshake_admission = (struct dmp_hs_admission *)g_admission_storage;
     storage.handshake_admission_capacity = dmp_hs_admission_size();
-    storage.handshake_max_pending = g_profile_config.peers;
+    storage.handshake_max_pending = g_profile_config.peers * profile->handshake_budget.max_pending;
     storage.handshake_max_scratch = g_state.handshake_scratch_slots;
-    storage.handshake_global_work = 100000U;
-    storage.handshake_ingress_work = 10000U;
+    storage.handshake_global_work = profile->handshake_budget.global_work;
+    storage.handshake_ingress_work = profile->handshake_budget.ingress_work;
 
     storage.senders = g_senders;
     storage.sender_capacity = g_profile_config.sender_slots;
@@ -1231,16 +1189,10 @@ static bool init_dmp_stack(const char *profile_name)
     storage.assembly_payload_capacity = sizeof(g_assembly_payload);
     storage.assembly_metadata = g_assembly_metadata;
     storage.assembly_metadata_capacity = sizeof(g_assembly_metadata);
-    storage.fragment_message = g_fragment_message;
-    storage.fragment_message_capacity = sizeof(g_fragment_message);
-    storage.fragment_frame = g_fragment_frame;
-    storage.fragment_frame_capacity = sizeof(g_fragment_frame);
-    storage.telemetry_payload = g_telemetry_payload;
-    storage.telemetry_payload_capacity = sizeof(g_telemetry_payload);
-    storage.telemetry_next = g_telemetry_next;
-    storage.telemetry_next_capacity = sizeof(g_telemetry_next);
-    storage.telemetry_frame = g_telemetry_frame;
-    storage.telemetry_frame_capacity = sizeof(g_telemetry_frame);
+    storage.fragment_message = g_data_staging;
+    storage.fragment_message_capacity = g_profile_config.peers * DMP_SAMPLE1_TELEM_BYTES;
+    storage.fragment_frame = g_data_frame;
+    storage.fragment_frame_capacity = sizeof(g_data_frame);
 
     dmp_time_ms now = (dmp_time_ms)(esp_timer_get_time() / 1000LL);
     status = dmp_endpoint_init(&g_endpoint, &storage, now);
@@ -1251,7 +1203,8 @@ static bool init_dmp_stack(const char *profile_name)
 
     /* Only the manifest SAMPLE-1 producer owns the durable epoch and sample. */
     g_sample1_active = false;
-    if (g_state.local_node_id == profile_controller_node_id(profile_name)) {
+    g_state.sample_flush_pending = false;
+    if (g_state.local_node_id == profile->producer) {
         if (g_sample_nvs_handle == 0) {
             esp_err_t nvs_status = nvs_open("dmp_test_nvs", NVS_READWRITE,
                                             &g_sample_nvs_handle);
@@ -1272,10 +1225,10 @@ static bool init_dmp_stack(const char *profile_name)
         hooks.try_enter = sample1_hook_try_enter;
         hooks.leave = sample1_hook_leave;
         hooks.reserve_next = dmp_sample1_nvs_reserve_next;
-        hooks.publish_telem = sample1_hook_dummy_publish;
+        hooks.schedule_flush = sample1_schedule_flush;
 
         dmp_sample1_principal principal = {
-            .namespace_id = TEST_ONLY_NAMESPACE_ID,
+            .namespace_id = g_profile_config.namespace_id,
             .origin_id = profile_controller_node_id(profile_name)
         };
         if (dmp_sample1_endpoint_init(&g_sample_endpoint, &g_endpoint, principal,
@@ -1319,51 +1272,29 @@ static void log_peer_setup_stage(const char *stage, uint64_t started_us)
 static bool setup_peer_handshake(qual_peer_entry *peer)
 {
     uint64_t started_us = (uint64_t)esp_timer_get_time();
+    const qual_profile *profile = g_state.active_profile;
     dmp_hs_config hs_cfg;
     log_peer_setup_stage("handshake_begin", started_us);
     memset(&hs_cfg, 0, sizeof hs_cfg);
-    hs_cfg.namespace_id = TEST_ONLY_NAMESPACE_ID;
+    hs_cfg.namespace_id = g_profile_config.namespace_id;
     hs_cfg.local_id = g_state.local_node_id;
     hs_cfg.peer_id = peer->node_id;
-    memcpy(hs_cfg.profile_hash, g_state.active_profile_hash, 32U);
+    memcpy(hs_cfg.profile_hash, g_profile_config.sha256, 32U);
     hs_cfg.mode = 1U; /* NNpsk0 */
-    hs_cfg.cipher = 1U; /* ChaChaPoly */
+    hs_cfg.cipher = profile->cipher;
     hs_cfg.key_hint = 5U;
     memcpy(hs_cfg.psk, TEST_ONLY_PSK, 32U);
     hs_cfg.has_psk = 1;
-    hs_cfg.permissions = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT |
-                         DMP_ENDPOINT_PERMIT_TELEM | DMP_ENDPOINT_PERMIT_CONTROL;
+    for (size_t i = 0U; i < g_state.maximum_grant_count; ++i) {
+        if (g_state.maximum_grants[i].principal == peer->node_id) {
+            hs_cfg.permissions |= g_state.maximum_grants[i].permit;
+        }
+    }
     hs_cfg.next_rx_cid = (g_state.role == ROLE_CONTROLLER) ? (7U + peer->handle.slot * 2U)
                                                            : (8U + peer->handle.slot * 2U);
 
-    hs_cfg.budget.max_pending = g_profile_config.peers;
+    hs_cfg.budget = profile->handshake_budget;
     hs_cfg.budget.max_scratch = g_state.handshake_scratch_slots;
-    hs_cfg.budget.episode_work = 1000U;
-    if (strcmp(g_state.profile_name, "retry-2") == 0) {
-        hs_cfg.budget.episode_attempts = 2U;
-        hs_cfg.budget.episode_deadline_ms = 41000U;
-        hs_cfg.budget.attempt_deadline_ms = 20000U;
-        hs_cfg.budget.confirmation_timeout_ms = 512U;
-        hs_cfg.budget.confirmation_attempts = 2U;
-    } else {
-        hs_cfg.budget.episode_attempts = 2U;
-        hs_cfg.budget.episode_deadline_ms = 110000U;
-        hs_cfg.budget.attempt_deadline_ms = 50000U;
-        hs_cfg.budget.confirmation_timeout_ms = 4000U;
-        hs_cfg.budget.confirmation_attempts = 2U;
-    }
-    hs_cfg.budget.replay_window = 1024U;
-    hs_cfg.budget.failed_aead_limit = 1000U;
-    hs_cfg.budget.association_lifetime_ms = 100000000U;
-    hs_cfg.budget.global_work = 100000U;
-    hs_cfg.budget.ingress_work = 10000U;
-    hs_cfg.budget.episode_traffic = 16384U;
-    hs_cfg.budget.restart_backoff_ms = 1000U;
-    hs_cfg.budget.later_episodes = 2U;
-    hs_cfg.budget.provisional_bytes = 120U;
-    hs_cfg.budget.cached_responses = 1U;
-    hs_cfg.budget.admit_burst = 100U;
-    hs_cfg.budget.admit_window_ms = 1000U;
 
     dmp_hs_ports hs_ports;
     memset(&hs_ports, 0, sizeof hs_ports);
@@ -1394,7 +1325,7 @@ static bool setup_peer_handshake(qual_peer_entry *peer)
 
     dmp_hs_tx_config hs_tx_cfg = {
         .max_core_frame_bytes = QUAL_DECODED_CORE_MTU_BYTES,
-        .max_bootstrap_fragments = 4U,
+        .max_bootstrap_fragments = profile->bootstrap_fragments,
         .framing = DMP_HS_TX_STREAM_R
     };
     for (size_t s = 0; s < DMP_HS_TX_SLOT_MAX; ++s) {
@@ -1545,14 +1476,14 @@ static void trigger_handshake(qual_peer_entry *peer)
 
 static bool activate_authenticated_peer(qual_peer_entry *peer, uint32_t attempt_index)
 {
-    const uint32_t permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT |
-                            DMP_ENDPOINT_PERMIT_TELEM | DMP_ENDPOINT_PERMIT_CONTROL;
-    dmp_endpoint_grant grants[4] = {
-        { g_state.local_node_id, QUAL_SERVICE_DATA, permit },
-        { peer->node_id, QUAL_SERVICE_DATA, permit },
-        { g_state.local_node_id, QUAL_SERVICE_SAMPLE1, permit },
-        { peer->node_id, QUAL_SERVICE_SAMPLE1, permit },
-    };
+    dmp_endpoint_grant grants[QUAL_GRANTS_PER_PAIR];
+    size_t grant_count = 0U;
+    for (size_t i = 0U; i < g_state.maximum_grant_count; ++i) {
+        const dmp_endpoint_grant *grant = &g_state.maximum_grants[i];
+        if (grant->principal == g_state.local_node_id || grant->principal == peer->node_id) {
+            grants[grant_count++] = *grant;
+        }
+    }
     char session[QUAL_SESSION_BYTES * 2U + 1U];
     char peer_mac[18];
     dmp_time_ms now = (dmp_time_ms)(esp_timer_get_time() / 1000LL);
@@ -1562,7 +1493,7 @@ static bool activate_authenticated_peer(qual_peer_entry *peer, uint32_t attempt_
 
     if (endpoint_status == DMP_OK) {
         endpoint_status = dmp_endpoint_set_peer_grants(
-            &g_endpoint, peer->handle, grants, sizeof grants / sizeof grants[0]);
+            &g_endpoint, peer->handle, grants, grant_count);
     }
     if (endpoint_status == DMP_OK && g_sample1_active) {
         sample_status = dmp_sample1_endpoint_activate_peer(
@@ -1786,7 +1717,7 @@ static void handle_rx_packet(const qual_wifi_event *event)
         incoming.frame_len = stream_result.frame.size;
         incoming.origin_id = peer->node_id;
         incoming.destination_id = g_state.local_node_id;
-        incoming.namespace_id = TEST_ONLY_NAMESPACE_ID;
+        incoming.namespace_id = g_profile_config.namespace_id;
         uint32_t attempt_index = g_state.role == ROLE_CONTROLLER
                                      ? peer->attempt_index
                                      : peer->resp_attempt_index;
@@ -1966,7 +1897,7 @@ static void trigger_service2_transfer(uint32_t peer_idx, size_t bytes)
     }
     format_mac(g_state.peers[peer_idx].mac, peer_mac);
 
-    if (bytes == 0U || bytes > QUAL_MAX_PAYLOAD_BYTES) {
+    if (bytes == 0U || bytes > g_profile_config.data[1].max_bytes) {
         printf("{\"event\":\"transfer_failed\",\"session\":\"%s\",\"peer_handle\":%u,"
                "\"reason\":\"invalid-bytes\"}\n", session, (unsigned)peer_idx);
         return;
@@ -1996,9 +1927,9 @@ static void trigger_service2_transfer(uint32_t peer_idx, size_t bytes)
     }
 
     dmp_time_ms now = (dmp_time_ms)(esp_timer_get_time() / 1000LL);
-    dmp_status st = dmp_endpoint_submit_fragmented_to(
-        &g_endpoint, g_state.peers[peer_idx].handle, QUAL_SERVICE_DATA,
-        (dmp_bytes){ g_test_transfer_payload, bytes }, now);
+    dmp_status st = dmp_endpoint_submit_data_to(
+        &g_endpoint, g_state.peers[peer_idx].handle, QUAL_SERVICE_DATA, true,
+        (dmp_bytes){ g_test_transfer_payload, bytes }, (dmp_bytes){0}, now, &(dmp_reliability_handle){0});
 
     if (st != DMP_OK) {
         printf("{\"event\":\"transfer_failed\",\"session\":\"%s\",\"peer_handle\":%u,"
@@ -2007,10 +1938,10 @@ static void trigger_service2_transfer(uint32_t peer_idx, size_t bytes)
         return;
     }
 
-    uint32_t fragments = (uint32_t)((bytes + chunk_bytes - 1U) / chunk_bytes);
+    uint32_t fragments = service2_frame_count(bytes);
     printf("{\"event\":\"transfer_started\",\"session\":\"%s\",\"peer_handle\":%u,"
            "\"peer_mac\":\"%s\",\"bytes\":%u,\"chunk_bytes\":%" PRIu32 ",\"fragments\":%" PRIu32 ","
-           "\"sender_ack_required\":false,\"delivery_evidence\":\"receiver-rx_assembled\"}\n",
+           "\"sender_ack_required\":true,\"delivery_evidence\":\"receiver-rx_assembled\"}\n",
            session, (unsigned)peer_idx, peer_mac, (unsigned)bytes, chunk_bytes, fragments);
 }
 
@@ -2210,7 +2141,7 @@ static const char *sample_owner_result_name(dmp_sample1_owner_result result)
 static uint32_t sample_endpoint_live_peer_records(void)
 {
     uint32_t count = 0U;
-    for (uint32_t i = 0U; i < DMP_PROFILE_MAX_PEERS; ++i) {
+    for (size_t i = 0U; i < g_sample_endpoint.peer_capacity; ++i) {
         count += g_sample_endpoint.peers[i].live != 0U ? 1U : 0U;
     }
     return count;
@@ -2366,7 +2297,7 @@ static void handle_command(const char *line)
         }
         g_state.stack_initialized = true;
         char hash_hex[65];
-        format_hex(g_state.active_profile_hash, 32U, hash_hex);
+        format_hex(g_profile_config.sha256, 32U, hash_hex);
         printf("{\"event\":\"role_set\",\"session\":\"%s\",\"role\":\"%s\",\"profile\":\"%s\","
                "\"profile_hash\":\"%s\",\"node_id\":%" PRIu32 ",\"handshake_scratch_slots\":%" PRIu32 "}\n",
                session, arg1, prof, hash_hex, g_state.local_node_id, g_state.handshake_scratch_slots);
@@ -2393,7 +2324,7 @@ static void handle_command(const char *line)
             printf("{\"event\":\"command_rejected\",\"reason\":\"duplicate-peer\"}\n");
             return;
         }
-        if (g_state.peer_count >= profile_peer_capacity(g_state.profile_name)) {
+        if (g_state.peer_count >= g_profile_config.peers) {
             printf("{\"event\":\"command_rejected\",\"reason\":\"peer-capacity-exceeded\"}\n");
             return;
         }
@@ -2444,8 +2375,8 @@ static void handle_command(const char *line)
         /* Register in DMP endpoint */
         dmp_identity_context_config ctx;
         memset(&ctx, 0, sizeof ctx);
-        ctx.local.namespace_id = TEST_ONLY_NAMESPACE_ID;
-        ctx.peer.namespace_id = TEST_ONLY_NAMESPACE_ID;
+        ctx.local.namespace_id = g_profile_config.namespace_id;
+        ctx.peer.namespace_id = g_profile_config.namespace_id;
         ctx.local.origin_id = g_state.local_node_id;
         ctx.peer.origin_id = peer->node_id;
         ctx.security = 1U;
@@ -2799,6 +2730,11 @@ void app_main(void)
 
         /* Poll endpoint and drive timeouts */
         (void)dmp_endpoint_poll(&g_endpoint, now);
-
+        if (g_state.sample_flush_pending && g_sample_endpoint.initialized != 0U) {
+            g_state.sample_flush_pending = false;
+            if (dmp_sample1_endpoint_flush(&g_sample_endpoint, hw_hs_now_ms(NULL)) == DMP_SAMPLE1_OWNER_BUSY) {
+                g_state.sample_flush_pending = true;
+            }
+        }
     }
 }

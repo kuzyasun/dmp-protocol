@@ -4,7 +4,7 @@
 **Date:** 2026-09-26\
 **Normative status:** explanatory only; the specification and SEC-1 annex define conformance
 
-This guide records prior art and the simplifications adopted in earlier revisions. It explains the reasoning behind the current design; it does not define a wire format or amend the [DMP specification](DMP_v2_Device_Messaging_Protocol_Specification.md) or [SEC-1 security annex](DMP_v2_Security_Profile.md). The current baseline is document revision 11, SEC-1 profile revision 5, SELECTIVE-32 revision 2 and SAMPLE-1 revision 3. Revision 11 makes protection optional per endpoint instance, requires Core CRC32C for NONE and retains the existing SEC-1 contract unchanged. Earlier rationale below describes dated source revisions. Earlier draft policies are unsupported; no automatic compatibility mode is defined.
+This guide records prior art and dated design rationale. The normative [DMP specification](DMP_v2_Device_Messaging_Protocol_Specification.md) and [SEC-1 security annex](DMP_v2_Security_Profile.md) define the current contract. Revision 12 defines DATA for application payloads in four combinations of acknowledgement and fragmentation. Applications own the replacement of pending state updates.
 
 ## Abort-first and provider choice in revision 10
 

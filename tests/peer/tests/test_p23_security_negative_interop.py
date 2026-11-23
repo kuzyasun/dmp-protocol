@@ -316,7 +316,7 @@ class TestP23SecurityNegativeInterop(unittest.TestCase):
         old_telemetry_wires = []
         for wire in old_wires:
             frame = parse_frame(_core_from_wire(wire, old_clock), max_frame=_MAX_CORE)
-            if frame.message_type == 5 and frame.security is not None:
+            if frame.message_type == 7 and frame.security is not None:
                 old_telemetry_wires.append((wire, frame))
         self.assertEqual(len(old_telemetry_wires), 1)
         old_wire, old_frame = old_telemetry_wires[0]
@@ -338,7 +338,7 @@ class TestP23SecurityNegativeInterop(unittest.TestCase):
         new_telemetry_wires = []
         for wire in new_wires:
             frame = parse_frame(_core_from_wire(wire, new_clock), max_frame=_MAX_CORE)
-            if frame.message_type == 5 and frame.security is not None:
+            if frame.message_type == 7 and frame.security is not None:
                 new_telemetry_wires.append((wire, frame))
         self.assertEqual(len(new_telemetry_wires), 1)
         new_wire, new_frame = new_telemetry_wires[0]

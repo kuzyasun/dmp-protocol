@@ -20,7 +20,7 @@ def _services(recovery, fresh_service_2):
             "id": 1,
             "reply_service": 1,
             "service_encoding": "omitted",
-            "schema": "DMP-reference/SAMPLE-1/3",
+            "schema": "DMP-reference/SAMPLE-1/4",
             "payload_desc": "omitted",
             "recovery": recovery,
             "security": "SEC-1",
@@ -29,8 +29,10 @@ def _services(recovery, fresh_service_2):
             "request_bytes": 1,
             "result_bytes": 17,
             "processing_ms": 10,
+            "data": {"modes": ["best-effort"], "max_bytes": 16,
+                     "best_effort_fragmentation": False},
             "acl": [
-                {"node": 10, "actions": ["produce", "result"]},
+                {"node": 10, "actions": ["data", "result"]},
                 {"node": 20, "actions": ["read", "status"]},
             ],
         },
@@ -47,9 +49,11 @@ def _services(recovery, fresh_service_2):
             "request_bytes": 64,
             "result_bytes": 64,
             "processing_ms": 10,
+            "data": {"modes": ["acknowledged"], "max_bytes": 64,
+                     "best_effort_fragmentation": False},
             "acl": [
-                {"node": 10, "actions": ["data", "result"]},
-                {"node": 20, "actions": ["data", "result"]},
+                {"node": 10, "actions": ["req", "data", "result"]},
+                {"node": 20, "actions": ["req", "data", "result"]},
             ],
         },
     ]
@@ -103,7 +107,7 @@ def manifest(kind):
     retry_all = kind in ("direct", "test-radio-retry-all")
     recovery = "retry-all" if retry_all else "selective-32"
     if direct:
-        profile = {"owner": "DMP-reference", "id": "DIRECT-1", "revision": 5}
+        profile = {"owner": "DMP-reference", "id": "DIRECT-1", "revision": 6}
         binding = {
             "id": "DMP-test/SIM-STREAM-R", "revision": 1, "kind": "stream-r",
             "segmentation": "none", "route_change": "fail-active-transfer",
@@ -125,7 +129,7 @@ def manifest(kind):
         profile = {
             "owner": "DMP-test" if is_test else "DMP-reference",
             "id": "TEST-RADIO-RETRY-ALL" if is_test else "RADIO-1",
-            "revision": 1 if is_test else 5,
+            "revision": 1 if is_test else 6,
         }
         binding = {
             "id": "DMP-test/SIM-PACKET", "revision": 1, "kind": "packet",
@@ -174,9 +178,9 @@ def manifest(kind):
                                     1, relay_cache_count))
 
     return {
-        "contract": "DMP-test-manifest/1.1",
-        "revisions": {"core": 11, "security": 5, "bootstrap": 2,
-                      "recovery": 2, "application": 3},
+        "contract": "DMP-test-manifest/1.2",
+        "revisions": {"core": 12, "security": 6, "bootstrap": 2,
+                      "recovery": 2, "application": 4},
         "profile": profile,
         "identity": {
             "namespace": 1, "nodes": [10, 20], "default_service": 1,
@@ -194,6 +198,7 @@ def manifest(kind):
             "control_slots": 4 if freshness_enabled else 2,
             "application_queue_slots": 2,
             "adapter_slots": (4 if freshness_enabled else 2) + 1,
+            "data_local_attempts": 2, "data_completions_per_peer": 0,
         },
         "security": {
             "mode": "SEC-1", "noise_mode": "NNpsk0", "cipher": 1,
@@ -234,6 +239,8 @@ def manifest(kind):
             "correlation_ms": 2304, "tombstone_ms": 2304, "late_result_ms": 10,
             "max_transfer_airtime_ms": 10000, "receipt_limit": 2,
             "feedback_buffers": 1,
+            "data_local_lifetime_ms": 320, "data_completion_ms": 0,
+            "data_settle_ms": 90, "receipt_repeat_gap_ms": 0 if direct else 110,
         },
         "freshness": {
             "lease_ms": 2000 if freshness_enabled else 0,
@@ -249,7 +256,7 @@ def manifest(kind):
         "sample": {
             "init_attempts": 1, "init_retry_ms": 5, "init_deadline_ms": 2240,
             "synchronization": "correlated-read-current-generation",
-            "no_sample_status": 64, "telemetry_bytes": 16,
+            "no_sample_status": 64, "data_bytes": 16,
             "read_request_bytes": 1, "read_result_bytes": 17,
             "status_request_bytes": 1, "status_result_bytes": 2,
         },

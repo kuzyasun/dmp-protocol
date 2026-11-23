@@ -17,6 +17,9 @@ SCHEMA_DIR = Path(__file__).resolve().parents[1] / "profiles/schema"
 SCHEMA_PATH = SCHEMA_DIR / "manifest-v1.schema.json"
 TCP_PROFILES = {"PEER-TCP-STREAM-R", "MIXED-TCP-STREAM-R-SIM-PACKET"}
 MULTI_PEER_PROFILE = "TEST-DIRECT-MULTIPEER"
+DATA_BOTH_PROFILES = {"TEST-DIRECT-DATA-BOTH-NONE", "TEST-DIRECT-DATA-BOTH-NNPSK0"}
+DATA_MODES = ("best-effort", "acknowledged")
+DATA_COMPLETION_ROW_BYTES = 384  # Host design reserve for one completion and its immutable header.
 
 
 class ProfileError(ValueError):
@@ -173,18 +176,28 @@ def _identity_and_services(m):
     direct = p["id"] in {"DIRECT-1", "TEST-DIRECT-ASYNC", "TEST-DIRECT-MINIMAL-128",
                           "TEST-DIRECT-MINIMAL-256", "TEST-DIRECT-SAMPLE-RETRY-2",
                           "TEST-DIRECT-MULTIPEER",
-                          "PEER-TCP-STREAM-R"}
+                          "PEER-TCP-STREAM-R"} | DATA_BOTH_PROFILES
     selective = p["id"] in {"RADIO-1", "TEST-RADIO-N2",
                              "MIXED-TCP-STREAM-R-SIM-PACKET"}
     retry_all_test = p["id"] == "TEST-RADIO-RETRY-ALL"
     test_families = {"TEST-RADIO-RETRY-ALL", "TEST-RADIO-N2", "TEST-DIRECT-ASYNC",
                      "TEST-DIRECT-MINIMAL-128", "TEST-DIRECT-MINIMAL-256",
                      "TEST-DIRECT-SAMPLE-RETRY-2", "TEST-DIRECT-MULTIPEER", "PEER-TCP-STREAM-R",
-                     "MIXED-TCP-STREAM-R-SIM-PACKET"}
+                     "MIXED-TCP-STREAM-R-SIM-PACKET"} | DATA_BOTH_PROFILES
     test = p["id"] in test_families
     require((p["id"] in {"DIRECT-1", "RADIO-1"} or test) and
             p["owner"] == ("DMP-test" if test else "DMP-reference") and
-            p["revision"] == (1 if test else 5), "profile", "$.profile", "family owner/revision mismatch")
+            p["revision"] == (1 if test else 6), "profile", "$.profile", "family owner/revision mismatch")
+    if p["id"] in DATA_BOTH_PROFILES:
+        expected_security = {"mode": "NONE"} if p["id"].endswith("-NONE") else {"mode": "SEC-1", "noise_mode": "NNpsk0"}
+        require(all(m["security"].get(key) == value for key, value in expected_security.items()),
+                "security", "$.security", "selected DATA test family requires its declared security mode")
+        l = m["limits"]
+        require((b["forward_mtu"], b["return_mtu"], b["encoded_mtu"],
+                 b["return_slot_period_ms"], l["message_bytes"], l["chunk_bytes"],
+                 l["fragments"], l["peers"], l["assemblies_per_peer"]) ==
+                (256, 256, 263, 64, 1024, 64, 16, 1, 1),
+                "profile", "$.binding", "selected DATA test family requires its declared direct geometry")
     require((ident["epoch_source"], ident["restart"]) ==
             (("random-u64-none", "explicit-context-rebind") if none else
              ("sec1-association", "fresh-handshake")),
@@ -206,6 +219,8 @@ def _identity_and_services(m):
             "profile", "$.binding.ttl", "route/TTL does not cover the selected path")
     nodes = ident["nodes"]
     expected_node_count = 5 if p["id"] == "TEST-DIRECT-MULTIPEER" else None
+    if p["id"] in DATA_BOTH_PROFILES:
+        expected_node_count = 2
     node_count_valid = (len(nodes) == expected_node_count if expected_node_count is not None else
                         (len(nodes) >= 2 if none else len(nodes) == 2))
     require(node_count_valid and len(set(nodes)) == len(nodes),
@@ -225,7 +240,7 @@ def _identity_and_services(m):
                 "service", path, "noncanonical default or asymmetric reply service")
         require(service["recovery"] == ("selective-32" if selective else "retry-all"),
                 "profile", path + ".recovery", "recovery cannot change within the selected profile")
-        require(service["schema"] == ("DMP-reference/SAMPLE-1/3" if sid == 1 else "DMP-test/OPAQUE-1/1"),
+        require(service["schema"] == ("DMP-reference/SAMPLE-1/4" if sid == 1 else "DMP-test/OPAQUE-1/1"),
                 "service", path, "service/schema mismatch")
         require(service["security"] == ("NONE" if none else "SEC-1"), "security",
                 path + ".security", "service security must match the endpoint mode")
@@ -234,7 +249,9 @@ def _identity_and_services(m):
                 and set(acl_nodes) == set(nodes),
                 "service", path + ".acl", "ACL must cover every endpoint exactly once")
         for acl in service["acl"]:
-            expected_actions = ({"produce", "result"} if acl["node"] == ident["sample_producer"] else {"read", "status"}) if sid == 1 else {"data", "result"}
+            expected_actions = {"req", "data", "result"}
+            if sid == 1:
+                expected_actions = {"data", "result"} if acl["node"] == ident["sample_producer"] else {"read", "status"}
             require(set(acl["actions"]) == expected_actions and len(acl["actions"]) == len(expected_actions),
                     "service", path + ".acl", "unsupported or duplicate ACL action")
         require(max(service["request_bytes"], service["result_bytes"]) <= m["limits"]["message_bytes"],
@@ -242,6 +259,7 @@ def _identity_and_services(m):
         if sid == 1:
             require(service["request_bytes"] == 1 and service["result_bytes"] == 17 and not service["freshness"],
                     "service", path, "SAMPLE-1 contract cannot be changed")
+        _data_policy(m, service, path + ".data")
     if retry_all_test:
         require(all(service["recovery"] == "retry-all" for service in services),
                 "profile", "$.services", "retry-all test family must retain retry-all semantics")
@@ -267,6 +285,31 @@ def _identity_and_services(m):
                 m["security"]["draining_per_pair"] == 0 and m["security"]["drain_ms"] == 0,
                 "profile", "$.limits", "minimal direct profile violates its bounded envelope or contract slot minima")
     return direct, selective
+
+
+def _data_policy(m, service, path):
+    policy = service["data"]
+    modes = policy["modes"]
+    cap = policy["max_bytes"]
+    fragmentation = policy["best_effort_fragmentation"]
+    require(modes == [mode for mode in DATA_MODES if mode in modes],
+            "service", path + ".modes", "DATA modes must be ordered and unique")
+    require((modes or cap == 0) and cap <= m["limits"]["message_bytes"],
+            "service", path + ".max_bytes", "DATA cap exceeds the admitted payload policy")
+    require(not fragmentation or "best-effort" in modes, "service",
+            path + ".best_effort_fragmentation", "best-effort fragmentation requires best effort")
+    require(not service["freshness"] or not modes or modes == ["acknowledged"], "service",
+            path + ".modes", "S7-required DATA must be acknowledged")
+    if service["id"] == 1:
+        require(modes == ["best-effort"] and cap == m["sample"]["data_bytes"] and not fragmentation,
+                "service", path, "SAMPLE-1 requires exactly one best-effort DATA frame")
+    elif m["profile"]["id"] in DATA_BOTH_PROFILES:
+        require(modes == list(DATA_MODES) and cap == service["request_bytes"] == 1024 and
+                fragmentation and not service["freshness"],
+                "profile", path, "positive DATA test family requires both modes and both geometries")
+    else:
+        require(modes == ["acknowledged"] and cap == service["request_bytes"] and not fragmentation,
+                "profile", path, "selected family permits only acknowledged opaque DATA at the request cap")
 
 
 def _tcp_bindings(m):
@@ -453,23 +496,27 @@ def _frames(m, direct):
     # the full logical key on the wire and has its own CRC32C descriptor.
     base = (9 + (0 if direct else route) if none else
             18 + (0 if direct else route + context))
-    app_frames, app_headers, status_frames = [], [], []
+    app_frames, app_headers, status_frames, ack_frames = [], [], [], []
+    data_geometry = {}
     frag = width(count - 1) + width(chunk) + width(size)
-    for service in m["services"]:
+    identity = context + (2 + node_width if direct else 0) if none else 0
+    reply_to = 2 + width(ident["namespace"]) + node_width + 8 + 5 if none else 7
+    trailer = 4 if none else 16
+    for index, service in enumerate(m["services"]):
         service_ext = 0 if service["id"] == ident["default_service"] else 2 + width(service["id"])
         if none:
             # NONE application replies carry the complete REPLY_TO key; the
             # response STATUS reserve is checked as a separate frame below.
-            reply_to = 2 + width(ident["namespace"]) + node_width + 8 + 5
-            identity = context + (2 + node_width if direct else 0)
             header = base + identity + reply_to + service_ext + frag
         else:
             header = base + 7 + 7 + service_ext + (18 if service["freshness"] else 0) + frag
         app_headers.append(header)
-        trailer = 4 if none else 16
         app_frames.append(header + chunk + trailer)
-        status_frames.append((base + (context + (2 + node_width if direct else 0)
-                                      if none else 0) + 7 + service_ext + 4 + trailer))
+        status_frames.append(base + identity + 7 + service_ext + 4 + trailer)
+        ack_frames.append(base + identity + reply_to + service_ext + trailer)
+        data_header = base + identity + service_ext + (18 if service["freshness"] else 0)
+        data_geometry[str(service["id"])] = _data_geometry(
+            b, l, service["data"], data_header, trailer, f"$.services[{index}].data")
     # Service 0 grant/result requires REPLY_TO + explicit SERVICE_ID + 21 bytes.
     none_identity = context + (2 + node_width if direct else 0)
     control = base + (none_identity if none else 0) + 7 + 3 + 21 + (4 if none else 16)
@@ -479,7 +526,7 @@ def _frames(m, direct):
     if not none:
         boot_header += width(boot_count - 1) + width(boot_chunk) + width(120)
     boot_frame = 0 if none else boot_header + boot_chunk + 4
-    frame = max(*app_frames, *status_frames, control, sample, boot_frame)
+    frame = max(*app_frames, *status_frames, *ack_frames, control, sample, boot_frame)
     require(max(*app_headers, boot_header, base + 10) <= 255 and frame <= min(b["forward_mtu"], b["return_mtu"]),
             "mtu", "$.binding", "worst PN/header/index/application/bootstrap/control frame exceeds path MTU")
     core = max(b["forward_mtu"], b["return_mtu"])
@@ -487,11 +534,37 @@ def _frames(m, direct):
     require(encoded <= b["encoded_mtu"], "mtu", "$.binding.encoded_mtu", "binding encoding exceeds frame capacity")
     return {"fragment_count": count, "bootstrap_fragment_count": boot_count,
             "app_frame_bytes": max(app_frames), "status_frame_bytes": max(status_frames),
-            "bootstrap_frame_bytes": boot_frame, "encoded_frame_bytes": encoded}
+            "bootstrap_frame_bytes": boot_frame, "encoded_frame_bytes": encoded,
+            "data_geometry": data_geometry}
+
+
+def _data_geometry(binding, limits, policy, header, trailer, path):
+    cap, chunk = policy["max_bytes"], limits["chunk_bytes"]
+    best_effort = "best-effort" in policy["modes"]
+    geometry = {}
+    for direction in ("forward", "return"):
+        mtu = binding[direction + "_mtu"]
+        one_frame = mtu - header - trailer
+        count = 0
+        if policy["modes"]:
+            require(one_frame >= 0, "mtu", path, "DATA header exceeds the path MTU")
+            count = 1
+            if cap > one_frame:
+                require(not best_effort or policy["best_effort_fragmentation"], "mtu", path,
+                        "one-frame best-effort DATA cap exceeds the path MTU")
+                count = (cap + chunk - 1) // chunk
+                require(2 <= count <= limits["fragments"], "geometry", path,
+                        "DATA cap cannot be carried by the admitted chunk and fragment count")
+                frag_header = header + width(count - 1) + width(chunk) + width(cap)
+                require(frag_header <= 255 and frag_header + chunk + trailer <= mtu,
+                        "mtu", path, "maximum DATA fragment exceeds the path MTU")
+        geometry[direction + "_one_frame_bytes"] = max(0, one_frame)
+        geometry[direction + "_fragment_count"] = count
+    return geometry
 
 
 def _timing(m, selective, derived):
-    t, b, s = m["timing"], m["binding"], m["security"]
+    t, b = m["timing"], m["binding"]
     f, r, span, margin = (t[k] for k in ("forward_delay_ms", "return_delay_ms", "burst_span_ms", "record_margin_ms"))
     horizon, queue, delay = t["send_horizon_ms"], t["queue_ms"], max(f, r)
     floor = f + t["receipt_delay_ms"] + r
@@ -524,6 +597,7 @@ def _timing(m, selective, derived):
             "schedule", "$.timing.max_transfer_airtime_ms", "transfer airtime reserve is insufficient")
     require(t["collect_ms"] >= horizon + delay and t["assembly_ms"] >= max(horizon + delay, t["collect_ms"]) + margin,
             "timing", "$.timing.assembly_ms", "absolute assembly lifetime cannot cover collection and margin")
+    _data_timing(m, derived, delay)
     history = horizon + queue + f + r + margin
     for key in ("dedup_ms", "rejection_ms", "result_cache_ms", "tombstone_ms"):
         require(t[key] >= history, "timing", "$.timing." + key, "history expires inside the admitted retry/delay envelope")
@@ -535,9 +609,17 @@ def _timing(m, selective, derived):
             "timing", "$.sample.init_deadline_ms", "sample initialization deadline cannot cover configured attempts")
     fresh = m["freshness"]
     need = fresh["grant_delivery_age_ms"] + queue + horizon + delay
-    if any(x["freshness"] for x in m["services"]):
-        require(0 < fresh["lease_ms"] and need <= fresh["lease_ms"], "timing", "$.freshness", "freshness expires before final new-command admission")
+    fresh_services = [service for service in m["services"] if service["freshness"]]
+    if fresh_services:
+        need += max(service["processing_ms"] for service in fresh_services)
+        require(need < fresh["lease_ms"], "timing", "$.freshness", "freshness expires before final new-command admission")
+        eligible_nodes = {
+            acl["node"] for service in fresh_services for acl in service["acl"]
+            if "req" in acl["actions"] or ("data" in acl["actions"] and
+                                           "acknowledged" in service["data"]["modes"])
+        }
         require(set(fresh["grant_nodes"]) == set(m["identity"]["nodes"]) and len(fresh["grant_nodes"]) == 2 and
+                set(fresh["grant_nodes"]) <= eligible_nodes and
                 0 < fresh["grant_requests_per_pair"] <= fresh["tokens_per_association"] <= fresh["tokens_per_principal"] and
                 fresh["token_record_ms"] >= fresh["lease_ms"] and fresh["grant_result_ms"] >= history,
                 "security", "$.freshness", "grant authorization, token admission or control-result retention missing")
@@ -545,6 +627,40 @@ def _timing(m, selective, derived):
         require(all(value == 0 for key, value in fresh.items() if key not in ("grant_nodes", "grant_acl")) and not fresh["grant_nodes"],
                 "timing", "$.freshness", "unused freshness must be explicitly disabled")
     derived.update(response_floor_ms=floor, freshness_required_ms=need, transfer_frame_reserve=frames)
+
+
+def _data_timing(m, derived, delay):
+    t, b, limits = m["timing"], m["binding"], m["limits"]
+    queue, margin = t["queue_ms"], t["record_margin_ms"]
+    lifetime, completion = t["data_local_lifetime_ms"], t["data_completion_ms"]
+    quota = limits["data_completions_per_peer"]
+    require(lifetime == queue + t["burst_span_ms"], "timing", "$.timing.data_local_lifetime_ms",
+            "test binding requires queue plus burst span for the local DATA lifetime")
+    require(limits["data_local_attempts"] == 2, "schedule", "$.limits.data_local_attempts",
+            "test binding reserves exactly two local attempts per slice")
+    require(t["data_settle_ms"] == queue + b["frame_tx_ms"] + delay + margin,
+            "timing", "$.timing.data_settle_ms", "adapter settlement must cover queue, transmission, delay and margin")
+    repeat_gap = t["receipt_delay_ms"] if m["relays"] else 0
+    require(t["receipt_repeat_gap_ms"] == repeat_gap, "timing", "$.timing.receipt_repeat_gap_ms",
+            "a relayed path uses receipt delay for the repeat gap and a relay-free path uses zero")
+    minimum_entries, minimum_span = 0, 0
+    if any(service["data"]["best_effort_fragmentation"] for service in m["services"]):
+        require(t["collect_ms"] >= lifetime + delay, "timing", "$.timing.collect_ms",
+                "collection cannot expire inside the best-effort send and delivery interval")
+        require(completion >= lifetime + delay + margin, "timing", "$.timing.data_completion_ms",
+                "best-effort completion fence expires before the final possible fragment and margin")
+        # Each fragmented transfer needs at least two reserved source slots.
+        # Active reservations share the completion subquota with successes.
+        minimum_span = 2 * b["return_slot_period_ms"]
+        minimum_entries = (completion + minimum_span - 1) // minimum_span + limits["assemblies_per_peer"]
+        require(minimum_entries <= quota <= limits["assembly_tombstones_per_peer"],
+                "resources", "$.limits.data_completions_per_peer",
+                "completion subquota must cover the admitted rate and fit the shared fence capacity")
+    else:
+        require(completion == 0 and quota == 0, "timing", "$.timing.data_completion_ms",
+                "a profile without best-effort fragmentation has no completion reservation")
+    derived.update(data_completion_min_span_ms=minimum_span,
+                   data_completion_min_entries=minimum_entries)
 
 
 def _establishment(m, derived):
@@ -616,6 +732,15 @@ def _relays(m, derived):
                     "relay", path, "duplicate forwarding can exhaust per-key count")
             require(relay["expiry_ms"] >= starts[-1] + span + high - low + relay["duplicate_tail_ms"] + copies*relay["frame_tx_ms"] + t["record_margin_ms"],
                     "relay", path, "relay record expires before the final reserved opportunity")
+            require(t["receipt_repeat_gap_ms"] >= preceding_end - low + relay["cooldown_ms"],
+                    "relay", path, "receipt repeats can arrive before the relay cooldown ends")
+            require(relay["max_forwards_per_key"] >= t["receipt_limit"] * copies,
+                    "relay", path, "duplicate forwarding can exhaust the repeated-ACK key count")
+            ack_expiry = (t["queue_ms"] + t["send_horizon_ms"] +
+                          max(t["forward_delay_ms"], t["return_delay_ms"]) +
+                          t["receipt_delay_ms"] + preceding_end + t["record_margin_ms"])
+            require(relay["expiry_ms"] >= ack_expiry, "relay", path,
+                    "relay record expires before the final repeated-ACK opportunity")
             if not none:
                 require(m["security"]["flight_retry_ms"] + low >= derived["bootstrap_flight_span_ms"] + high + relay["duplicate_tail_ms"] + copies*relay["frame_tx_ms"] + relay["cooldown_ms"] and
                         m["security"]["confirmation_timeout_ms"] + low >= confirmation_span + high + relay["duplicate_tail_ms"] + copies*relay["frame_tx_ms"] + relay["cooldown_ms"] and
@@ -654,7 +779,7 @@ def _resources(m, derived):
                       "sender": operations, "assembly": peers * l["assemblies_per_peer"],
                       "assembly_tombstone": peers * l["assembly_tombstones_per_peer"],
                       "result": operations + grants, "history": 2*(operations + grants), "correlation": operations + grants,
-                      "control": l["control_slots"], "application_queue": 1,
+                      "control": l["control_slots"], "application_queue": l["application_queue_slots"],
                       "adapter": l["adapter_slots"], "stacks": 1, "relay_cache": 1,
                       "freshness_tokens": max(0 if none else 1, fresh["tokens_per_principal"] if grants else 0)}
     if multi_peer:
@@ -690,11 +815,20 @@ def _resources(m, derived):
         regions = {r["id"]: r["limit_bytes"] for r in resource["regions"]}
         require(len(regions) == len(resource["regions"]), "resources", path, "duplicate memory region")
         charges = {c["component"]: c for c in resource["charges"]}
-        require(set(charges) == set(minimum_counts) and len(charges) == len(resource["charges"]),
+        completion_rows = peers * l["data_completions_per_peer"] if resource["role"] == "endpoint" else 0
+        expected_components = set(minimum_counts)
+        if completion_rows:
+            expected_components.add("assembly_completion")
+        require(set(charges) == expected_components and len(charges) == len(resource["charges"]),
                 "resources", path, "each required component must be charged exactly once")
         used = dict.fromkeys(regions, 0)
         for key, charge in charges.items():
             require(charge["region"] in regions, "resources", path, "unknown charged memory region")
+            if key == "assembly_completion":
+                require(charge["count"] >= completion_rows and charge["bytes_each"] >= DATA_COMPLETION_ROW_BYTES,
+                        "resources", path + "." + key, "completion pool cannot cover admitted rows and immutable headers")
+                used[charge["region"]] += charge["count"] * charge["bytes_each"]
+                continue
             # A relay-only role does not instantiate endpoint state, but keeps
             # explicit nonzero module reservations for its eventual layout.
             no_security_component = none and key in {"provider_retained", "provider_scratch", "association", "bootstrap", "freshness_tokens"}
@@ -704,6 +838,8 @@ def _resources(m, derived):
                 count = operations * (derived["fragment_count"] + derived["bootstrap_fragment_count"]) + m["timing"]["max_status"] + m["timing"]["receipt_limit"]
                 if not none:
                     count += derived["establishment_frame_reserve"]*s["episode_attempts"]
+            if resource["role"] == "relay" and key in {"control", "adapter"}:
+                size = encoded_reserve
             require(charge["count"] >= count and charge["bytes_each"] >= size,
                     "resources", path + "." + key, "component pool cannot cover admitted concurrency or whole buffers")
             used[charge["region"]] += charge["count"] * charge["bytes_each"]
@@ -712,7 +848,8 @@ def _resources(m, derived):
     derived["ram_reserved_bytes"] = totals
 
 
-def validate_bytes(raw, expected_sha256=None):
+def validate_manifest_bytes(raw, expected_sha256=None):
+    """Return the parsed manifest and validation report from the same original bytes."""
     require(isinstance(raw, bytes) and 0 < len(raw) <= MAX_BYTES, "encoding", "$", "input must be 1..262144 bytes")
     require(not raw.startswith(b"\xef\xbb\xbf"), "encoding", "$", "UTF-8 BOM is forbidden")
     try:
@@ -748,7 +885,11 @@ def validate_bytes(raw, expected_sha256=None):
     _establishment(m, derived)
     _relays(m, derived)
     _resources(m, derived)
-    return {"valid": True, "sha256": digest, "derived": derived}
+    return m, {"valid": True, "sha256": digest, "derived": derived}
+
+
+def validate_bytes(raw, expected_sha256=None):
+    return validate_manifest_bytes(raw, expected_sha256)[1]
 
 
 def main(argv=None):

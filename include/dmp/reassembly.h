@@ -18,7 +18,8 @@ typedef enum {
     DMP_REASSEMBLY_TOMBSTONE_UNUSED = 0,
     DMP_REASSEMBLY_TOMBSTONE_RESERVED,
     DMP_REASSEMBLY_TOMBSTONE_EXPIRED,
-    DMP_REASSEMBLY_TOMBSTONE_REJECTED
+    DMP_REASSEMBLY_TOMBSTONE_REJECTED,
+    DMP_REASSEMBLY_TOMBSTONE_COMPLETED_DATA
 } dmp_reassembly_tombstone_state;
 
 /* Caller-owned bounded state. Do not edit while the engine is initialized. */
@@ -47,15 +48,30 @@ typedef struct {
     uint8_t status_expected;
 } dmp_reassembly_slot;
 
-/* Tombstones keep only identity/context keys; they never retain payload or pin
- * an identity-table slot. EXPIRED and REJECTED both fence reopening until the
- * context is retired. 48 bytes are reserved by the profile contract. */
+/* Tombstones never retain payload or pin an identity-table slot. EXPIRED and
+ * REJECTED fence reopening until context retirement. An active or successfully
+ * completed best-effort DATA transfer also owns its separate completion row.
+ * 48 bytes are reserved by the profile contract. */
 typedef struct {
     dmp_message_key source;
     dmp_identity_handle context;
+    uint32_t completion_slot; /* One-based index; zero means no completion row. */
     uint8_t state; /* dmp_reassembly_tombstone_state */
-    uint8_t reserved[7];
+    uint8_t reserved[3];
 } dmp_reassembly_tombstone;
+
+/* Caller-owned optional storage for best-effort fragmented DATA only. A first
+ * slice reserves this row. Completion fills it with the original geometry and
+ * immutable metadata and releases the assembly and its payload. */
+typedef struct {
+    dmp_header_fields fields; /* Normalized fields with original chunk/total size. */
+    dmp_time_ms deadline;
+    uint32_t tombstone_slot;
+    uint32_t service_id;
+    uint16_t metadata_len;
+    uint8_t live;
+    uint8_t metadata[DMP_REASSEMBLY_METADATA_BYTES];
+} dmp_reassembly_completion;
 
 typedef struct {
     const dmp_frame_view *frame;
@@ -88,6 +104,8 @@ typedef struct {
     size_t payload_capacity;
     uint8_t *metadata;
     size_t metadata_capacity;
+    dmp_reassembly_completion *data_completions;
+    size_t data_completion_capacity;
 } dmp_reassembly_storage;
 
 typedef struct {
@@ -100,12 +118,30 @@ typedef struct {
 
 /* Storage remains caller-owned for the engine lifetime. Init requires at least
  * the admitted active/tombstone counts, assembly_slots*message_bytes payload
- * bytes, and assembly_slots*DMP_REASSEMBLY_METADATA_BYTES metadata bytes. Any
- * extra storage does not raise admitted quotas. */
+ * bytes, assembly_slots*DMP_REASSEMBLY_METADATA_BYTES metadata bytes and
+ * peers*data_completions_per_peer optional completion rows. Any extra storage
+ * does not raise admitted quotas. */
 dmp_status dmp_reassembly_init(dmp_reassembly *engine,
                                const dmp_reassembly_storage *storage,
                                const dmp_admitted_profile *profile,
                                dmp_identity_table *identity);
+
+/* Read-only check of any verified frame with a resolved own key and context.
+ * OK means untracked, INCOMPLETE means matching active assembly, DUPLICATE
+ * means matching best-effort DATA completion, CANCELLED means fenced terminal
+ * rejection and DEADLINE_EXPIRED means fenced expiry. MALFORMED means conflicting
+ * immutable metadata. Checks include the original FRAG presence and geometry. */
+dmp_status dmp_reassembly_preflight(const dmp_reassembly *engine,
+                                    dmp_message_key key,
+                                    const dmp_reassembly_input *input,
+                                    dmp_time_ms now);
+
+/* Read-only fragment admission before any caller-owned state is bound. OK
+ * means the fragment can enter a matching assembly or reserve a new assembly
+ * and all associated credits. It does not reserve those resources or copy bytes. */
+dmp_status dmp_reassembly_can_accept_fragment(const dmp_reassembly *engine,
+                                             const dmp_reassembly_input *input,
+                                             dmp_time_ms now);
 
 /* Accept one already parsed and per-frame verified fragment. New/partial
  * acceptance returns INCOMPLETE; identical repeats return DUPLICATE; the
@@ -117,17 +153,27 @@ dmp_status dmp_reassembly_on_fragment(dmp_reassembly *engine,
                                       dmp_reassembly_handle *completed);
 
 /* Expires every due incomplete transfer, turning each reserved tombstone into
- * a no-reopen identity fence. expired_count is published on success. */
+ * a no-reopen identity fence counted in expired_count. Also reclaims expired
+ * best-effort DATA completions. expired_count is published on success. */
 dmp_status dmp_reassembly_poll(dmp_reassembly *engine, dmp_time_ms now,
                                size_t *expired_count);
 
 /* The returned spans borrow engine storage until release. Only complete
- * handles can be read or released. */
+ * handles can be read or released. Best-effort DATA requires finish_data to
+ * retain its completion fence. */
 dmp_status dmp_reassembly_get(const dmp_reassembly *engine,
                               dmp_reassembly_handle handle,
                               dmp_reassembly_message *out);
 dmp_status dmp_reassembly_release(dmp_reassembly *engine,
                                   dmp_reassembly_handle handle);
+
+/* Finalize successful DATA at the now used for final admission. The caller
+ * first commits the external reliable acceptance record, if required, and
+ * completes application delivery. Releases payload, active metadata and the
+ * context retain. Best-effort DATA keeps its pre-reserved completion fence. */
+dmp_status dmp_reassembly_finish_data(dmp_reassembly *engine,
+                                     dmp_reassembly_handle handle,
+                                     dmp_time_ms now);
 
 /* Discard a complete message after terminal rejection. Releases payload,
  * metadata and the identity retain, while preserving a bounded no-reopen
@@ -136,8 +182,7 @@ dmp_status dmp_reassembly_reject(dmp_reassembly *engine,
                                  dmp_reassembly_handle handle);
 
 /* Call only after dmp_identity_context_retire succeeded for this exact
- * generation. It releases that context's expired-transfer and rejected-message
- * tombstones. */
+ * generation. It releases that context's terminal fences and completions. */
 dmp_status dmp_reassembly_context_retired(dmp_reassembly *engine,
                                           dmp_identity_handle context);
 

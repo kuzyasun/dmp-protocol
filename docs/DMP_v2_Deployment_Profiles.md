@@ -1,14 +1,14 @@
 # DMP v2 — Reference deployment profiles
 
-**Date:** 2026-09-26\
-**Baseline:** DMP document revision 11, SEC-1 profile revision 5, BOOT_VERSION=2\
+**Date:** 2026-11-20\
+**Baseline:** DMP document revision 12, SEC-1 profile revision 6, BOOT_VERSION=2\
 **Status:** normative reference-family choices for DIRECT-1 and RADIO-1. Site-specific manifests must still supply the parameters below; no implemented binding or production interoperability is claimed.
 
 The [main specification](DMP_v2_Device_Messaging_Protocol_Specification.md) and [SEC-1 annex](DMP_v2_Security_Profile.md) remain authoritative. These two families narrow existing choices; they do not change packet encoding, ACK meaning or security policy for other DMP deployments. A completed manifest must still supply every applicable main §12.3 parameter. Claiming only `DIRECT-1` or `RADIO-1` does not establish interoperability.
 
 ## 1. Fixed reference-family choices
 
-Owner namespace: `DMP-reference`; family revisions: `DIRECT-1/5` and `RADIO-1/5`. These identifiers are configuration strings, not newly allocated wire IDs. A product assigns its own deployment ID/revision and binds the exact complete manifest in SEC-1 when selected. Overrides of the fixed choices below require a differently identified family; they are not silent runtime adaptations.
+Owner namespace: `DMP-reference`; family revisions: `DIRECT-1/6` and `RADIO-1/6`. A product assigns its own deployment ID/revision and binds the exact complete manifest in SEC-1 when selected. Overrides of the fixed choices below require a differently identified family.
 
 | Choice | DIRECT-1 | RADIO-1 |
 |---|---|---|
@@ -17,9 +17,10 @@ Owner namespace: `DMP-reference`; family revisions: `DIRECT-1/5` and `RADIO-1/5`
 | Routing | No DMP ROUTE; direct identity resolved from the authenticated association | Static unicast, explicit TO_NODE and CONTEXT from the origin, including on direct radio paths; no flooding or dynamic route discovery |
 | Security | Explicit NONE or SEC-1 per endpoint instance; ChaCha20-Poly1305 selected when SEC-1 is enabled | Same pairwise end-to-end SEC-1 policy when enabled; relays hold no endpoint traffic keys |
 | Enrollment | Deployment fixes PSK or authenticated XX for each pair; no automatic fallback | Same; small provisioned leaves can use PSK, while capable endpoints can use authenticated XX |
-| Handshake failure | SEC-1 revision 5 abort-first; separately bounded establishment/restart policy | Same; loss retains cached retries, admitted invalid expected flights can end an attempt |
+| Handshake failure | SEC-1 revision 6 abort-first; separately bounded establishment/restart policy | Same; loss retains cached retries, admitted invalid expected flights can end an attempt |
 | Credentials and restart | Individual random PSK or authenticated public-key enrollment; volatile traffic associations; fresh handshake after state loss | Same; no offline restored traffic keys to avoid radio handshake cost |
-| Live telemetry | Unfragmented TELEM, ACK_REQ=0; replace unsent obsolete state | Same; missed obsolete samples are not repaired |
+| Live samples | One-frame DATA with ACK_REQ=0; the application replaces its pending obsolete state | Same; missed obsolete samples are not repaired |
+| DATA geometry | Best-effort DATA fits one frame; acknowledged DATA may fragment where admitted by its service | Same; RADIO-1 explicitly rejects best-effort fragmentation |
 | Commands/results | Main §8.1 reliable REQ/result exchange; one outstanding application operation per peer/service in this reference family | Same; return receive opportunities are required before admitting a reliable exchange |
 | Fragment recovery | Whole-message retry under main §8 | SELECTIVE-32 for eligible reliable fragmented application messages; ordinary main §8 retry for unfragmented messages |
 | Large objects | Separate bounded application blocks and explicit validation/commit | Same; never one arbitrarily large FRAG assembly |
@@ -55,7 +56,22 @@ Before enabling either family, fill and validate:
 2. **Identity/application:** deployment ID/revision, namespace/node IDs, service map, exact payload schema, authorization, operation IDs/lookup where needed, and per-service freshness policy. Time-sensitive actuator commands explicitly select freshness; it is not silently disabled to save bytes.
 3. **Finite timing:** transmission/queue/delivery bounds, receipt delay, processing/result deadlines, attempts/backoff/jitter, assembly lifetime, dedup/result/tombstone retention, and relay cooldown/count. Apply the inequalities in main §8.2 and §11.1; duplicates never renew absolute deadlines.
 4. **Security/resources:** explicit endpoint-instance mode. For SEC-1, specify selected enrollment per pair, provisioning authority, secret lifecycle, handshake limits, association limits/drain and per-peer/global quotas. Include the explicit SEC-1 failed-verification limit in [1,65536], with no reset on successful traffic. Specify abort-first establishment episode attempt/deadline/work/traffic ceilings, restart backoff and later-episode rate/burst policy; retained pending attempts and simultaneous crypto/scratch slots are separate limits. Budget remote orphan occupancy and fresh-handshake cost across the complete scheduled path. For NONE, configure random boot-epoch input, explicit peer contexts and variable finite RAM-backed capacity; do not include security reservations. No old manifest digest may select the new semantics implicitly.
-5. **Reference sample initialization, when selected:** SAMPLE-1 revision 3 persistent producer sample-epoch reservation and consumer synchronization by a fresh correlated READ; finite initialization attempts, retry intervals and total deadline. No epoch adoption from unsolicited telemetry or implicit NONE context replacement.
+5. **Reference sample initialization, when selected:** SAMPLE-1 revision 4 persistent producer sample-epoch reservation and consumer synchronization by a fresh correlated READ; finite initialization attempts, retry intervals and total deadline. No epoch adoption from unsolicited DATA or implicit NONE context replacement.
+
+Separately identified test deployments `test-direct-data-both-none` and
+`test-direct-data-both-nnpsk0` use the direct Stream R timing and geometry,
+with 256-byte Core and 263-byte binding ceilings, 64-byte chunks and a 1,024-byte
+service-2 DATA cap across up to 16 slices. They permit both DATA modes and
+best-effort fragmentation for service 2. The local best-effort budget is
+1,088 ms and two adapter attempts per slice. With one logical transfer started
+per peer per bound burst gate and at least 128 ms between fragmented transfer
+completions (two 64 ms slots), a 1,113 ms receiver completion horizon admits
+at most nine successful identities plus one active reservation. The
+completion subquota is ten of the sixteen shared fence entries per peer;
+existing terminal fences can consume shared capacity and produce refusal.
+The assembly lifetime remains 5,657 ms and reliable receipt history remains
+6,000 ms. These are test inputs for NONE and SEC-1 respectively. The ordinary
+RADIO-1 input supplies the negative control.
 
 If those facts are unavailable, the family is selected but the deployment is not ready to claim interoperability. In particular, no complete BLE binding, raw-LoRa PHY configuration or measured performance is asserted here.
 

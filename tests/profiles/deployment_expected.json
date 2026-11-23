@@ -6,6 +6,22 @@
     "status_frame_bytes": 48,
     "bootstrap_frame_bytes": 86,
     "encoded_frame_bytes": 263,
+    "data_geometry": {
+      "1": {
+        "forward_one_frame_bytes": 222,
+        "forward_fragment_count": 1,
+        "return_one_frame_bytes": 222,
+        "return_fragment_count": 1
+      },
+      "2": {
+        "forward_one_frame_bytes": 219,
+        "forward_fragment_count": 16,
+        "return_one_frame_bytes": 219,
+        "return_fragment_count": 16
+      }
+    },
+    "data_completion_min_span_ms": 0,
+    "data_completion_min_entries": 0,
     "response_floor_ms": 150,
     "freshness_required_ms": 5716,
     "transfer_frame_reserve": 57,
@@ -15,7 +31,7 @@
     "bootstrap_flight_span_ms": 128,
     "ram_reserved_bytes": {
       "endpoint": {
-        "RAM": 81965
+        "RAM": 82614
       }
     }
   },
@@ -26,6 +42,22 @@
     "status_frame_bytes": 48,
     "bootstrap_frame_bytes": 86,
     "encoded_frame_bytes": 263,
+    "data_geometry": {
+      "1": {
+        "forward_one_frame_bytes": 222,
+        "forward_fragment_count": 1,
+        "return_one_frame_bytes": 222,
+        "return_fragment_count": 1
+      },
+      "2": {
+        "forward_one_frame_bytes": 219,
+        "forward_fragment_count": 16,
+        "return_one_frame_bytes": 219,
+        "return_fragment_count": 16
+      }
+    },
+    "data_completion_min_span_ms": 0,
+    "data_completion_min_entries": 0,
     "response_floor_ms": 150,
     "freshness_required_ms": 5716,
     "transfer_frame_reserve": 57,
@@ -35,7 +67,7 @@
     "bootstrap_flight_span_ms": 128,
     "ram_reserved_bytes": {
       "endpoint": {
-        "RAM": 81965
+        "RAM": 82614
       }
     }
   },
@@ -57,7 +89,23 @@
       "endpoint": {
         "RAM": 44549
       }
-    }
+    },
+    "data_geometry": {
+      "1": {
+        "forward_one_frame_bytes": 229,
+        "forward_fragment_count": 1,
+        "return_one_frame_bytes": 229,
+        "return_fragment_count": 1
+      },
+      "2": {
+        "forward_one_frame_bytes": 226,
+        "forward_fragment_count": 16,
+        "return_one_frame_bytes": 226,
+        "return_fragment_count": 16
+      }
+    },
+    "data_completion_min_span_ms": 0,
+    "data_completion_min_entries": 0
   },
   "direct-xx.json": {
     "fragment_count": 16,
@@ -77,7 +125,23 @@
       "endpoint": {
         "RAM": 78720
       }
-    }
+    },
+    "data_geometry": {
+      "1": {
+        "forward_one_frame_bytes": 222,
+        "forward_fragment_count": 1,
+        "return_one_frame_bytes": 222,
+        "return_fragment_count": 1
+      },
+      "2": {
+        "forward_one_frame_bytes": 219,
+        "forward_fragment_count": 16,
+        "return_one_frame_bytes": 219,
+        "return_fragment_count": 16
+      }
+    },
+    "data_completion_min_span_ms": 0,
+    "data_completion_min_entries": 0
   },
   "radio-nnpsk0-n2.json": {
     "fragment_count": 32,
@@ -86,8 +150,24 @@
     "status_frame_bytes": 62,
     "bootstrap_frame_bytes": 86,
     "encoded_frame_bytes": 119,
+    "data_geometry": {
+      "1": {
+        "forward_one_frame_bytes": 71,
+        "forward_fragment_count": 1,
+        "return_one_frame_bytes": 71,
+        "return_fragment_count": 1
+      },
+      "2": {
+        "forward_one_frame_bytes": 50,
+        "forward_fragment_count": 32,
+        "return_one_frame_bytes": 50,
+        "return_fragment_count": 32
+      }
+    },
+    "data_completion_min_span_ms": 0,
+    "data_completion_min_entries": 0,
     "response_floor_ms": 2222,
-    "freshness_required_ms": 10936,
+    "freshness_required_ms": 10946,
     "transfer_frame_reserve": 108,
     "establishment_frame_reserve": 14,
     "establishment_wire_bytes": 1666,
@@ -95,7 +175,7 @@
     "bootstrap_flight_span_ms": 128,
     "ram_reserved_bytes": {
       "endpoint": {
-        "RAM": 86391
+        "RAM": 87248
       },
       "relay": {
         "RAM": 29441
@@ -109,8 +189,24 @@
     "status_frame_bytes": 62,
     "bootstrap_frame_bytes": 86,
     "encoded_frame_bytes": 256,
+    "data_geometry": {
+      "1": {
+        "forward_one_frame_bytes": 208,
+        "forward_fragment_count": 1,
+        "return_one_frame_bytes": 208,
+        "return_fragment_count": 1
+      },
+      "2": {
+        "forward_one_frame_bytes": 187,
+        "forward_fragment_count": 32,
+        "return_one_frame_bytes": 187,
+        "return_fragment_count": 32
+      }
+    },
+    "data_completion_min_span_ms": 0,
+    "data_completion_min_entries": 0,
     "response_floor_ms": 2222,
-    "freshness_required_ms": 10936,
+    "freshness_required_ms": 10946,
     "transfer_frame_reserve": 108,
     "establishment_frame_reserve": 14,
     "establishment_wire_bytes": 3584,
@@ -118,7 +214,7 @@
     "bootstrap_flight_span_ms": 128,
     "ram_reserved_bytes": {
       "endpoint": {
-        "RAM": 88759
+        "RAM": 89616
       },
       "relay": {
         "RAM": 29441
@@ -146,7 +242,23 @@
       "relay": {
         "RAM": 28161
       }
-    }
+    },
+    "data_geometry": {
+      "1": {
+        "forward_one_frame_bytes": 229,
+        "forward_fragment_count": 1,
+        "return_one_frame_bytes": 229,
+        "return_fragment_count": 1
+      },
+      "2": {
+        "forward_one_frame_bytes": 226,
+        "forward_fragment_count": 32,
+        "return_one_frame_bytes": 226,
+        "return_fragment_count": 32
+      }
+    },
+    "data_completion_min_span_ms": 0,
+    "data_completion_min_entries": 0
   },
   "radio-xx.json": {
     "fragment_count": 32,
@@ -156,7 +268,7 @@
     "bootstrap_frame_bytes": 86,
     "encoded_frame_bytes": 256,
     "response_floor_ms": 2222,
-    "freshness_required_ms": 10936,
+    "freshness_required_ms": 10946,
     "transfer_frame_reserve": 108,
     "establishment_frame_reserve": 22,
     "establishment_wire_bytes": 5632,
@@ -169,7 +281,95 @@
       "relay": {
         "RAM": 29441
       }
+    },
+    "data_geometry": {
+      "1": {
+        "forward_one_frame_bytes": 208,
+        "forward_fragment_count": 1,
+        "return_one_frame_bytes": 208,
+        "return_fragment_count": 1
+      },
+      "2": {
+        "forward_one_frame_bytes": 187,
+        "forward_fragment_count": 32,
+        "return_one_frame_bytes": 187,
+        "return_fragment_count": 32
+      }
+    },
+    "data_completion_min_span_ms": 0,
+    "data_completion_min_entries": 0
+  },
+  "test-direct-data-both-nnpsk0.json": {
+    "fragment_count": 16,
+    "bootstrap_fragment_count": 2,
+    "app_frame_bytes": 119,
+    "status_frame_bytes": 48,
+    "bootstrap_frame_bytes": 86,
+    "encoded_frame_bytes": 263,
+    "data_geometry": {
+      "1": {
+        "forward_one_frame_bytes": 222,
+        "forward_fragment_count": 1,
+        "return_one_frame_bytes": 222,
+        "return_fragment_count": 1
+      },
+      "2": {
+        "forward_one_frame_bytes": 219,
+        "forward_fragment_count": 16,
+        "return_one_frame_bytes": 219,
+        "return_fragment_count": 16
+      }
+    },
+    "data_completion_min_span_ms": 128,
+    "data_completion_min_entries": 10,
+    "response_floor_ms": 150,
+    "freshness_required_ms": 5716,
+    "transfer_frame_reserve": 57,
+    "establishment_frame_reserve": 14,
+    "establishment_wire_bytes": 3682,
+    "establishment_ms": 11804,
+    "bootstrap_flight_span_ms": 128,
+    "ram_reserved_bytes": {
+      "endpoint": {
+        "RAM": 86454
+      }
     }
+  },
+  "test-direct-data-both-none.json": {
+    "fragment_count": 16,
+    "bootstrap_fragment_count": 0,
+    "app_frame_bytes": 115,
+    "status_frame_bytes": 41,
+    "bootstrap_frame_bytes": 0,
+    "encoded_frame_bytes": 263,
+    "response_floor_ms": 150,
+    "freshness_required_ms": 5716,
+    "transfer_frame_reserve": 51,
+    "establishment_frame_reserve": 0,
+    "establishment_wire_bytes": 0,
+    "establishment_ms": 0,
+    "bootstrap_flight_span_ms": 0,
+    "ram_reserved_bytes": {
+      "endpoint": {
+        "RAM": 48389
+      }
+    },
+    "data_geometry": {
+      "1": {
+        "forward_one_frame_bytes": 229,
+        "forward_fragment_count": 1,
+        "return_one_frame_bytes": 229,
+        "return_fragment_count": 1
+      },
+      "2": {
+        "forward_one_frame_bytes": 226,
+        "forward_fragment_count": 16,
+        "return_one_frame_bytes": 226,
+        "return_fragment_count": 16
+      }
+    },
+    "data_completion_min_span_ms": 128,
+    "data_completion_min_entries": 10
   },
   "test-direct-minimal-128.json": {
     "fragment_count": 2,
@@ -178,6 +378,22 @@
     "status_frame_bytes": 48,
     "bootstrap_frame_bytes": 86,
     "encoded_frame_bytes": 263,
+    "data_geometry": {
+      "1": {
+        "forward_one_frame_bytes": 222,
+        "forward_fragment_count": 1,
+        "return_one_frame_bytes": 222,
+        "return_fragment_count": 1
+      },
+      "2": {
+        "forward_one_frame_bytes": 219,
+        "forward_fragment_count": 1,
+        "return_one_frame_bytes": 219,
+        "return_fragment_count": 1
+      }
+    },
+    "data_completion_min_span_ms": 0,
+    "data_completion_min_entries": 0,
     "response_floor_ms": 150,
     "freshness_required_ms": 5716,
     "transfer_frame_reserve": 15,
@@ -187,7 +403,7 @@
     "bootstrap_flight_span_ms": 128,
     "ram_reserved_bytes": {
       "endpoint": {
-        "RAM": 59644
+        "RAM": 60292
       }
     }
   },
@@ -198,6 +414,22 @@
     "status_frame_bytes": 48,
     "bootstrap_frame_bytes": 86,
     "encoded_frame_bytes": 263,
+    "data_geometry": {
+      "1": {
+        "forward_one_frame_bytes": 222,
+        "forward_fragment_count": 1,
+        "return_one_frame_bytes": 222,
+        "return_fragment_count": 1
+      },
+      "2": {
+        "forward_one_frame_bytes": 219,
+        "forward_fragment_count": 4,
+        "return_one_frame_bytes": 219,
+        "return_fragment_count": 4
+      }
+    },
+    "data_completion_min_span_ms": 0,
+    "data_completion_min_entries": 0,
     "response_floor_ms": 150,
     "freshness_required_ms": 5716,
     "transfer_frame_reserve": 21,
@@ -207,7 +439,7 @@
     "bootstrap_flight_span_ms": 128,
     "ram_reserved_bytes": {
       "endpoint": {
-        "RAM": 61436
+        "RAM": 62084
       }
     }
   },
@@ -229,7 +461,23 @@
       "endpoint": {
         "RAM": 228276
       }
-    }
+    },
+    "data_geometry": {
+      "1": {
+        "forward_one_frame_bytes": 222,
+        "forward_fragment_count": 1,
+        "return_one_frame_bytes": 222,
+        "return_fragment_count": 1
+      },
+      "2": {
+        "forward_one_frame_bytes": 219,
+        "forward_fragment_count": 32,
+        "return_one_frame_bytes": 219,
+        "return_fragment_count": 32
+      }
+    },
+    "data_completion_min_span_ms": 0,
+    "data_completion_min_entries": 0
   },
   "test-direct-none-five-peers.json": {
     "fragment_count": 16,
@@ -249,7 +497,23 @@
       "endpoint": {
         "RAM": 74495
       }
-    }
+    },
+    "data_geometry": {
+      "1": {
+        "forward_one_frame_bytes": 229,
+        "forward_fragment_count": 1,
+        "return_one_frame_bytes": 229,
+        "return_fragment_count": 1
+      },
+      "2": {
+        "forward_one_frame_bytes": 226,
+        "forward_fragment_count": 16,
+        "return_one_frame_bytes": 226,
+        "return_fragment_count": 16
+      }
+    },
+    "data_completion_min_span_ms": 0,
+    "data_completion_min_entries": 0
   },
   "test-direct-sample-retry-2-nnpsk0.json": {
     "fragment_count": 16,
@@ -258,6 +522,22 @@
     "status_frame_bytes": 48,
     "bootstrap_frame_bytes": 86,
     "encoded_frame_bytes": 263,
+    "data_geometry": {
+      "1": {
+        "forward_one_frame_bytes": 222,
+        "forward_fragment_count": 1,
+        "return_one_frame_bytes": 222,
+        "return_fragment_count": 1
+      },
+      "2": {
+        "forward_one_frame_bytes": 219,
+        "forward_fragment_count": 16,
+        "return_one_frame_bytes": 219,
+        "return_fragment_count": 16
+      }
+    },
+    "data_completion_min_span_ms": 0,
+    "data_completion_min_entries": 0,
     "response_floor_ms": 150,
     "freshness_required_ms": 5716,
     "transfer_frame_reserve": 57,
@@ -267,7 +547,7 @@
     "bootstrap_flight_span_ms": 128,
     "ram_reserved_bytes": {
       "endpoint": {
-        "RAM": 81965
+        "RAM": 82614
       }
     }
   },
@@ -278,8 +558,24 @@
     "status_frame_bytes": 62,
     "bootstrap_frame_bytes": 86,
     "encoded_frame_bytes": 256,
+    "data_geometry": {
+      "1": {
+        "forward_one_frame_bytes": 208,
+        "forward_fragment_count": 1,
+        "return_one_frame_bytes": 208,
+        "return_fragment_count": 1
+      },
+      "2": {
+        "forward_one_frame_bytes": 187,
+        "forward_fragment_count": 32,
+        "return_one_frame_bytes": 187,
+        "return_fragment_count": 32
+      }
+    },
+    "data_completion_min_span_ms": 0,
+    "data_completion_min_entries": 0,
     "response_floor_ms": 2222,
-    "freshness_required_ms": 10936,
+    "freshness_required_ms": 10946,
     "transfer_frame_reserve": 108,
     "establishment_frame_reserve": 14,
     "establishment_wire_bytes": 3584,
@@ -287,7 +583,7 @@
     "bootstrap_flight_span_ms": 128,
     "ram_reserved_bytes": {
       "endpoint": {
-        "RAM": 90428
+        "RAM": 91285
       },
       "relay": {
         "RAM": 29441
@@ -301,6 +597,22 @@
     "status_frame_bytes": 48,
     "bootstrap_frame_bytes": 86,
     "encoded_frame_bytes": 263,
+    "data_geometry": {
+      "1": {
+        "forward_one_frame_bytes": 222,
+        "forward_fragment_count": 1,
+        "return_one_frame_bytes": 222,
+        "return_fragment_count": 1
+      },
+      "2": {
+        "forward_one_frame_bytes": 219,
+        "forward_fragment_count": 16,
+        "return_one_frame_bytes": 219,
+        "return_fragment_count": 16
+      }
+    },
+    "data_completion_min_span_ms": 0,
+    "data_completion_min_entries": 0,
     "response_floor_ms": 150,
     "freshness_required_ms": 5716,
     "transfer_frame_reserve": 57,
@@ -310,7 +622,7 @@
     "bootstrap_flight_span_ms": 128,
     "ram_reserved_bytes": {
       "endpoint": {
-        "RAM": 81965
+        "RAM": 82614
       }
     }
   },
@@ -321,6 +633,22 @@
     "status_frame_bytes": 48,
     "bootstrap_frame_bytes": 86,
     "encoded_frame_bytes": 263,
+    "data_geometry": {
+      "1": {
+        "forward_one_frame_bytes": 222,
+        "forward_fragment_count": 1,
+        "return_one_frame_bytes": 222,
+        "return_fragment_count": 1
+      },
+      "2": {
+        "forward_one_frame_bytes": 219,
+        "forward_fragment_count": 16,
+        "return_one_frame_bytes": 219,
+        "return_fragment_count": 16
+      }
+    },
+    "data_completion_min_span_ms": 0,
+    "data_completion_min_entries": 0,
     "response_floor_ms": 150,
     "freshness_required_ms": 5716,
     "transfer_frame_reserve": 57,
@@ -330,7 +658,7 @@
     "bootstrap_flight_span_ms": 128,
     "ram_reserved_bytes": {
       "endpoint": {
-        "RAM": 81965
+        "RAM": 82614
       }
     }
   },
@@ -341,8 +669,24 @@
     "status_frame_bytes": 62,
     "bootstrap_frame_bytes": 86,
     "encoded_frame_bytes": 256,
+    "data_geometry": {
+      "1": {
+        "forward_one_frame_bytes": 208,
+        "forward_fragment_count": 1,
+        "return_one_frame_bytes": 208,
+        "return_fragment_count": 1
+      },
+      "2": {
+        "forward_one_frame_bytes": 187,
+        "forward_fragment_count": 32,
+        "return_one_frame_bytes": 187,
+        "return_fragment_count": 32
+      }
+    },
+    "data_completion_min_span_ms": 0,
+    "data_completion_min_entries": 0,
     "response_floor_ms": 150,
-    "freshness_required_ms": 10936,
+    "freshness_required_ms": 10946,
     "transfer_frame_reserve": 105,
     "establishment_frame_reserve": 14,
     "establishment_wire_bytes": 3584,
@@ -350,7 +694,7 @@
     "bootstrap_flight_span_ms": 128,
     "ram_reserved_bytes": {
       "endpoint": {
-        "RAM": 88759
+        "RAM": 89616
       },
       "relay": {
         "RAM": 29441
@@ -365,7 +709,7 @@
     "bootstrap_frame_bytes": 86,
     "encoded_frame_bytes": 256,
     "response_floor_ms": 150,
-    "freshness_required_ms": 10936,
+    "freshness_required_ms": 10946,
     "transfer_frame_reserve": 105,
     "establishment_frame_reserve": 22,
     "establishment_wire_bytes": 5632,
@@ -378,6 +722,22 @@
       "relay": {
         "RAM": 29441
       }
-    }
+    },
+    "data_geometry": {
+      "1": {
+        "forward_one_frame_bytes": 208,
+        "forward_fragment_count": 1,
+        "return_one_frame_bytes": 208,
+        "return_fragment_count": 1
+      },
+      "2": {
+        "forward_one_frame_bytes": 187,
+        "forward_fragment_count": 32,
+        "return_one_frame_bytes": 187,
+        "return_fragment_count": 32
+      }
+    },
+    "data_completion_min_span_ms": 0,
+    "data_completion_min_entries": 0
   }
 }

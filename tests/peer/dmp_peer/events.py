@@ -175,13 +175,16 @@ class ApplicationEvent:
     status: int
     payload: bytes
     at_ms: int
+    source: int | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "kind", _check_enum(
             self.kind,
-            {"request_accepted", "request_result", "protocol_rejection", "diagnostic"},
+            {"request_accepted", "request_result", "protocol_rejection", "diagnostic", "data_admitted", "data_received", "data_receipt", "data_tx", "data_credit"},
             "kind"
         ))
+        if self.source is not None:
+            object.__setattr__(self, "source", _check_u32(self.source, "source"))
         object.__setattr__(self, "service_id", _check_u32(self.service_id, "service_id"))
         object.__setattr__(self, "exchange_id", _check_u64(self.exchange_id, "exchange_id"))
         object.__setattr__(self, "status", _check_u32(self.status, "status"))
@@ -206,6 +209,26 @@ class ApplicationRequest:
         if not isinstance(self.ack_req, bool):
             raise EventValidationError("ack_req must be boolean")
         object.__setattr__(self, "not_after_ms", _check_opt_u64(self.not_after_ms, "not_after_ms"))
+
+
+@dataclass(frozen=True)
+class ApplicationData:
+    service_id: int
+    payload: bytes
+    ack_req: bool
+    at_ms: int
+    freshness_token: bytes | None = None
+
+    def __post_init__(self):
+        object.__setattr__(self, "service_id", _check_u32(self.service_id, "service_id"))
+        object.__setattr__(self, "payload", _check_bytes(self.payload, "payload"))
+        object.__setattr__(self, "at_ms", _check_u64(self.at_ms, "at_ms"))
+        if not isinstance(self.ack_req, bool):
+            raise EventValidationError("ack_req must be boolean")
+        if self.freshness_token is not None:
+            token = _check_bytes(self.freshness_token, "freshness_token")
+            if len(token) != 16:
+                raise EventValidationError("freshness_token must contain 16 bytes")
 
 
 @dataclass(frozen=True)

@@ -119,16 +119,16 @@ class P21DSelectiveEdgeTests(unittest.TestCase):
     def test_valid_status_waits_for_outstanding_initial_burst_completion(self) -> None:
         self.grant_data_freshness()
         self.initiator.handle(Advance(now_ms=200))
-        payload = bytes(range(64))
+        payload = bytes(range(256))
         initial_events: list[Any] = []
         sequence = self.initiator._queue_data_transfer(
             2, payload, ack_req=True, out=initial_events
         )
         initial_wires = [event.bytes for event in initial_events if isinstance(event, TxSubmit)]
-        self.assertEqual(len(initial_wires), 2)
+        self.assertEqual(len(initial_wires), self.initiator.adapter_slots)
         state = self.initiator.outgoing_data[(self.initiator.association.h, sequence)].selective_state
         self.assertEqual(state.active_kind, "initial")
-        self.assertEqual(state.frames_remaining, 2)
+        self.assertEqual(state.frames_remaining, 8)
 
         target_key = (1, self.initiator.local_node_id, self.initiator.local_epoch, sequence)
         status = self.responder._build_fragment_status(target_key, 2, 0x01)
@@ -141,25 +141,8 @@ class P21DSelectiveEdgeTests(unittest.TestCase):
 
         # Complete every original submission while retaining the accepted
         # feedback mask. No repair is submitted until the burst has completed.
-        self.assertEqual(len(self.initiator.active_submissions), 2)
-        settled_outputs: list[Any] = []
-        for index, (handle, submission) in enumerate(
-            list(self.initiator.active_submissions.items())
-        ):
-            self.initiator.handle(TxAdmit(
-                handle=handle,
-                generation=submission["generation"],
-                accepted=True,
-                reason=None,
-                at_ms=220 + index * 2,
-            ))
-            settled_outputs.extend(self.initiator.handle(TxTerminal(
-                handle=handle,
-                generation=submission["generation"],
-                outcome="transmitted",
-                at_ms=221 + index * 2,
-            )))
-        self.assertFalse(any(isinstance(event, TxSubmit) for event in settled_outputs))
+        self.assertEqual(len(self.initiator.active_submissions), self.initiator.adapter_slots)
+        helpers.extract_and_settle(self.initiator, initial_events, at_ms=220)
         self.assertIsNone(state.active_kind)
         self.assertEqual(state.pending_mask, 0x01)
 
@@ -194,7 +177,7 @@ class P21DSelectiveEdgeTests(unittest.TestCase):
         self.assertFalse(any(isinstance(event, TxSubmit) for event in rejected))
         self.assertFalse(any(isinstance(event, Cancel) for event in rejected))
         self.assertTrue(state.terminal)
-        self.assertNotIn((self.initiator.association.h, sequence), self.initiator.outgoing_data)
+        self.assertIn((self.initiator.association.h, sequence), self.initiator.outgoing_data)
         self.assertFalse(any(item.get("recovery_seq") == sequence
                              for item in self.initiator.tx_queue))
         self.assertTrue(self.initiator.active_submissions)
@@ -211,6 +194,17 @@ class P21DSelectiveEdgeTests(unittest.TestCase):
         ))
         self.assertTrue(any(isinstance(event, Cancel) for event in cancellation))
         self.assertFalse(any(isinstance(event, TxSubmit) for event in cancellation))
+
+        for event in submissions[1:]:
+            if event.handle != remaining_handle:
+                self.initiator.handle(TxAdmit(event.handle, event.generation, True, None, 206))
+            drained = self.initiator.handle(TxTerminal(
+                event.handle, event.generation, "cancelled_unsent", 206
+            ))
+        self.assertNotIn((self.initiator.association.h, sequence), self.initiator.outgoing_data)
+        self.assertEqual(
+            sum(isinstance(event, ApplicationEvent) and event.kind == "data_credit" for event in drained), 1
+        )
 
     def test_failed_selective_data_completion_retires_queued_and_active_siblings(self) -> None:
         self.grant_data_freshness()
@@ -240,7 +234,7 @@ class P21DSelectiveEdgeTests(unittest.TestCase):
         ))
         self.assertFalse(any(isinstance(event, TxSubmit) for event in failed))
         self.assertTrue(state.terminal)
-        self.assertNotIn((self.initiator.association.h, sequence), self.initiator.outgoing_data)
+        self.assertIn((self.initiator.association.h, sequence), self.initiator.outgoing_data)
         self.assertFalse(any(item.get("recovery_seq") == sequence
                              for item in self.initiator.tx_queue))
         self.assertTrue(self.initiator.active_submissions)
@@ -258,12 +252,23 @@ class P21DSelectiveEdgeTests(unittest.TestCase):
         self.assertTrue(any(isinstance(event, Cancel) for event in cancellation))
         self.assertFalse(any(isinstance(event, TxSubmit) for event in cancellation))
 
+        for event in submissions[1:]:
+            if event.handle != remaining_handle:
+                self.initiator.handle(TxAdmit(event.handle, event.generation, True, None, 206))
+            drained = self.initiator.handle(TxTerminal(
+                event.handle, event.generation, "cancelled_unsent", 206
+            ))
+        self.assertNotIn((self.initiator.association.h, sequence), self.initiator.outgoing_data)
+        self.assertEqual(
+            sum(isinstance(event, ApplicationEvent) and event.kind == "data_credit" for event in drained), 1
+        )
+
     def test_wrong_service_and_reference_leave_recovery_state_unchanged(self) -> None:
         self.grant_data_freshness()
         self.initiator.handle(Advance(now_ms=200))
         outgoing: list[Any] = []
         sequence = self.initiator._queue_data_transfer(
-            2, bytes(range(64)), ack_req=True, out=outgoing
+            2, bytes(range(256)), ack_req=True, out=outgoing
         )
         initial = helpers.extract_and_settle(self.initiator, outgoing, at_ms=201)
         state = self.initiator.outgoing_data[(self.initiator.association.h, sequence)].selective_state
@@ -290,7 +295,7 @@ class P21DSelectiveEdgeTests(unittest.TestCase):
         self.initiator.handle(Advance(now_ms=200))
         outgoing: list[Any] = []
         sequence = self.initiator._queue_data_transfer(
-            2, bytes(range(64)), ack_req=True, out=outgoing
+            2, bytes(range(256)), ack_req=True, out=outgoing
         )
         helpers.extract_and_settle(self.initiator, outgoing, at_ms=201)
         state = self.initiator.outgoing_data[(self.initiator.association.h, sequence)].selective_state
@@ -306,8 +311,8 @@ class P21DSelectiveEdgeTests(unittest.TestCase):
         self.assertFalse(any(isinstance(event, TxSubmit) for event in events))
         self.assertEqual(vars(state), before)
 
-    def test_recovery_eligibility_excludes_telem_and_protocol_err_but_allows_event(self) -> None:
-        payload = bytes(index % 256 for index in range(96))
+    def test_recovery_eligibility_excludes_reserved_type_and_protocol_err_but_allows_event(self) -> None:
+        payload = bytes(index % 256 for index in range(256))
 
         def protected_fragment(
             sender: PeerEndpoint, message_type: int, service_id: int,
@@ -323,14 +328,18 @@ class P21DSelectiveEdgeTests(unittest.TestCase):
                     Extension(5, True, False, encode_uleb(status)),
                 ))
             frame = CoreFrame(
-                message_type=message_type,
+                message_type=7 if message_type == 5 else message_type,
                 options=parsed.options,
                 sequence=sequence,
                 route=parsed.route,
                 fragment=parsed.fragment,
                 extensions=tuple(sorted(extensions, key=lambda ext: ext.extension_id)),
             )
-            return sequence, sender._encrypt_and_encode(frame, payload[:32])
+            wire = sender._encrypt_and_encode(frame, payload[:32])
+            # Reserved TYPE is opaque at a relay and rejected by the public codec.
+            if message_type == 5:
+                wire = bytes(((wire[0] & 0xE0) | 5,)) + wire[1:]
+            return sequence, wire
 
         event_seq, event_wire = protected_fragment(self.initiator, 4, 2)
         self.assertTrue(self.responder._selective_frame_eligible(
@@ -348,15 +357,12 @@ class P21DSelectiveEdgeTests(unittest.TestCase):
             key = (1, self.responder.local_node_id,
                    self.responder.association.local_epoch, sequence)
             if message_type == 5:
-                self.assertIn(key, self.initiator.reassembly.active)
-                self.assertIsNone(
-                    self.initiator.reassembly.active[key].selective_feedback_due_ms
-                )
-            else:
-                self.assertFalse(self.initiator._selective_frame_eligible(
-                    parse_frame(wire), service_id
-                ))
+                with self.assertRaisesRegex(ValueError, "reserved message type"):
+                    parse_frame(wire)
                 self.assertNotIn(key, self.initiator.reassembly.active)
+            else:
+                self.assertFalse(self.initiator._selective_frame_eligible(parse_frame(wire), service_id))
+                self.assertIsNone(self.initiator.reassembly.active[key].selective_feedback_due_ms)
             self.assertFalse(any(isinstance(item, TxSubmit) for item in received))
 
     def test_feedback_buffer_bounds_second_status_while_first_is_outstanding(self) -> None:
@@ -364,7 +370,7 @@ class P21DSelectiveEdgeTests(unittest.TestCase):
         self.initiator.handle(Advance(now_ms=200))
         outgoing: list[Any] = []
         sequence = self.initiator._queue_data_transfer(
-            2, bytes(index % 251 for index in range(96)), ack_req=True, out=outgoing
+            2, bytes(index % 251 for index in range(256)), ack_req=True, out=outgoing
         )
         initial = helpers.extract_and_settle(self.initiator, outgoing, at_ms=201)
         state = self.initiator.outgoing_data[(self.initiator.association.h, sequence)].selective_state
@@ -390,7 +396,7 @@ class P21DSelectiveEdgeTests(unittest.TestCase):
             at_ms=probe_at + 1,
         )
         self.assertEqual(len(probes), 1)
-        self.assertEqual(parse_frame(probes[0]).fragment.index, 2)
+        self.assertEqual(parse_frame(probes[0]).fragment.index, 7)
         for offset, probe in enumerate(probes):
             self.responder.handle(Receive(
                 link=0, bytes=probe, at_ms=probe_at + 10 + offset
@@ -399,7 +405,7 @@ class P21DSelectiveEdgeTests(unittest.TestCase):
         session_key = (1, self.initiator.local_node_id,
                        self.initiator.association.local_epoch, sequence)
         session = self.responder.reassembly.active[session_key]
-        self.assertEqual(session.received_indices, {0, 2})
+        self.assertEqual(session.received_indices, {0, 7})
         self.assertEqual(session.selective_status_count, 1)
         second_due = session.selective_feedback_due_ms
         self.assertIsNotNone(second_due)
@@ -417,7 +423,7 @@ class P21DSelectiveEdgeTests(unittest.TestCase):
         self.initiator.handle(Advance(now_ms=200))
         outgoing: list[Any] = []
         sequence = self.initiator._queue_data_transfer(
-            2, bytes(index % 251 for index in range(96)), ack_req=True, out=outgoing
+            2, bytes(index % 251 for index in range(256)), ack_req=True, out=outgoing
         )
         initial = helpers.extract_and_settle(self.initiator, outgoing, at_ms=201)
         first_slice = next(wire for wire in initial if parse_frame(wire).fragment.index == 0)
@@ -476,7 +482,7 @@ class P21DSelectiveEdgeTests(unittest.TestCase):
         self.initiator.handle(Advance(now_ms=200))
         outgoing: list[Any] = []
         sequence = self.initiator._queue_data_transfer(
-            2, bytes(index % 251 for index in range(96)), ack_req=True, out=outgoing
+            2, bytes(index % 251 for index in range(256)), ack_req=True, out=outgoing
         )
         initial = helpers.extract_and_settle(self.initiator, outgoing, at_ms=201)
         first_slice = next(wire for wire in initial if parse_frame(wire).fragment.index == 0)
@@ -520,7 +526,7 @@ class P21DSelectiveEdgeTests(unittest.TestCase):
         self.initiator.handle(Advance(now_ms=200))
         outgoing: list[Any] = []
         sequence = self.initiator._queue_data_transfer(
-            2, bytes(range(64)), ack_req=True, out=outgoing
+            2, bytes(range(256)), ack_req=True, out=outgoing
         )
         helpers.extract_and_settle(self.initiator, outgoing, at_ms=201)
         state = self.initiator.outgoing_data[(self.initiator.association.h, sequence)].selective_state
@@ -559,7 +565,7 @@ class P21DSelectiveEdgeTests(unittest.TestCase):
     def test_expired_assembly_tombstone_pressure_refuses_new_identity(self) -> None:
         self.pair_with_freshness_grant_budget()
         self.grant_data_freshness()
-        payload = bytes(range(64))
+        payload = bytes(range(256))
         now_ms = 300
         admitted_keys = []
         for index in range(self.responder.reassembly.tombstones_per_peer):
@@ -616,13 +622,13 @@ class P21DSelectiveEdgeTests(unittest.TestCase):
         self.assertEqual(len(self.responder.reassembly.tombstones),
                          self.responder.reassembly.tombstones_per_peer)
         self.assertFalse(any(
-            isinstance(event, ApplicationEvent) and event.kind == "request_accepted"
+            isinstance(event, ApplicationEvent) and event.kind == "data_received"
             for event in refused
         ))
 
     def test_acl_refuses_fragmented_data_before_reassembly(self) -> None:
         frames = self.initiator._build_data_frames(
-            1, 2000, bytes(range(64)), ack_req=True
+            1, 2000, bytes(range(256)), ack_req=True
         )
         for index, frame in enumerate(frames):
             events = self.responder.handle(Receive(
@@ -634,7 +640,7 @@ class P21DSelectiveEdgeTests(unittest.TestCase):
 
     def test_missing_freshness_token_does_not_start_selective_request(self) -> None:
         events = self.initiator.handle(ApplicationRequest(
-            service_id=2, payload=bytes(range(64)), ack_req=True, at_ms=200
+            service_id=2, payload=bytes(range(256)), ack_req=True, at_ms=200
         ))
         self.assertFalse(any(isinstance(event, TxSubmit) for event in events))
         self.assertFalse(self.initiator.delivery.active_outgoing)

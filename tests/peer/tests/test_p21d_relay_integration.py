@@ -283,7 +283,7 @@ class P21DRelayRecoveryIntegrationTests(unittest.TestCase):
         telemetry = extract_and_settle(self.responder, sample_events, at_ms=201)
         self.assertEqual(len(telemetry), 1)
         parsed = parse_frame(telemetry[0])
-        self.assertEqual(parsed.message_type, 5)
+        self.assertEqual(parsed.message_type, 7)
         self.assertIsNotNone(parsed.route)
         self.assertEqual({ext.extension_id for ext in parsed.extensions}, {2})
 

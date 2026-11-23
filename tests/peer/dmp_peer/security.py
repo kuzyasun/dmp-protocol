@@ -463,10 +463,11 @@ class FreshnessManager:
         at_ms: int,
         service_id: int | None = None,
         message_digest: bytes | None = None,
+        *,
+        bind: bool = True,
     ) -> bool:
-        self._prune(at_ms)
         grant = self.grants.get(token)
-        if not grant:
+        if grant is None or at_ms >= grant.record_until_ms:
             return False
         if grant.association_h != association_h or grant.requester_id != requester_id:
             return False
@@ -481,11 +482,12 @@ class FreshnessManager:
             return False
         if grant.bound_identity is not None and grant.bound_identity != message_id:
             return False
-        grant.bound_identity = message_id
-        if grant.bound_service_id is None:
-            grant.bound_service_id = service_id
-        if grant.bound_message_digest is None:
-            grant.bound_message_digest = message_digest
+        if bind:
+            grant.bound_identity = message_id
+            if grant.bound_service_id is None:
+                grant.bound_service_id = service_id
+            if grant.bound_message_digest is None:
+                grant.bound_message_digest = message_digest
         return True
 
     def consume_identity(self, association_h: bytes, message_id: tuple[int, int, int, int]) -> None:

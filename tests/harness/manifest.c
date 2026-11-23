@@ -485,7 +485,7 @@ static void check_identity(vstate *st, const json_value *m, int *direct_out, int
         return;
     }
     if (!need(st, (test ? strcmp(owner, "DMP-test") == 0 : strcmp(owner, "DMP-reference") == 0) &&
-                     (test ? revision == 1U : revision == 5U),
+                     (test ? revision == 1U : revision == 6U),
               "profile", "$.profile")) {
         return;
     }
@@ -615,7 +615,7 @@ static void check_identity(vstate *st, const json_value *m, int *direct_out, int
                 return;
             }
         }
-        if (!need(st, strcmp(schema, sid == 1U ? "DMP-reference/SAMPLE-1/3" : "DMP-test/OPAQUE-1/1") == 0,
+        if (!need(st, strcmp(schema, sid == 1U ? "DMP-reference/SAMPLE-1/4" : "DMP-test/OPAQUE-1/1") == 0,
                   "service", path)) {
             return;
         }
@@ -659,7 +659,7 @@ static void check_identity(vstate *st, const json_value *m, int *direct_out, int
                 }
                 if (sid == 1U) {
                     if (node == producer) {
-                        expect[0] = "produce";
+                        expect[0] = "data";
                         expect[1] = "result";
                         nexpect = 2;
                     } else {
@@ -668,9 +668,10 @@ static void check_identity(vstate *st, const json_value *m, int *direct_out, int
                         nexpect = 2;
                     }
                 } else {
-                    expect[0] = "data";
-                    expect[1] = "result";
-                    nexpect = 2;
+                    expect[0] = "req";
+                    expect[1] = "data";
+                    expect[2] = "result";
+                    nexpect = 3;
                 }
                 if (actions->count != nexpect) {
                     fail(st, "service", acl_path);

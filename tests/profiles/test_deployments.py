@@ -54,13 +54,15 @@ class DeploymentTests(unittest.TestCase):
 
     def test_profile_identities_and_security_modes_are_explicit(self):
         identities = {
-            "direct-nnpsk0.json": ("DMP-reference", "DIRECT-1", 5, "NNpsk0"),
-            "direct-none.json": ("DMP-reference", "DIRECT-1", 5, "NONE"),
-            "test-direct-none-five-peers.json": ("DMP-reference", "DIRECT-1", 5, "NONE"),
-            "direct-xx.json": ("DMP-reference", "DIRECT-1", 5, "XX"),
-            "radio-nnpsk0.json": ("DMP-reference", "RADIO-1", 5, "NNpsk0"),
-            "radio-none.json": ("DMP-reference", "RADIO-1", 5, "NONE"),
-            "radio-xx.json": ("DMP-reference", "RADIO-1", 5, "XX"),
+            "direct-nnpsk0.json": ("DMP-reference", "DIRECT-1", 6, "NNpsk0"),
+            "direct-none.json": ("DMP-reference", "DIRECT-1", 6, "NONE"),
+            "test-direct-none-five-peers.json": ("DMP-reference", "DIRECT-1", 6, "NONE"),
+            "direct-xx.json": ("DMP-reference", "DIRECT-1", 6, "XX"),
+            "radio-nnpsk0.json": ("DMP-reference", "RADIO-1", 6, "NNpsk0"),
+            "radio-none.json": ("DMP-reference", "RADIO-1", 6, "NONE"),
+            "radio-xx.json": ("DMP-reference", "RADIO-1", 6, "XX"),
+            "test-direct-data-both-none.json": ("DMP-test", "TEST-DIRECT-DATA-BOTH-NONE", 1, "NONE"),
+            "test-direct-data-both-nnpsk0.json": ("DMP-test", "TEST-DIRECT-DATA-BOTH-NNPSK0", 1, "NNpsk0"),
             "test-radio-retry-all-nnpsk0.json": ("DMP-test", "TEST-RADIO-RETRY-ALL", 1, "NNpsk0"),
             "test-radio-retry-all-xx.json": ("DMP-test", "TEST-RADIO-RETRY-ALL", 1, "XX"),
             "direct-nnpsk0-async.json": ("DMP-test", "TEST-DIRECT-ASYNC", 1, "NNpsk0"),
@@ -93,9 +95,11 @@ class DeploymentTests(unittest.TestCase):
             with self.subTest(manifest=name):
                 services = {service["id"]: service for service in manifest["services"]}
                 sample = services[1]
-                self.assertEqual(("DMP-reference/SAMPLE-1/3", 1, 17, False),
+                self.assertEqual(("DMP-reference/SAMPLE-1/4", 1, 17, False),
                                  (sample["schema"], sample["request_bytes"], sample["result_bytes"], sample["freshness"]))
-                self.assertEqual(16, manifest["sample"]["telemetry_bytes"])
+                self.assertEqual(16, manifest["sample"]["data_bytes"])
+                self.assertEqual({"modes": ["best-effort"], "max_bytes": 16,
+                                  "best_effort_fragmentation": False}, sample["data"])
                 self.assertEqual((1, 17), (manifest["sample"]["read_request_bytes"], manifest["sample"]["read_result_bytes"]))
                 maximum = manifest["limits"]["message_bytes"]
                 self.assertEqual((maximum, maximum), (services[2]["request_bytes"], services[2]["result_bytes"]))
@@ -110,6 +114,91 @@ class DeploymentTests(unittest.TestCase):
                                   if charge["component"] == "assembly_tombstone")
                 self.assertEqual((16 * peers, 48),
                                  (tombstones["count"], tombstones["bytes_each"]))
+
+    def test_positive_data_profiles_bind_modes_geometry_and_completion_resources(self):
+        for mode, one_frame in (("none", 226), ("nnpsk0", 219)):
+            with self.subTest(mode=mode):
+                name = f"test-direct-data-both-{mode}.json"
+                document, result = validator.validate_manifest_bytes(self.raw[name], self.digests[name])
+                self.assertEqual(self.manifests[name], document)
+                policy = document["services"][1]["data"]
+                self.assertEqual({"modes": ["best-effort", "acknowledged"], "max_bytes": 1024,
+                                  "best_effort_fragmentation": True}, policy)
+                self.assertEqual((1088, 1113, 90, 0), tuple(document["timing"][key] for key in (
+                    "data_local_lifetime_ms", "data_completion_ms", "data_settle_ms", "receipt_repeat_gap_ms")))
+                self.assertEqual((2, 10, 16), tuple(document["limits"][key] for key in (
+                    "data_local_attempts", "data_completions_per_peer", "assembly_tombstones_per_peer")))
+                data = result["derived"]["data_geometry"]["2"]
+                self.assertEqual({"forward_one_frame_bytes": one_frame, "forward_fragment_count": 16,
+                                  "return_one_frame_bytes": one_frame, "return_fragment_count": 16}, data)
+                self.assertEqual(10, result["derived"]["data_completion_min_entries"])
+                self.assertEqual(128, result["derived"]["data_completion_min_span_ms"])
+
+    def test_data_geometry_selects_each_direction_at_the_one_frame_boundary(self):
+        direct = copy.deepcopy(self.manifests["test-direct-minimal-128.json"])
+        for back_mtu, back_count in ((165, 1), (164, 2)):
+            with self.subTest(return_mtu=back_mtu):
+                direct["binding"]["return_mtu"] = back_mtu
+                geometry = validator.validate_bytes(self.encode(direct))["derived"]["data_geometry"]["2"]
+                self.assertEqual({"forward_one_frame_bytes": 219, "forward_fragment_count": 1,
+                                  "return_one_frame_bytes": back_mtu - 37,
+                                  "return_fragment_count": back_count}, geometry)
+
+    def test_data_policy_rejects_reference_widening_and_forbidden_modes(self):
+        radio = copy.deepcopy(self.manifests["radio-none.json"])
+        radio["services"][1]["data"].update(modes=["best-effort", "acknowledged"],
+                                               best_effort_fragmentation=True)
+        self.assert_rejected(radio, "profile", "$.services[1].data")
+        radio = copy.deepcopy(self.manifests["radio-nnpsk0.json"])
+        radio["services"][1]["data"]["modes"] = ["best-effort", "acknowledged"]
+        self.assert_rejected(radio, "service", "$.services[1].data.modes")
+        direct = self.manifests["test-direct-data-both-nnpsk0.json"]
+        for modes in (["acknowledged", "best-effort"], ["acknowledged", "acknowledged"]):
+            with self.subTest(modes=modes):
+                invalid = copy.deepcopy(direct)
+                invalid["services"][1]["data"]["modes"] = modes
+                self.assert_rejected(invalid, "service", "$.services[1].data.modes")
+
+    def test_data_timing_and_shared_completion_subquota_reject_underfunding(self):
+        direct = self.manifests["test-direct-data-both-none.json"]
+        invalid_fields = (
+            ("timing", "data_local_lifetime_ms", 1087, "timing"),
+            ("timing", "data_completion_ms", 1112, "timing"),
+            ("timing", "data_settle_ms", 89, "timing"),
+            ("limits", "data_local_attempts", 1, "schedule"),
+            ("limits", "data_completions_per_peer", 9, "resources"),
+            ("limits", "data_completions_per_peer", 17, "resources"),
+        )
+        for section, field, value, code in invalid_fields:
+            with self.subTest(field=field, value=value):
+                invalid = copy.deepcopy(direct)
+                invalid[section][field] = value
+                self.assert_rejected(invalid, code, f"$.{section}.{field}")
+        for field, value in (("count", 9), ("bytes_each", 383)):
+            with self.subTest(field=field):
+                invalid = copy.deepcopy(direct)
+                completed = next(charge for charge in invalid["resources"][0]["charges"]
+                                 if charge["component"] == "assembly_completion")
+                completed[field] = value
+                self.assert_rejected(invalid, "resources", "$.resources[endpoint].assembly_completion")
+
+    def test_radio_repeat_ack_gap_count_and_expiry_are_reserved_for_each_direction(self):
+        radio = self.manifests["radio-none.json"]
+        invalid = copy.deepcopy(radio)
+        invalid["timing"]["receipt_repeat_gap_ms"] = 109
+        self.assert_rejected(invalid, "timing", "$.timing.receipt_repeat_gap_ms")
+        invalid = copy.deepcopy(radio)
+        invalid["relays"][0]["cooldown_ms"] = 105  # 1 ms arrival spread + 3 ms tail + 2 ms forwards.
+        self.assert_rejected(invalid, "relay", "$.relays[node=30]")
+        invalid = copy.deepcopy(radio)
+        invalid["timing"]["receipt_limit"] = 7  # Two lower-binding copies per receipt, only 12 forwards.
+        self.assert_rejected(invalid, "relay", "$.relays[node=30]")
+        invalid = copy.deepcopy(radio)
+        # Relay 30 is later on the reverse path: 64 + 10752 + 20 + 110 + (8 + 3 + 2) + 5.
+        invalid["relays"][0]["expiry_ms"] = 10963
+        self.assert_rejected(invalid, "relay", "$.relays[node=30]")
+        invalid["relays"][0]["expiry_ms"] = 10964
+        self.assertTrue(validator.validate_bytes(self.encode(invalid))["valid"])
 
     def test_sample_retry_profile_is_separate_and_timing_bounded(self):
         retry = self.manifests["test-direct-sample-retry-2-nnpsk0.json"]
@@ -153,7 +242,7 @@ class DeploymentTests(unittest.TestCase):
 
     def test_multi_peer_profile_matches_both_sensitivity_rows(self):
         manifest = copy.deepcopy(self.manifests["test-direct-multi-peer-nnpsk0.json"])
-        self.assertEqual("DMP-test-manifest/1.1", manifest["contract"])
+        self.assertEqual("DMP-test-manifest/1.2", manifest["contract"])
         self.assertEqual("shared-endpoint-multi-peer", manifest["binding"]["topology"])
         self.assertEqual((256, 263), (manifest["binding"]["forward_mtu"],
                                       manifest["binding"]["encoded_mtu"]))
@@ -401,6 +490,7 @@ class DeploymentTests(unittest.TestCase):
         radio["limits"]["chunk_bytes"] = 31
         service = next(service for service in radio["services"] if service["id"] == 2)
         service["request_bytes"] = service["result_bytes"] = 1023
+        service["data"]["max_bytes"] = 1023
         self.assertEqual(33, (radio["limits"]["message_bytes"] + radio["limits"]["chunk_bytes"] - 1) // radio["limits"]["chunk_bytes"])
         self.assert_rejected(radio, "geometry", "$.limits.fragments")
 
@@ -434,8 +524,8 @@ class DeploymentTests(unittest.TestCase):
         for service in radio["services"]:
             service["acl"] = [
                 {"node": node, "actions":
-                 ((["produce", "result"] if node == 10 else ["read", "status"])
-                  if service["id"] == 1 else ["data", "result"])}
+                 ((["data", "result"] if node == 10 else ["read", "status"])
+                  if service["id"] == 1 else ["req", "data", "result"])}
                 for node in nodes
             ]
         for resource in radio["resources"]:
@@ -476,8 +566,8 @@ class DeploymentTests(unittest.TestCase):
         for service in radio["services"]:
             service["acl"] = [
                 {"node": node, "actions":
-                 ((["produce", "result"] if node == 10 else ["read", "status"])
-                  if service["id"] == 1 else ["data", "result"])}
+                 ((["data", "result"] if node == 10 else ["read", "status"])
+                  if service["id"] == 1 else ["req", "data", "result"])}
                 for node in wider_nodes
             ]
         radio["binding"].update(forward_mtu=90, return_mtu=90, encoded_mtu=90)
@@ -488,11 +578,14 @@ class DeploymentTests(unittest.TestCase):
 
     def test_radio_freshness_lease_exact_boundary_includes_token_record(self):
         radio = copy.deepcopy(self.manifests["radio-nnpsk0.json"])
-        radio["freshness"]["lease_ms"] = 10935
-        radio["freshness"]["token_record_ms"] = 10935
-        self.assert_rejected(radio, "timing", "$.freshness")
         radio["freshness"]["lease_ms"] = 10936
         radio["freshness"]["token_record_ms"] = 10936
+        self.assert_rejected(radio, "timing", "$.freshness")
+        radio["freshness"]["lease_ms"] = 10946
+        radio["freshness"]["token_record_ms"] = 10946
+        self.assert_rejected(radio, "timing", "$.freshness")
+        radio["freshness"]["lease_ms"] = 10947
+        radio["freshness"]["token_record_ms"] = 10947
         self.assertTrue(validator.validate_bytes(self.encode(radio))["valid"])
 
     def test_selective_response_floor_exact_boundary_keeps_schedule_valid(self):

@@ -36,6 +36,8 @@ class OutgoingExchange:
     active_submission_handles: list[int] = field(default_factory=list)
     queued_schedule_frames: int = 0
     selective_state: Any | None = None
+    peer_receipt_key: tuple[int, int, int, int] | None = None
+    sample_initialization: int | None = None
 
     @property
     def frame_bytes(self) -> bytes:
@@ -80,7 +82,7 @@ class RetainedResult:
 class AcceptedRecord:
     message_type: int
     service_id: int
-    ack_seq: int
+    ack_seq: int | None
     ack_frame_bytes: bytes
     created_at_ms: int
     expires_at_ms: int
@@ -89,6 +91,8 @@ class AcceptedRecord:
     immutable_metadata: tuple = ()
     receipt_due_ms: int | None = None
     receipt_sent: bool = False
+    receipt_pending: bool = False
+    receipt_completed_ms: int | None = None
     association_h: bytes = b""
     terminal_result_frame_count: int = 0
     terminal_result_transmitted: set[int] = field(default_factory=set)
@@ -122,6 +126,8 @@ class CallerTombstone:
     service_id: int
     request_payload: bytes
     result_ack_seq: int | None = None
+    peer_receipt_key: tuple[int, int, int, int] | None = None
+    peer_result_key: tuple[int, int, int, int] | None = None
 
 
 class EnqueueResult:
@@ -302,6 +308,7 @@ class DeliveryManager:
                 responder=exc.destination,
                 service_id=exc.service_id,
                 request_payload=exc.request_payload,
+                peer_receipt_key=exc.peer_receipt_key,
             )
 
     def can_admit_outgoing(self, destination: int, service_id: int) -> bool:

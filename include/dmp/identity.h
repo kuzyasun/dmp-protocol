@@ -136,6 +136,19 @@ typedef enum {
     DMP_PROFILE_SECURITY_SEC1 = 1
 } dmp_profile_security;
 
+enum {
+    DMP_DATA_BEST_EFFORT = 1u,
+    DMP_DATA_ACKNOWLEDGED = 2u
+};
+
+typedef struct {
+    uint32_t max_bytes;
+    uint32_t processing_ms;
+    uint8_t modes;
+    bool best_effort_fragmentation;
+    bool validate;
+} dmp_data_policy;
+
 /* One layout. dmp_config is borrowed for the call. dmp_admitted_profile is the
  * caller-owned admitted copy. sha256 is opaque and is never hashed here.
  * Slot counts and message_bytes are inputs. Admission does not own TX buffers;
@@ -148,6 +161,7 @@ typedef struct dmp_config {
     dmp_profile_security security_mode;
     uint32_t service_id[DMP_PROFILE_SERVICE_COUNT];
     dmp_profile_recovery recovery[DMP_PROFILE_SERVICE_COUNT];
+    dmp_data_policy data[DMP_PROFILE_SERVICE_COUNT];
     /* Bit i requires the SEC-1 S7 freshness extension on application service
      * service_id[i]. Zero omits the optional freshness component. */
     uint8_t freshness_required_mask;
@@ -162,6 +176,8 @@ typedef struct dmp_config {
     uint32_t operations_per_service;
     uint32_t assemblies_per_peer;
     uint32_t assembly_tombstones_per_peer;
+    uint32_t data_completions_per_peer;
+    uint32_t data_local_attempts;
     uint32_t sender_slots;
     uint32_t assembly_slots;
     uint32_t assembly_tombstone_slots;
@@ -188,6 +204,7 @@ typedef struct dmp_config {
     uint32_t max_bursts;
     uint32_t receipt_delay_ms;
     uint32_t receipt_limit;
+    uint32_t receipt_repeat_gap_ms;
     uint32_t dedup_ms;
     uint32_t rejection_ms;
     uint32_t result_cache_ms;
@@ -197,6 +214,9 @@ typedef struct dmp_config {
     uint32_t late_result_ms;
     uint32_t collect_ms;
     uint32_t assembly_ms;
+    uint32_t data_local_lifetime_ms;
+    uint32_t data_completion_ms;
+    uint32_t data_settle_ms;
     /* R3 recovery bounds. collect_ms is T_collect and is not the R4.2 timer.
      * Zero is legal for retry-all. SELECTIVE-32 admission checks the
      * combinations stated in SELECTIVE-32 R3 and main §11.1. */
@@ -249,6 +269,8 @@ typedef dmp_config dmp_admitted_profile;
  * the destination may consume the frame and no relay can forward it.
  * JSON syntax and digest mismatch are not admission results. */
 dmp_status dmp_config_admit(const dmp_config *in, dmp_admitted_profile *out);
+/* Compare effective field values independently of structure padding. */
+bool dmp_config_equal(const dmp_config *left, const dmp_config *right);
 
 #ifdef __cplusplus
 }

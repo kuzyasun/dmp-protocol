@@ -1735,16 +1735,6 @@ static dmp_sample1_port_result dummy_queue_read_result(void *user, dmp_sample1_p
     return DMP_SAMPLE1_PORT_ACCEPTED;
 }
 
-static dmp_sample1_port_result dummy_publish_telem(void *user, dmp_sample1_principal p, uint64_t e, uint32_t i, const uint8_t pl[DMP_SAMPLE1_TELEM_BYTES])
-{
-    (void)user;
-    (void)p;
-    (void)e;
-    (void)i;
-    (void)pl;
-    return DMP_SAMPLE1_PORT_ACCEPTED;
-}
-
 static int test_epoch_owner_composition(void)
 {
     mock_nvs_state nvs;
@@ -1773,7 +1763,6 @@ static int test_epoch_owner_composition(void)
     ports.activate_epoch = dummy_activate_epoch;
     ports.activate_association = dummy_activate_association;
     ports.queue_read_result = dummy_queue_read_result;
-    ports.publish_telem = dummy_publish_telem;
 
     o_res = dmp_sample1_epoch_owner_init(&owner, principal, &ports);
     CHECK(o_res == DMP_SAMPLE1_OWNER_OK);

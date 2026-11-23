@@ -1,8 +1,8 @@
 # DMP v2 — SAMPLE-1 reference application
 
-**Status:** normative only for deployments explicitly selecting `DMP-reference/SAMPLE-1/3`\
-**Date:** 2026-09-26\
-**Requires:** DMP revision 11; optional SEC-1 profile revision 5
+**Status:** normative only for deployments explicitly selecting `DMP-reference/SAMPLE-1/4`\
+**Date:** 2026-11-20\
+**Requires:** DMP revision 12; optional SEC-1 profile revision 6
 
 This small contract demonstrates opaque payload interoperability across [DIRECT-1 and RADIO-1](DMP_v2_Deployment_Profiles.md). It is not a production DTrack RPC schema or an actuator/OTA interface. Products may define other profiles. Numeric values below have meaning only inside this explicitly selected profile.
 
@@ -20,7 +20,7 @@ SAMPLE-1 state is bound to its configured producer context and sample epoch. Bef
 
 | Message | Exact plaintext payload | Delivery |
 |---|---|---|
-| TELEM sample | `sample_epoch:u64, sample_index:u32, value:u32` (16 bytes) | Best effort, unfragmented; replace an unsent obsolete sample |
+| DATA sample | `sample_epoch:u64, sample_index:u32, value:u32` (16 bytes) | ACK_REQ=0, one frame |
 | REQ READ | `opcode:u8=1` (1 byte) | ACK_REQ=1; read current sample once at acceptance |
 | RSP READ | `opcode:u8=1, sample_epoch:u64, sample_index:u32, value:u32` (17 bytes) | Main reliable terminal result with own SEQ/ACK_REQ/REPLY_TO |
 | REQ STATUS | `opcode:u8=2` (1 byte) | ACK_REQ=1; read service readiness once at acceptance |
@@ -31,7 +31,14 @@ SAMPLE-1 state is bound to its configured producer context and sample epoch. Bef
 
 ## A2. Ordering and authorization
 
-Only the configured producer may emit samples/results; the consumer has READ/STATUS permission. In SEC-1 mode, source identity is the authenticated association principal. In NONE mode, it is only the explicitly configured context/transport-peer mapping and provides no cryptographic source guarantee. Neither mode uses the last relay or a payload field as source identity. Application sample_epoch values are not numerically ordered. The consumer MUST use this initialization procedure:
+| Source and destination | Service | Permitted application action |
+|---|---:|---|
+| Producer to consumer | 1 | DATA sample and correlated READ/STATUS result, including NO_SAMPLE |
+| Consumer to producer | 1 | READ and STATUS requests |
+| Either role | 1 | Receipt for the matching reliable exchange it accepted, as specified by the main protocol |
+| Either role | 0 | Control only if separately granted and eligible under SEC-1 S7 |
+
+Apply the same table at send and receive. SEC-1 uses the authenticated association principal. NONE uses the explicitly configured context and transport-peer mapping with CRC32C corruption detection. Do not take source identity from a relay or payload field. Application sample epochs have no numeric ordering. Validate DATA plaintext length before DMP delivery. The consumer MUST use this initialization procedure:
 
 1. On startup or explicit selection/replacement of a producer context/association, enter `unsynchronized`, advance a local initialization generation, and select a generation-safe context identity (not a slot index or CID alone). Retain at most the previous selected sample epoch and its greatest sample index/value for this producer, but do not present that cached value as synchronized/live. Discard telemetry while unsynchronized; no pre-sync buffering is required.
 2. Send a new reliable READ and designate its full request identity as the current synchronization request. The manifest sets finite maximum initialization READ attempts, retry intervals and an absolute initialization deadline. Ordinary application READ results do not initialize the epoch. Only one designated request is current; cancel/timeout/retry supersession invalidates the previous designation.
@@ -43,19 +50,25 @@ This uses existing READ bytes and adds no DMP opcode. The caller explicitly inst
 
 Timestamps, maximum measurement age and actuator freshness are not provided. A newer index only orders samples within an epoch. READ results return the snapshot associated with that request; a late result must not roll back a newer live display sample. The caller can expose the older snapshot as a correlated result without replacing current state.
 
+### A2.1. Publication and backpressure
+
+The producer commits the sample epoch, index and value atomically in the owner. READ observes that committed snapshot even if any consumer is busy. For each eligible peer and stream keep the live context generation, last admitted revision and at most one active transfer. Publish only the current sample epoch on a peer context bound to that epoch. A producer does not infer consumer synchronization from the ACK of an ordinary READ result. The consumer still applies its own designated READ and selected-epoch delivery gate.
+
+Serialize on available credit and mark only the exact revision copied by successful DATA submission. A newer commit during snapshot or submission remains pending. When A is in flight and B and C update the same sample, its next eligible publication is C. Skip a busy peer while other peers can submit. For a producer tracking changes to different fields, retain the union of unsent changes with a mask or per-field generations; a refused submission or newer update cannot clear them. A service that promises distinct events retains them in its own bounded queue. SAMPLE-1 uses one latest-state snapshot and can reuse serialization scratch across peers in a serialized turn. When an active transfer is definitely unsent, the producer may offer the current eligible revision again. Process credit and completion on a later loop turn; an old-generation outcome cannot settle current publisher progress.
+
 ## A3. Canonical payload examples
 
 ```text
 READ request:       01
 STATUS request:     02
 STATUS ready:       02 01
-TELEM epoch=1, index=2, value=300:
+DATA epoch=1, index=2, value=300:
 01 00 00 00 00 00 00 00 02 00 00 00 2C 01 00 00
 READ result for the same sample:
 01 01 00 00 00 00 00 00 00 02 00 00 00 2C 01 00 00
 ```
 
-These are payload examples, not complete protected packets. Reject READ request `01 00`, empty request, opcode `03`, STATUS result `02 02`, wrong result opcode for the correlated request, wrong sender/service, and any TELEM length other than 16. Validate result payload before treating a response as request acceptance. A schema change requires an explicitly agreed application revision and updated manifest digest; no runtime sniffing or parallel old/new decoding is implied.
+These are plaintext payload examples. Reject READ request `01 00`, empty request, opcode `03`, STATUS result `02 02`, wrong result opcode for the correlated request, wrong sender/service, and any sample DATA length other than 16. Validate result payload before treating a response as request acceptance. A schema change requires an explicitly agreed application revision and updated manifest digest.
 
 The [development plan](../dev/DMP_Implementation_Plan.md) calls for independent encoders/decoders and positive/negative examples. This small service does not itself generate large fragmented traffic: use a separate test-only opaque DATA workload to exercise SELECTIVE-32 without expanding the application API.
 

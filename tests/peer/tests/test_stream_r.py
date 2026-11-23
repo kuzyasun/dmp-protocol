@@ -30,15 +30,15 @@ class StreamRTests(unittest.TestCase):
         self.assertEqual(cobs_decode(encoded_before), before_full_block)
 
     def test_published_minimal_stream_r_wire_bytes(self):
-        core = bytes.fromhex("45 02 AA BB")
-        encoded = bytes.fromhex("09 45 02 AA BB 39 EE 4C 1F 00")
+        core = bytes.fromhex("47 02 AA BB")
+        encoded = bytes.fromhex("09 47 02 AA BB B8 CD 2B A0 00")
         self.assertEqual(encode_stream_r(core), encoded)
         self.assertEqual(initial_sync_delimiter() + encoded,
-                         bytes.fromhex("00 09 45 02 AA BB 39 EE 4C 1F 00"))
+                         bytes.fromhex("00 09 47 02 AA BB B8 CD 2B A0 00"))
 
     def test_decoder_handles_sync_chunking_and_coalescing(self):
-        a = encode_frame(CoreFrame(5, sequence=1, payload=b"\x00\xaa"))
-        b = encode_frame(CoreFrame(5, sequence=2, payload=b"\xbb"))
+        a = encode_frame(CoreFrame(7, sequence=1, payload=b"\x00\xaa"))
+        b = encode_frame(CoreFrame(7, sequence=2, payload=b"\xbb"))
         stream = b"\x00" + encode_stream_r(a) + encode_stream_r(b)
         decoder = StreamRDecoder(max_encoded=100, max_core=40, candidate_timeout_ms=1000)
         events = decoder.feed(stream[:4], at_ms=0) + decoder.feed(stream[4:], at_ms=1)
@@ -46,7 +46,7 @@ class StreamRTests(unittest.TestCase):
         self.assertEqual([e.frame for e in events if e.kind == "frame"], [a, b])
 
     def test_bad_crc_and_canonical_cobs_rejected_then_resynchronizes(self):
-        frame = encode_frame(CoreFrame(5, sequence=1, payload=b"x"))
+        frame = encode_frame(CoreFrame(7, sequence=1, payload=b"x"))
         bad = bytearray(encode_stream_r(frame))
         bad[-2] ^= 1
         good = encode_stream_r(frame)
@@ -61,15 +61,15 @@ class StreamRTests(unittest.TestCase):
     def test_candidate_bound_discards_through_delimiter(self):
         decoder = StreamRDecoder(max_encoded=16, max_core=20, candidate_timeout_ms=1000,
                                  await_sync=False)
-        events = decoder.feed(b"x" * 16 + b"\x00" + encode_stream_r(encode_frame(CoreFrame(5, sequence=1))),
+        events = decoder.feed(b"x" * 16 + b"\x00" + encode_stream_r(encode_frame(CoreFrame(7, sequence=1))),
                               at_ms=0)
         self.assertEqual(events[0].kind, "discarded")
         self.assertEqual(events[0].reason, "candidate-bound")
         self.assertTrue(any(event.kind == "frame" for event in events))
 
     def test_encoded_bound_includes_the_delimiter(self):
-        at_cap = encode_frame(CoreFrame(5, payload=b"x" * 254))
-        over_cap = encode_frame(CoreFrame(5, payload=b"x" * 255))
+        at_cap = encode_frame(CoreFrame(7, payload=b"x" * 254))
+        over_cap = encode_frame(CoreFrame(7, payload=b"x" * 255))
         encoded_at_cap = encode_stream_r(at_cap, max_core=256, max_encoded=263)
         self.assertEqual(len(encoded_at_cap), 263)
         self.assertEqual(encoded_at_cap[-1], 0)
@@ -84,7 +84,7 @@ class StreamRTests(unittest.TestCase):
                          ("discarded", "candidate-bound"))
 
     def test_candidate_timeout_is_absolute_and_discards_to_delimiter(self):
-        frame = encode_frame(CoreFrame(5, sequence=1, payload=b"ok"))
+        frame = encode_frame(CoreFrame(7, sequence=1, payload=b"ok"))
         wire = encode_stream_r(frame)
         exact = StreamRDecoder(max_encoded=100, max_core=40, candidate_timeout_ms=10,
                                await_sync=False)
@@ -104,7 +104,7 @@ class StreamRTests(unittest.TestCase):
         self.assertEqual([event.frame for event in recovered if event.kind == "frame"], [frame])
 
     def test_late_input_does_not_renew_candidate_deadline(self):
-        frame = encode_frame(CoreFrame(5, sequence=2))
+        frame = encode_frame(CoreFrame(7, sequence=2))
         wire = encode_stream_r(frame)
         decoder = StreamRDecoder(max_encoded=100, max_core=40, candidate_timeout_ms=10,
                                  await_sync=False)
@@ -123,7 +123,7 @@ class StreamRTests(unittest.TestCase):
             decoder.advance(9)
 
     def test_encoder_starts_with_frame_envelope_without_initial_open_delimiter(self):
-        frame = encode_frame(CoreFrame(5, sequence=1))
+        frame = encode_frame(CoreFrame(7, sequence=1))
         self.assertTrue(encode_stream_r(frame).endswith(b"\x00"))
         self.assertNotEqual(encode_stream_r(frame)[:1], b"\x00")
         self.assertEqual(initial_sync_delimiter(), b"\x00")

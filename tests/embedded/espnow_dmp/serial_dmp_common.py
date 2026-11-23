@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from profile_hashes import MULTI_PEER_PROFILE_HASH, RETRY_2_PROFILE_HASH
+from qualification_profile_geometry import SERVICE2_ONE_FRAME_BYTES
 
 
 MAC_PATTERN = re.compile(r"^[0-9a-f]{2}(?::[0-9a-f]{2}){5}\Z", re.IGNORECASE)
@@ -43,6 +44,12 @@ CORE_MTU_BYTES = 256
 STREAM_R_ENCODED_MTU_BYTES = 263
 ESPNOW_V1_PAYLOAD_MTU_BYTES = 250
 ESPNOW_V2_PAYLOAD_MTU_BYTES = 1470
+
+
+def service2_frame_count(profile: str, payload_bytes: int, chunk_bytes: int) -> int:
+    if payload_bytes <= SERVICE2_ONE_FRAME_BYTES[profile]:
+        return 1
+    return (payload_bytes + chunk_bytes - 1) // chunk_bytes
 
 
 class DmpTestError(RuntimeError):

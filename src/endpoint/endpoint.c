@@ -5,6 +5,7 @@
 #include "../core/byte_span.h"
 #include "../core/little_endian.h"
 #include "../identity/compare.h"
+#include "../reliability/fragment_plan.h"
 #include "../security/handshake.h"
 
 #include <string.h>
@@ -37,6 +38,9 @@ _Static_assert(DMP_ENABLE_ENDPOINT_STREAM_R == 0 || DMP_ENABLE_ENDPOINT_STREAM_R
 #define dmp_hs_open_logical(handshake, attempt, incoming, out, capacity, written, view) \
     ((void)(handshake), (void)(attempt), (void)(incoming), (void)(out), (void)(capacity), \
      (void)(written), (void)(view), DMP_HS_UNSUPPORTED)
+#define dmp_hs_awaiting_ready(handshake, attempt) ((void)(handshake), (void)(attempt), false)
+#define dmp_hs_accept_implicit_ready(handshake, attempt) \
+    ((void)(handshake), (void)(attempt), DMP_HS_UNSUPPORTED)
 #endif
 
 #define PEER(endpoint, field) ((endpoint)->peers[(endpoint)->active_peer_slot].field)
@@ -60,7 +64,7 @@ static void freshness_clear_attempt(dmp_endpoint *endpoint, dmp_peer_handle peer
  * TO_NODE and the sender's own CONTEXT; DIRECT-1 leaves both off.
  * This file does not allocate, parse JSON, or hash epochs on receive. */
 
-enum { KIND_REL = 0, KIND_FRAG = 1, KIND_TELEM = 2, KIND_STATUS = 3, KIND_SYNC = 4 };
+enum { KIND_REL, KIND_DATA, KIND_STATUS, KIND_SYNC };
 
 static int ready(const dmp_endpoint *endpoint)
 {
@@ -211,24 +215,6 @@ static dmp_status stream_partial_timeout(const dmp_admitted_profile *profile,
     return DMP_OK;
 }
 #endif
-
-static uint8_t *peer_fragment_buffer(dmp_endpoint *endpoint)
-{
-    return endpoint->mem.fragment_message +
-           (size_t)endpoint->active_peer_slot * endpoint->profile.message_bytes;
-}
-
-static uint8_t *peer_telemetry_buffer(dmp_endpoint *endpoint)
-{
-    return endpoint->mem.telemetry_payload +
-           (size_t)endpoint->active_peer_slot * endpoint->profile.message_bytes;
-}
-
-static uint8_t *peer_telemetry_next_buffer(dmp_endpoint *endpoint)
-{
-    return endpoint->mem.telemetry_next +
-           (size_t)endpoint->active_peer_slot * endpoint->profile.message_bytes;
-}
 
 static int service_allowed(const dmp_admitted_profile *profile, uint32_t service)
 {
@@ -742,7 +728,9 @@ static dmp_status encode_core(dmp_endpoint *endpoint, uint8_t type, uint32_t ser
              * retries can cross a ULEB boundary while the logical frame and
              * path remain unchanged. */
             spec.fields.security.pn = (UINT64_C(1) << 24) - 1U;
-            if (PEER(endpoint, association_bound) != 0U && PEER(endpoint, association) != NULL) {
+            if (type == DMP_TYPE_DATA) {
+                spec.fields.security.receive_cid = UINT32_MAX;
+            } else if (PEER(endpoint, association_bound) != 0U && PEER(endpoint, association) != NULL) {
                 uint32_t cid = dmp_hs_remote_rx_cid(PEER(endpoint, association), seal_attempt);
                 spec.fields.security.receive_cid = cid;
             }
@@ -878,6 +866,19 @@ static void on_reliability_notice(void *user, const dmp_reliability_notice *noti
     if (endpoint == NULL || notice == NULL) {
         return;
     }
+    if (notice->event == DMP_REL_EVENT_DATA_RELEASED) {
+        dmp_endpoint_notice released = {0};
+        endpoint->data_credit_pending = true;
+        released.event = DMP_ENDPOINT_DATA_RELEASED;
+        released.peer = notice->peer;
+        released.request = notice->handle;
+        released.association = notice->context;
+        released.source = notice->key;
+        released.service_id = notice->service_id;
+        released.data_local_outcome = (dmp_data_local_outcome)notice->data_local_outcome;
+        endpoint->notice(endpoint->notice_user, &released);
+        return;
+    }
     previous_slot = endpoint->active_peer_slot;
     previous_context = endpoint->reliability.selected_context;
     memset(&previous_peer, 0, sizeof previous_peer);
@@ -953,15 +954,85 @@ static int find_tx(const dmp_endpoint *endpoint)
     return -1;
 }
 
-static bool release_staged_context(dmp_endpoint *endpoint, dmp_identity_handle context,
-                                   uint8_t *retained)
+static uint8_t *unack_data_payload(const dmp_endpoint *endpoint, uint32_t peer_slot)
 {
-    if (*retained == 0U) {
-        return false;
+    return endpoint->data_best_effort_stride == 0U ? NULL :
+           endpoint->mem.fragment_message + peer_slot * endpoint->data_best_effort_stride;
+}
+
+static void release_unack_data(dmp_endpoint *endpoint, dmp_endpoint_peer_state *peer)
+{
+    dmp_endpoint_unack_data *data = &peer->data;
+    dmp_endpoint_notice notice = {0};
+    notice.event = DMP_ENDPOINT_DATA_RELEASED;
+    notice.peer = peer->handle;
+    notice.association = data->context;
+    notice.request = (dmp_reliability_handle){UINT32_MAX, data->generation, peer->handle};
+    notice.service_id = data->service;
+    notice.source = data->source;
+    notice.data_local_outcome = data->index == data->count ? DMP_DATA_LOCAL_COMPLETE :
+        (data->possibly_sent ? DMP_DATA_LOCAL_UNCERTAIN : DMP_DATA_LOCAL_UNSENT);
+    if (data->length != 0U) {
+        memset(unack_data_payload(endpoint, peer->handle.slot), 0, data->length);
     }
-    (void)dmp_identity_context_release(&endpoint->identity, context);
-    *retained = 0U;
-    return true;
+    (void)dmp_identity_context_release(&endpoint->identity, data->context);
+    data->live = false;
+    endpoint->data_credit_pending = true;
+    endpoint->notice(endpoint->notice_user, &notice);
+}
+
+static void stop_unack_data(dmp_endpoint *endpoint, dmp_endpoint_peer_state *peer)
+{
+    dmp_endpoint_unack_data *data = &peer->data;
+    size_t i;
+    if (!data->live || data->stop) {
+        return;
+    }
+    data->stop = true;
+    if (!data->tx_live) {
+        release_unack_data(endpoint, peer);
+        return;
+    }
+    if (endpoint->outer.cancel == NULL) {
+        return;
+    }
+    for (i = 0U; i < DMP_ENDPOINT_TX_SLOTS; i++) {
+        const dmp_endpoint_tx *tx = &endpoint->tx[i];
+        if (tx->live != 0U && tx->kind == KIND_DATA &&
+            dmp_peer_handle_equal(tx->peer, peer->handle) &&
+            tx->inner_token.generation == data->generation) {
+            (void)endpoint->outer.cancel(endpoint->outer.context, tx->outer_token);
+            return;
+        }
+    }
+}
+
+static void unack_data_complete(dmp_endpoint *endpoint, dmp_endpoint_peer_state *peer,
+                                uint64_t generation, dmp_tx_outcome outcome, dmp_time_ms when)
+{
+    dmp_endpoint_unack_data *data = &peer->data;
+    if (!data->live || !data->tx_live || data->generation != generation) {
+        return;
+    }
+    data->tx_live = false;
+    if (outcome == DMP_TX_TRANSMITTED) {
+        data->index++;
+        data->attempts = 0U;
+        data->possibly_sent = true;
+        data->retry_at = when;
+    } else if (outcome == DMP_TX_POSSIBLY_TRANSMITTED) {
+        data->possibly_sent = true;
+        data->stop = true;
+    } else if (outcome == DMP_TX_CANCELLED_UNSENT) {
+        data->stop = true;
+    }
+    if (data->stop || data->index == data->count ||
+        dmp_deadline_reached(when, data->deadline) ||
+        data->attempts >= endpoint->profile.data_local_attempts ||
+        (outcome != DMP_TX_TRANSMITTED &&
+         dmp_deadline_after(when, 1U, &data->retry_at) != DMP_OK)) {
+        release_unack_data(endpoint, peer);
+    }
 }
 
 static void on_wire_complete(void *owner, dmp_tx_token token, dmp_tx_outcome outcome, dmp_time_ms when)
@@ -994,48 +1065,15 @@ static void on_wire_complete(void *owner, dmp_tx_token token, dmp_tx_outcome out
             int peer_live = select_peer(endpoint, peer) == DMP_OK;
         memset(tx, 0, sizeof *tx);
         endpoint->wire_busy = 0U;
+        endpoint->data_credit_pending = true;
+        if (context_retained != 0U) {
+            (void)dmp_identity_context_release(&endpoint->identity, context);
+        }
         if (kind == KIND_REL && complete != NULL) {
             complete(complete_owner, inner, outcome, when);
-        } else if (kind == KIND_FRAG) {
-            if (peer_live) PEER(endpoint, frag_tx) = 0U;
-            if (peer_live && PEER(endpoint, revoked) != 0U) {
-                release_peer_buffer_contexts(endpoint, &endpoint->peers[endpoint->active_peer_slot]);
-            } else if (outcome != DMP_TX_FAILED_UNSENT && outcome != DMP_TX_CANCELLED_UNSENT) {
-                if (peer_live && PEER(endpoint, frag_index) + 1U >= PEER(endpoint, frag_count)) {
-                    (void)release_staged_context(endpoint, PEER(endpoint, frag_context),
-                                                 &PEER(endpoint, frag_context_retained));
-                    PEER(endpoint, frag_live) = 0U;
-                } else if (peer_live) {
-                    PEER(endpoint, frag_index)++;
-                }
-            }
-        } else if (kind == KIND_TELEM) {
-            if (peer_live) PEER(endpoint, telem_tx) = 0U;
-            if (peer_live && PEER(endpoint, revoked) != 0U) {
-                release_peer_buffer_contexts(endpoint, &endpoint->peers[endpoint->active_peer_slot]);
-            } else if (outcome == DMP_TX_FAILED_UNSENT || outcome == DMP_TX_CANCELLED_UNSENT) {
-                if (peer_live) PEER(endpoint, telem_pending) = 1U;
-            } else {
-                if (peer_live) PEER(endpoint, telem_pending) = 0U;
-                if (peer_live) PEER(endpoint, telem_seq_set) = 0U;
-                if (peer_live) {
-                    (void)release_staged_context(endpoint, PEER(endpoint, telem_context),
-                                                 &PEER(endpoint, telem_context_retained));
-                }
-                if (peer_live && PEER(endpoint, telem_hold) != 0U) {
-                    memcpy(peer_telemetry_buffer(endpoint), peer_telemetry_next_buffer(endpoint),
-                           PEER(endpoint, telem_next_len));
-                    PEER(endpoint, telem_len) = PEER(endpoint, telem_next_len);
-                    PEER(endpoint, telem_context) = PEER(endpoint, telem_next_context);
-                    PEER(endpoint, telem_attempt) = PEER(endpoint, telem_next_attempt);
-                    PEER(endpoint, telem_context_retained) =
-                        PEER(endpoint, telem_next_context_retained);
-                    PEER(endpoint, telem_next_context_retained) = 0U;
-                    PEER(endpoint, telem_hold) = 0U;
-                    PEER(endpoint, telem_pending) = 1U;
-                    PEER(endpoint, telem_seq_set) = 0U;
-                }
-            }
+        } else if (kind == KIND_DATA && peer_live) {
+            unack_data_complete(endpoint, &endpoint->peers[peer.slot], inner.generation,
+                                 outcome, when);
 #if DMP_ENABLE_ENDPOINT_STREAM_R
         } else if (kind == KIND_SYNC && peer_live) {
             PEER(endpoint, sync_tx) = 0U;
@@ -1043,9 +1081,6 @@ static void on_wire_complete(void *owner, dmp_tx_token token, dmp_tx_outcome out
                 PEER(endpoint, sync_pending) = 0U;
             }
 #endif
-        }
-        if (context_retained != 0U) {
-            (void)dmp_identity_context_release(&endpoint->identity, context);
         }
         }
         return;
@@ -1217,6 +1252,27 @@ static dmp_status inner_cancel(void *context, dmp_tx_token token)
     return DMP_INVALID_ARGUMENT;
 }
 
+static void cancel_receipts_after(dmp_endpoint *endpoint, dmp_identity_handle context,
+                                   dmp_time_ms bound)
+{
+    for (size_t i = 0U; i < DMP_ENDPOINT_TX_SLOTS; i++) {
+        const dmp_endpoint_tx *tx = &endpoint->tx[i];
+        dmp_reliability_adapter_slot *adapter;
+        if (tx->live == 0U || tx->kind != KIND_REL ||
+            !dmp_identity_handle_equal(tx->context, context) ||
+            tx->inner_token.slot >= endpoint->reliability.storage.adapter_capacity) {
+            continue;
+        }
+        adapter = &endpoint->reliability.storage.adapters[tx->inner_token.slot];
+        if (adapter->live != 0U && adapter->receipt_kind != 0U && !adapter->completion_ready &&
+            adapter->generation == tx->inner_token.generation &&
+            !adapter->receipt_cancel_requested && adapter->not_after > bound) {
+            adapter->receipt_cancel_requested = true;
+            (void)endpoint->outer.cancel(endpoint->outer.context, tx->outer_token);
+        }
+    }
+}
+
 static dmp_status require_span(size_t need, const void *data, size_t have)
 {
     if (need == 0U) {
@@ -1245,18 +1301,39 @@ dmp_status dmp_endpoint_init(dmp_endpoint *endpoint, const dmp_endpoint_storage 
 #endif
     size_t stream_bound = 0U;
     size_t stream_rx_need = 0U;
-    size_t peer_message_need = 0U;
+    size_t data_stride = 0U;
+    bool needs_fragment_frame = false;
     uint64_t required_freshness = 0U;
     dmp_status status;
     if (endpoint == NULL || storage == NULL || storage->profile == NULL ||
-        storage->transport == NULL || storage->notice == NULL || storage->context.security > 1U) {
+        storage->transport == NULL || storage->notice == NULL || storage->context.security > 1U ||
+        (storage->maximum_grant_count != 0U && storage->maximum_grants == NULL)) {
         return DMP_INVALID_ARGUMENT;
+    }
+    if (storage->profile_authority != NULL &&
+        !dmp_config_equal(storage->profile, storage->profile_authority)) {
+        return DMP_AUTHENTICATION_FAILURE;
     }
     status = dmp_config_admit(storage->profile, &admitted_profile);
     if (status != DMP_OK) {
         return status;
     }
     profile = &admitted_profile;
+    for (size_t i = 0U; i < DMP_PROFILE_SERVICE_COUNT; i++) {
+        if (profile->data[i].validate &&
+            (storage->validate_data == NULL || storage->read_time == NULL)) {
+            return DMP_INVALID_ARGUMENT;
+        }
+        if (profile->recovery[i] == DMP_PROFILE_RECOVERY_SELECTIVE32) {
+            needs_fragment_frame = true;
+        }
+        if ((profile->data[i].modes & DMP_DATA_BEST_EFFORT) != 0U) {
+            needs_fragment_frame = true;
+            if (profile->data[i].max_bytes > data_stride) {
+                data_stride = profile->data[i].max_bytes;
+            }
+        }
+    }
     if (profile->peers == 0U ||
         storage->peer_states == NULL ||
         storage->peer_state_capacity < profile->peers ||
@@ -1310,7 +1387,6 @@ dmp_status dmp_endpoint_init(dmp_endpoint *endpoint, const dmp_endpoint_storage 
         !peer_product_fits_size(profile->peers, profile->message_bytes)) {
         return DMP_LIMIT_EXHAUSTED;
     }
-    peer_message_need = (size_t)profile->peers * profile->message_bytes;
     if (storage->transport->submit == NULL || storage->transport->cancel == NULL ||
         (storage->framing_mode == DMP_ENDPOINT_FRAMING_STREAM_R &&
          profile->encoded_mtu < stream_bound) ||
@@ -1332,16 +1408,11 @@ dmp_status dmp_endpoint_init(dmp_endpoint *endpoint, const dmp_endpoint_storage 
         }
     }
     if (require_span(1U, storage->identity_slots, storage->identity_capacity) != DMP_OK ||
-        require_span(peer_message_need, storage->fragment_message,
+        !peer_product_fits_size(profile->peers, data_stride) ||
+        require_span((size_t)profile->peers * data_stride, storage->fragment_message,
                      storage->fragment_message_capacity) != DMP_OK ||
-        require_span(max_core_mtu(profile), storage->fragment_frame,
-                     storage->fragment_frame_capacity) != DMP_OK ||
-        require_span(peer_message_need, storage->telemetry_payload,
-                     storage->telemetry_payload_capacity) != DMP_OK ||
-        require_span(peer_message_need, storage->telemetry_next,
-                     storage->telemetry_next_capacity) != DMP_OK ||
-        require_span(max_core_mtu(profile), storage->telemetry_frame,
-                     storage->telemetry_frame_capacity) != DMP_OK ||
+        (needs_fragment_frame && require_span(max_core_mtu(profile), storage->fragment_frame,
+                                             storage->fragment_frame_capacity) != DMP_OK) ||
         (storage->framing_mode == DMP_ENDPOINT_FRAMING_STREAM_R &&
          require_span(profile->encoded_mtu, storage->stream_tx,
                       storage->stream_tx_capacity) != DMP_OK) ||
@@ -1354,6 +1425,8 @@ dmp_status dmp_endpoint_init(dmp_endpoint *endpoint, const dmp_endpoint_storage 
     memset(endpoint, 0, sizeof *endpoint);
     endpoint->profile = admitted_profile;
     endpoint->mem = *storage;
+    endpoint->mem.profile_authority = NULL;
+    endpoint->data_best_effort_stride = data_stride;
     endpoint->mem.profile = &endpoint->profile;
     endpoint->peers = storage->peer_states;
     memset(endpoint->peers, 0,
@@ -1413,6 +1486,8 @@ dmp_status dmp_endpoint_init(dmp_endpoint *endpoint, const dmp_endpoint_storage 
     assembly.assembly_capacity = storage->assembly_capacity;
     assembly.tombstones = storage->tombstones;
     assembly.tombstone_capacity = storage->tombstone_capacity;
+    assembly.data_completions = storage->data_completions;
+    assembly.data_completion_capacity = storage->data_completion_capacity;
     assembly.payloads = storage->assembly_payload;
     assembly.payload_capacity = storage->assembly_payload_capacity;
     assembly.metadata = storage->assembly_metadata;
@@ -1533,6 +1608,10 @@ dmp_status dmp_endpoint_add_peer(dmp_endpoint *endpoint,
      * early free slot can hide a duplicate principal in a later slot. */
     for (slot = 0U; slot < endpoint->profile.peers; slot++) {
         dmp_endpoint_peer_state *candidate = &endpoint->peers[slot];
+        if (context->security == 0U &&
+            dmp_message_origin_equal(candidate->retired_none_peer, context->peer)) {
+            return DMP_DUPLICATE;
+        }
         if (candidate->live != 0U) {
             const dmp_identity_slot *identity_slot =
                 candidate->context.slot < endpoint->identity.capacity
@@ -1660,6 +1739,10 @@ dmp_status dmp_endpoint_replace_none_peer_context(
 
     status = select_peer(endpoint, peer);
     if (status == DMP_OK) {
+        const dmp_identity_slot *identity = &endpoint->identity.slots[PEER(endpoint, context).slot];
+        if (dmp_message_origin_equal(identity->peer, context->peer)) {
+            return DMP_DUPLICATE;
+        }
         if (PEER(endpoint, revoked) == 0U) {
             status = dmp_endpoint_revoke_peer(endpoint, peer, now);
             if (status != DMP_OK) {
@@ -1678,6 +1761,9 @@ dmp_status dmp_endpoint_replace_none_peer_context(
          * remains free; another owner cannot be displaced by this operation. */
         if (retired->live == 0U && retired->retirement_requested == 0U &&
             retired->handle.generation == peer.generation + 1U) {
+            if (dmp_message_origin_equal(retired->retired_none_peer, context->peer)) {
+                return DMP_DUPLICATE;
+            }
             old_generation_retired = 1;
         }
     }
@@ -1712,11 +1798,24 @@ static uint32_t permit_mask(const dmp_endpoint *endpoint, uint32_t principal, ui
     return mask;
 }
 
+static uint32_t policy_mask(const dmp_endpoint *endpoint, uint32_t principal, uint32_t service)
+{
+    uint32_t mask = 0U;
+    size_t index;
+    for (index = 0U; index < endpoint->mem.maximum_grant_count; index++) {
+        const dmp_endpoint_grant *grant = &endpoint->mem.maximum_grants[index];
+        if (grant->principal == principal && grant->service_id == service) {
+            mask |= grant->permit;
+        }
+    }
+    return mask;
+}
+
 static int action_allowed(const dmp_endpoint *endpoint, uint32_t principal, uint32_t service,
                           uint32_t need)
 {
     if (!secured(endpoint)) {
-        return 1;
+        return (policy_mask(endpoint, principal, service) & need) == need;
     }
     if (PEER(endpoint, revoked) != 0U || PEER(endpoint, grants_set) == 0U || need == 0U) {
         return 0;
@@ -1728,9 +1827,6 @@ static int local_action(const dmp_endpoint *endpoint, uint32_t service, uint32_t
 {
     const dmp_identity_slot *slot;
 
-    if (!secured(endpoint)) {
-        return 1;
-    }
     if (PEER(endpoint, context).slot >= endpoint->identity.capacity) {
         return 0;
     }
@@ -1742,6 +1838,24 @@ static int local_action(const dmp_endpoint *endpoint, uint32_t service, uint32_t
         return action_allowed(endpoint, slot->local.origin_id, 0U, DMP_ENDPOINT_PERMIT_CONTROL);
     }
     return action_allowed(endpoint, slot->local.origin_id, service, need);
+}
+
+static int can_request_freshness(const dmp_endpoint *endpoint, uint32_t principal)
+{
+    size_t index;
+    if (!action_allowed(endpoint, principal, 0U, DMP_ENDPOINT_PERMIT_CONTROL)) {
+        return 0;
+    }
+    for (index = 0U; index < DMP_PROFILE_SERVICE_COUNT; index++) {
+        uint32_t service = endpoint->profile.service_id[index];
+        if (freshness_required(&endpoint->profile, service) &&
+            (action_allowed(endpoint, principal, service, DMP_ENDPOINT_PERMIT_REQ) ||
+             ((endpoint->profile.data[index].modes & DMP_DATA_ACKNOWLEDGED) != 0U &&
+              action_allowed(endpoint, principal, service, DMP_ENDPOINT_PERMIT_DATA)))) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static size_t freshness_slot_count(const dmp_endpoint *endpoint)
@@ -1828,7 +1942,7 @@ static int freshness_identity_retained(const dmp_endpoint *endpoint, dmp_message
         const dmp_reliability_history_slot *history = &endpoint->mem.history[i];
         if (history->live != 0U && dmp_peer_handle_equal(history->peer, PEER(endpoint, handle)) &&
             dmp_message_key_equal(history->source, key) &&
-            history->service_id == service && history->type == type) {
+            history->service_id == service && history->shape.type == type) {
             return 1;
         }
     }
@@ -1851,17 +1965,7 @@ static void use_context(dmp_endpoint *endpoint, dmp_identity_handle handle)
 static void release_peer_buffer_contexts(dmp_endpoint *endpoint,
                                          dmp_endpoint_peer_state *peer)
 {
-    if (release_staged_context(endpoint, peer->frag_context, &peer->frag_context_retained)) {
-        peer->frag_live = 0U;
-        peer->frag_tx = 0U;
-    }
-    (void)release_staged_context(endpoint, peer->telem_context, &peer->telem_context_retained);
-    (void)release_staged_context(endpoint, peer->telem_next_context,
-                                 &peer->telem_next_context_retained);
-    peer->telem_pending = 0U;
-    peer->telem_hold = 0U;
-    peer->telem_tx = 0U;
-    peer->telem_seq_set = 0U;
+    stop_unack_data(endpoint, peer);
 }
 
 static void cancel_epoch_senders(dmp_endpoint *endpoint, dmp_time_ms now, int only_past_drain)
@@ -1927,6 +2031,10 @@ static void end_drain(dmp_endpoint *endpoint, dmp_time_ms now)
         return;
     }
     cancel_epoch_senders(endpoint, now, 0);
+    if (PEER(endpoint, data).live &&
+        PEER(endpoint, data).source.origin.epoch == PEER(endpoint, drain_local_epoch)) {
+        stop_unack_data(endpoint, &endpoint->peers[endpoint->active_peer_slot]);
+    }
     if (PEER(endpoint, association) != NULL) {
         (void)dmp_hs_cancel(PEER(endpoint, association), PEER(endpoint, drain_attempt));
     }
@@ -1980,6 +2088,7 @@ static void retire_revoked_peers(dmp_endpoint *endpoint, dmp_time_ms now)
     for (i = 0U; i < endpoint->profile.peers; i++) {
         dmp_endpoint_peer_state *peer = &endpoint->peers[i];
         dmp_identity_slot *slot;
+        dmp_message_origin retired_origin;
         dmp_status status;
         if (peer->live == 0U || peer->retirement_requested == 0U ||
             peer_has_outer_tx(endpoint, peer->handle)) {
@@ -2006,6 +2115,7 @@ static void retire_revoked_peers(dmp_endpoint *endpoint, dmp_time_ms now)
         if (slot->generation != peer->context.generation) {
             continue;
         }
+        retired_origin = slot->peer;
         if (slot->state == DMP_IDENTITY_SLOT_ACTIVE) {
             (void)dmp_identity_context_begin_drain(&endpoint->identity, peer->context, now);
         }
@@ -2030,6 +2140,9 @@ static void retire_revoked_peers(dmp_endpoint *endpoint, dmp_time_ms now)
                 endpoint->peer_count--;
             }
             memset(peer, 0, sizeof *peer);
+            if (!secured(endpoint)) {
+                peer->retired_none_peer = retired_origin;
+            }
             peer->handle.slot = i;
             if (generation == UINT64_MAX) {
                 peer->handle.generation = UINT64_MAX;
@@ -2074,6 +2187,15 @@ dmp_status dmp_endpoint_set_peer_grants(dmp_endpoint *endpoint, dmp_peer_handle 
     }
     if (select_peer(endpoint, peer) != DMP_OK) {
         return DMP_STALE_HANDLE;
+    }
+    if (!secured(endpoint)) {
+        return DMP_UNSUPPORTED;
+    }
+    for (index = 0U; index < count; index++) {
+        const dmp_endpoint_grant *grant = &grants[index];
+        if ((grant->permit & ~policy_mask(endpoint, grant->principal, grant->service_id)) != 0U) {
+            return DMP_AUTHENTICATION_FAILURE;
+        }
     }
     for (index = 0U; index < count; index++) {
         PEER(endpoint, grants)[index] = grants[index];
@@ -2225,6 +2347,13 @@ dmp_status dmp_endpoint_rotate_peer(dmp_endpoint *endpoint, dmp_peer_handle peer
     PEER(endpoint, drain_peer_epoch) = slot->peer.epoch;
     PEER(endpoint, drain_not_after) = bound;
     PEER(endpoint, drain_live) = 1U;
+    cancel_receipts_after(endpoint, old_context, bound);
+    if (PEER(endpoint, data).live && PEER(endpoint, data).deadline > bound) {
+        PEER(endpoint, data).deadline = bound;
+        if (PEER(endpoint, data).tx_live) {
+            stop_unack_data(endpoint, &endpoint->peers[endpoint->active_peer_slot]);
+        }
+    }
     PEER(endpoint, context) = fresh;
     PEER(endpoint, association_attempt) = attempt_index;
     status = dmp_reliability_select_route(&endpoint->reliability, PEER(endpoint, handle), fresh);
@@ -2273,6 +2402,10 @@ dmp_status dmp_endpoint_revoke_peer(dmp_endpoint *endpoint, dmp_peer_handle peer
     PEER(endpoint, revoked) = 1U;
     PEER(endpoint, retirement_requested) = 1U;
     clear_peer_freshness(endpoint, peer);
+    cancel_receipts_after(endpoint, PEER(endpoint, context), now);
+    if (PEER(endpoint, drain_live) != 0U) {
+        cancel_receipts_after(endpoint, PEER(endpoint, drain_context), now);
+    }
     release_peer_buffer_contexts(endpoint, &endpoint->peers[endpoint->active_peer_slot]);
     if (endpoint->mem.senders != NULL) {
         for (index = 0U; index < endpoint->mem.sender_capacity; index++) {
@@ -2466,6 +2599,9 @@ dmp_status dmp_endpoint_bind_peer(dmp_endpoint *endpoint, dmp_peer_handle peer,
     if (slot->generation != PEER(endpoint, context).generation || slot->security != 1U) {
         return DMP_INVALID_ARGUMENT;
     }
+    if (!dmp_hs_profile_matches(handshake, attempt_index, endpoint->profile.sha256)) {
+        return DMP_AUTHENTICATION_FAILURE;
+    }
     if (!dmp_hs_traffic_identity(handshake, attempt_index, &namespace_id, &local_id, &peer_id,
                                  &local_epoch, &peer_epoch)) {
         return DMP_INVALID_ARGUMENT;
@@ -2658,13 +2794,6 @@ static dmp_status submit_reliable_data_type(dmp_endpoint *endpoint, uint8_t type
     if (status != DMP_OK) {
         return status;
     }
-    if (type == DMP_TYPE_DATA) {
-        return token.size == 16U
-                   ? dmp_reliability_submit_data_fresh(&endpoint->reliability, service_id,
-                                                       payload, token, now, out)
-                   : dmp_reliability_submit_data(&endpoint->reliability, service_id, payload,
-                                                 now, out);
-    }
     return token.size == 16U
                ? dmp_reliability_submit_event_fresh(&endpoint->reliability, service_id, payload,
                                                     token, now, out)
@@ -2699,21 +2828,116 @@ static dmp_status submit_reliable_data_to(dmp_endpoint *endpoint, dmp_peer_handl
 }
 
 dmp_status dmp_endpoint_submit_data_to(dmp_endpoint *endpoint, dmp_peer_handle peer,
-                                       uint32_t service_id, dmp_bytes payload,
+                                       uint32_t service_id, bool acknowledged, dmp_bytes payload,
                                        dmp_bytes token, dmp_time_ms now,
                                        dmp_reliability_handle *out)
 {
-    return submit_reliable_data_to(endpoint, peer, (uint8_t)DMP_TYPE_DATA, service_id, payload,
-                                   token, now, out);
+    dmp_reliability_logical logical = {0};
+    dmp_endpoint_unack_data *data;
+    const dmp_data_policy *policy;
+    dmp_time_ms deadline = 0U;
+    uint64_t generation = 0U;
+    uint32_t count;
+    int index;
+    dmp_status status;
+
+    if (!ready(endpoint) || out == NULL || !dmp_bytes_valid(payload) || !dmp_bytes_valid(token) ||
+        (token.size != 0U && token.size != 16U)) {
+        return DMP_INVALID_ARGUMENT;
+    }
+    status = select_peer_route(endpoint, peer);
+    if (status != DMP_OK) {
+        return status;
+    }
+    index = freshness_service_index(&endpoint->profile, service_id);
+    if (index < 0) {
+        return DMP_UNSUPPORTED;
+    }
+    policy = &endpoint->profile.data[index];
+    if ((policy->modes & (acknowledged ? DMP_DATA_ACKNOWLEDGED : DMP_DATA_BEST_EFFORT)) == 0U ||
+        freshness_required(&endpoint->profile, service_id) != (token.size == 16U)) {
+        return DMP_UNSUPPORTED;
+    }
+    if (PEER(endpoint, revoked) != 0U || !local_action(endpoint, service_id, DMP_ENDPOINT_PERMIT_DATA)) {
+        return DMP_AUTHENTICATION_FAILURE;
+    }
+    if (payload.size > policy->max_bytes) {
+        return DMP_LIMIT_EXHAUSTED;
+    }
+    data = &PEER(endpoint, data);
+    if (!acknowledged && data->live) {
+        return DMP_BUSY;
+    }
+    if (secured(endpoint)) {
+        status = require_attempt(endpoint, PEER(endpoint, association_attempt));
+        if (status != DMP_OK) {
+            return status;
+        }
+    }
+    logical.type = DMP_TYPE_DATA;
+    logical.ack_req = acknowledged;
+    logical.peer = peer;
+    logical.context = PEER(endpoint, context);
+    logical.service_id = service_id;
+    logical.own.origin = endpoint->identity.slots[logical.context.slot].local;
+    logical.own.seq = UINT32_MAX;
+    logical.payload = payload;
+    logical.freshness_token = token;
+    status = dmp_reliability_measure_fragments(&endpoint->reliability, &logical,
+                                               acknowledged || policy->best_effort_fragmentation,
+                                               &count);
+    if (status != DMP_OK) {
+        return status;
+    }
+    if (acknowledged) {
+        return dmp_reliability_submit_measured_data(&endpoint->reliability, service_id, payload,
+                                                   token, count, now, out);
+    }
+    if (dmp_deadline_after(now, endpoint->profile.data_local_lifetime_ms, &deadline) != DMP_OK ||
+        dmp_generation_next(data->generation, &generation) != DMP_OK) {
+        return DMP_LIMIT_EXHAUSTED;
+    }
+    status = dmp_identity_context_retain(&endpoint->identity, logical.context);
+    if (status != DMP_OK) {
+        return status;
+    }
+    status = dmp_identity_next_seq(&endpoint->identity, logical.context, &logical.own.seq);
+    if (status != DMP_OK) {
+        (void)dmp_identity_context_release(&endpoint->identity, logical.context);
+        return status;
+    }
+    if (payload.size != 0U) {
+        memmove(unack_data_payload(endpoint, peer.slot), payload.data, payload.size);
+    }
+    *data = (dmp_endpoint_unack_data){
+        .source = logical.own, .context = logical.context,
+        .generation = generation, .deadline = deadline, .retry_at = now, .service = service_id,
+        .length = (uint32_t)payload.size, .count = count == 0U ? 1U : count, .live = true,
+    };
+    *out = (dmp_reliability_handle){UINT32_MAX, generation, peer};
+    return DMP_OK;
 }
 
 dmp_status dmp_endpoint_submit_data(dmp_endpoint *endpoint, uint32_t service_id,
-                                    dmp_bytes payload, dmp_bytes token, dmp_time_ms now,
+                                    bool acknowledged, dmp_bytes payload, dmp_bytes token,
+                                    dmp_time_ms now,
                                     dmp_reliability_handle *out)
 {
     dmp_peer_handle peer = {0U, 1U};
     if (endpoint == NULL || endpoint->profile.peers != 1U) return DMP_INVALID_ARGUMENT;
-    return dmp_endpoint_submit_data_to(endpoint, peer, service_id, payload, token, now, out);
+    return dmp_endpoint_submit_data_to(endpoint, peer, service_id, acknowledged, payload, token,
+                                       now, out);
+}
+
+bool dmp_endpoint_best_effort_available(const dmp_endpoint *endpoint, dmp_peer_handle peer)
+{
+    const dmp_endpoint_peer_state *state;
+    if (!ready(endpoint) || peer.slot >= endpoint->profile.peers || peer.generation == 0U) {
+        return false;
+    }
+    state = &endpoint->peers[peer.slot];
+    return state->live != 0U && state->revoked == 0U &&
+           dmp_peer_handle_equal(state->handle, peer) && !state->data.live;
 }
 
 dmp_status dmp_endpoint_submit_event_to(dmp_endpoint *endpoint, dmp_peer_handle peer,
@@ -2866,321 +3090,6 @@ dmp_status dmp_endpoint_abandon_request(dmp_endpoint *endpoint,
     return status;
 }
 
-static dmp_status stage_telem(dmp_endpoint *endpoint, uint32_t service_id, dmp_bytes payload,
-                              int replace)
-{
-    dmp_buffer probe;
-    size_t written = 0U;
-    dmp_status status;
-    if (!service_allowed(&endpoint->profile, service_id) || service_id == 0U ||
-        freshness_required(&endpoint->profile, service_id) || !dmp_bytes_valid(payload) ||
-        payload.size > endpoint->profile.message_bytes) {
-        return payload.size > endpoint->profile.message_bytes ? DMP_LIMIT_EXHAUSTED
-                                                             : DMP_UNSUPPORTED;
-    }
-    if (PEER(endpoint, revoked) != 0U) {
-        return DMP_AUTHENTICATION_FAILURE;
-    }
-    if (!local_action(endpoint, service_id, DMP_ENDPOINT_PERMIT_TELEM)) {
-        return DMP_UNSUPPORTED;
-    }
-    /* Validate geometry without writing into a frame that an accepted BORROW
-     * transport may still own through its terminal callback. */
-    probe.data = NULL;
-    probe.capacity = 0U;
-    status = encode_core(endpoint, (uint8_t)DMP_TYPE_TELEM, service_id, 0U, 0, 0, 0U, 0U, 0U,
-                         payload, 0, (dmp_message_key){0}, 0, 0U, 0, 0, 0U, probe, &written);
-    if (status != DMP_OK) {
-        return status;
-    }
-    if (replace) {
-        (void)release_staged_context(endpoint, PEER(endpoint, telem_next_context),
-                                     &PEER(endpoint, telem_next_context_retained));
-        status = dmp_identity_context_retain(&endpoint->identity, PEER(endpoint, context));
-        if (status != DMP_OK) return status;
-        if (payload.size != 0U) {
-            memcpy(peer_telemetry_next_buffer(endpoint), payload.data, payload.size);
-        }
-        PEER(endpoint, telem_next_len) = (uint32_t)payload.size;
-        PEER(endpoint, telem_next_context) = PEER(endpoint, context);
-        PEER(endpoint, telem_next_attempt) = PEER(endpoint, association_attempt);
-        PEER(endpoint, telem_next_context_retained) = 1U;
-        PEER(endpoint, telem_hold) = 1U;
-        return DMP_OK;
-    }
-    (void)release_staged_context(endpoint, PEER(endpoint, telem_context),
-                                 &PEER(endpoint, telem_context_retained));
-    status = dmp_identity_context_retain(&endpoint->identity, PEER(endpoint, context));
-    if (status != DMP_OK) return status;
-    if (payload.size != 0U) {
-        memcpy(peer_telemetry_buffer(endpoint), payload.data, payload.size);
-    }
-    PEER(endpoint, telem_context) = PEER(endpoint, context);
-    PEER(endpoint, telem_context_retained) = 1U;
-    PEER(endpoint, telem_attempt) = PEER(endpoint, association_attempt);
-    PEER(endpoint, telem_len) = (uint32_t)payload.size;
-    PEER(endpoint, telem_service) = service_id;
-    PEER(endpoint, telem_pending) = 1U;
-    PEER(endpoint, telem_seq_set) = 0U;
-    return DMP_OK;
-}
-
-dmp_status dmp_endpoint_submit_telem_to(dmp_endpoint *endpoint, dmp_peer_handle peer,
-                                        uint32_t service_id, dmp_bytes payload, dmp_time_ms now)
-{
-    (void)now;
-    if (!ready(endpoint)) {
-        return DMP_INVALID_ARGUMENT;
-    }
-    {
-        dmp_status status = select_peer_route(endpoint, peer);
-        if (status != DMP_OK) return status;
-    }
-    if (PEER(endpoint, telem_tx) != 0U) {
-        return stage_telem(endpoint, service_id, payload, 1);
-    }
-    if (PEER(endpoint, telem_pending) != 0U) {
-        PEER(endpoint, telem_seq_set) = 0U;
-    }
-    return stage_telem(endpoint, service_id, payload, 0);
-}
-
-dmp_status dmp_endpoint_submit_telem(dmp_endpoint *endpoint, uint32_t service_id,
-                                     dmp_bytes payload, dmp_time_ms now)
-{
-    dmp_peer_handle peer = {0U, 1U};
-    if (endpoint == NULL || endpoint->profile.peers != 1U) return DMP_INVALID_ARGUMENT;
-    return dmp_endpoint_submit_telem_to(endpoint, peer, service_id, payload, now);
-}
-
-static dmp_status check_staged_context(const dmp_endpoint *endpoint,
-                                       dmp_identity_handle context, uint8_t retained,
-                                       dmp_time_ms now)
-{
-    if (PEER(endpoint, revoked) != 0U || retained == 0U) {
-        return DMP_AUTHENTICATION_FAILURE;
-    }
-    if (context.slot >= endpoint->identity.capacity) {
-        return DMP_STALE_HANDLE;
-    }
-    if (endpoint->identity.slots[context.slot].generation != context.generation ||
-        (context.slot != PEER(endpoint, context).slot &&
-         (PEER(endpoint, drain_live) == 0U ||
-          context.slot != PEER(endpoint, drain_context).slot ||
-          dmp_deadline_reached(now, PEER(endpoint, drain_not_after))))) {
-        return DMP_DEADLINE_EXPIRED;
-    }
-    return DMP_OK;
-}
-
-static dmp_status send_telem(dmp_endpoint *endpoint, dmp_time_ms now)
-{
-    dmp_buffer out;
-    dmp_bytes payload;
-    dmp_time_ms not_after;
-    size_t written = 0U;
-    dmp_status status;
-    status = check_staged_context(endpoint, PEER(endpoint, telem_context),
-                                   PEER(endpoint, telem_context_retained), now);
-    if (status != DMP_OK) {
-        return status;
-    }
-    if (PEER(endpoint, telem_seq_set) == 0U) {
-        status = dmp_identity_next_seq(&endpoint->identity, PEER(endpoint, telem_context), &PEER(endpoint, telem_seq));
-        if (status != DMP_OK) {
-            return status;
-        }
-        PEER(endpoint, telem_seq_set) = 1U;
-    }
-    payload.data = PEER(endpoint, telem_len) == 0U ? NULL : peer_telemetry_buffer(endpoint);
-    payload.size = PEER(endpoint, telem_len);
-    out.data = endpoint->mem.telemetry_frame;
-    out.capacity = local_core_mtu(endpoint);
-    use_context(endpoint, PEER(endpoint, telem_context));
-    status = encode_core(endpoint, (uint8_t)DMP_TYPE_TELEM, PEER(endpoint, telem_service),
-                         PEER(endpoint, telem_seq), 0, 0, 0U, 0U, 0U, payload, 0, (dmp_message_key){0}, 0,
-                         0U, secured(endpoint), secured(endpoint), PEER(endpoint, telem_attempt), out,
-                         &written);
-    use_context(endpoint, PEER(endpoint, context));
-    if (status != DMP_OK) {
-        return status;
-    }
-    status = dmp_deadline_after(now, endpoint->profile.send_horizon_ms, &not_after);
-    if (status != DMP_OK) {
-        return status;
-    }
-    PEER(endpoint, telem_tx) = 1U;
-    payload.data = endpoint->mem.telemetry_frame;
-    payload.size = written;
-    status = submit_wire(endpoint, KIND_TELEM, payload, PEER(endpoint, telem_context), NULL, NULL,
-                         (dmp_tx_token){0}, not_after);
-    if (status != DMP_OK) {
-        PEER(endpoint, telem_tx) = 0U;
-        return status;
-    }
-    return DMP_OK;
-}
-
-static dmp_status send_fragment(dmp_endpoint *endpoint, dmp_time_ms now)
-{
-    dmp_buffer out;
-    dmp_bytes slice;
-    dmp_bytes frame;
-    dmp_time_ms not_after;
-    uint32_t offset;
-    uint32_t expect;
-    size_t written = 0U;
-    dmp_status status;
-    status = check_staged_context(endpoint, PEER(endpoint, frag_context),
-                                   PEER(endpoint, frag_context_retained), now);
-    if (status != DMP_OK) {
-        return status;
-    }
-    offset = PEER(endpoint, frag_index) * endpoint->profile.chunk_bytes;
-    expect = PEER(endpoint, frag_total) - offset;
-    if (expect > endpoint->profile.chunk_bytes) {
-        expect = endpoint->profile.chunk_bytes;
-    }
-    slice.data = peer_fragment_buffer(endpoint) + offset;
-    slice.size = expect;
-    out.data = endpoint->mem.fragment_frame;
-    out.capacity = local_core_mtu(endpoint);
-    use_context(endpoint, PEER(endpoint, frag_context));
-    status = encode_core(endpoint, (uint8_t)DMP_TYPE_DATA, PEER(endpoint, frag_service), PEER(endpoint, frag_seq),
-                         0, 1, PEER(endpoint, frag_index), endpoint->profile.chunk_bytes,
-                         PEER(endpoint, frag_total), slice, 0, (dmp_message_key){0}, 0, 0U,
-                         secured(endpoint), secured(endpoint), PEER(endpoint, frag_attempt), out, &written);
-    use_context(endpoint, PEER(endpoint, context));
-    if (status != DMP_OK) {
-        return status;
-    }
-    status = dmp_deadline_after(now, endpoint->profile.send_horizon_ms, &not_after);
-    if (status != DMP_OK) {
-        return status;
-    }
-    PEER(endpoint, frag_tx) = 1U;
-    frame.data = endpoint->mem.fragment_frame;
-    frame.size = written;
-    status = submit_wire(endpoint, KIND_FRAG, frame, PEER(endpoint, frag_context), NULL, NULL,
-                         (dmp_tx_token){0}, not_after);
-    if (status != DMP_OK) {
-        PEER(endpoint, frag_tx) = 0U;
-        return status;
-    }
-    return DMP_OK;
-}
-
-dmp_status dmp_endpoint_submit_fragmented_to(dmp_endpoint *endpoint, dmp_peer_handle peer,
-                                             uint32_t service_id, dmp_bytes payload,
-                                             dmp_time_ms now)
-{
-    const dmp_identity_slot *slot;
-    dmp_buffer probe;
-    dmp_bytes slice;
-    size_t written = 0U;
-    uint32_t chunk;
-    uint32_t count;
-    uint32_t seq = 0U;
-    dmp_status status;
-    (void)now;
-    if (!ready(endpoint) || !dmp_bytes_valid(payload) || payload.size == 0U) {
-        return DMP_INVALID_ARGUMENT;
-    }
-    {
-        dmp_status route = select_peer_route(endpoint, peer);
-        if (route != DMP_OK) return route;
-    }
-    if (!service_allowed(&endpoint->profile, service_id)) {
-        return DMP_UNSUPPORTED;
-    }
-    if (service_id == 0U || freshness_required(&endpoint->profile, service_id)) {
-        return DMP_UNSUPPORTED;
-    }
-    if (PEER(endpoint, revoked) != 0U) {
-        return DMP_AUTHENTICATION_FAILURE;
-    }
-    if (!local_action(endpoint, service_id, DMP_ENDPOINT_PERMIT_REQ)) {
-        return DMP_UNSUPPORTED;
-    }
-    if (PEER(endpoint, frag_live) != 0U) {
-        return DMP_QUOTA_EXHAUSTED;
-    }
-    if (payload.size > endpoint->profile.message_bytes) {
-        return DMP_LIMIT_EXHAUSTED;
-    }
-    if (PEER(endpoint, context).slot >= endpoint->identity.capacity) {
-        return DMP_STALE_HANDLE;
-    }
-    slot = &endpoint->identity.slots[PEER(endpoint, context).slot];
-    if (slot->generation != PEER(endpoint, context).generation || slot->seq_exhausted) {
-        return DMP_STALE_HANDLE;
-    }
-    /* The packet adapter may still borrow fragment_frame for another peer. */
-    probe.data = NULL;
-    probe.capacity = local_core_mtu(endpoint);
-    status = encode_core(endpoint, (uint8_t)DMP_TYPE_DATA, service_id, slot->next_seq, 0, 0, 0U, 0U,
-                         0U, payload, 0, (dmp_message_key){0}, 0, 0U, secured(endpoint),
-                         secured(endpoint), PEER(endpoint, association_attempt), probe, &written);
-    if (status == DMP_OK) {
-        return DMP_INVALID_ARGUMENT;
-    }
-    if (status != DMP_LIMIT_EXHAUSTED) {
-        return status;
-    }
-    chunk = endpoint->profile.chunk_bytes;
-    if (chunk == 0U || chunk >= payload.size) {
-        return DMP_LIMIT_EXHAUSTED;
-    }
-    count = 1U + ((uint32_t)payload.size - 1U) / chunk;
-    if (count < 2U || count > endpoint->profile.fragments || count > 32U) {
-        return DMP_LIMIT_EXHAUSTED;
-    }
-    /* Every non-final slice is full-sized. Admission must check one before
-     * retaining the message or consuming its SEQ; probing only the short tail
-     * can accept a transfer whose first frame cannot fit the protected MTU. */
-    slice.data = payload.data;
-    slice.size = chunk;
-    status = encode_core(endpoint, (uint8_t)DMP_TYPE_DATA, service_id, slot->next_seq, 0, 1, 0U,
-                         chunk, (uint32_t)payload.size, slice, 0, (dmp_message_key){0}, 0, 0U,
-                         secured(endpoint), secured(endpoint), PEER(endpoint, association_attempt),
-                         probe, &written);
-    if (status != DMP_OK) {
-        return status;
-    }
-    if (fragment_probe_overlaps_payload(endpoint, written, slice)) {
-        return DMP_INVALID_ARGUMENT;
-    }
-    status = dmp_identity_context_retain(&endpoint->identity, PEER(endpoint, context));
-    if (status != DMP_OK) {
-        return status;
-    }
-    status = dmp_identity_next_seq(&endpoint->identity, PEER(endpoint, context), &seq);
-    if (status != DMP_OK) {
-        (void)dmp_identity_context_release(&endpoint->identity, PEER(endpoint, context));
-        return status;
-    }
-    PEER(endpoint, frag_context) = PEER(endpoint, context);
-    PEER(endpoint, frag_context_retained) = 1U;
-    PEER(endpoint, frag_attempt) = PEER(endpoint, association_attempt);
-    memcpy(peer_fragment_buffer(endpoint), payload.data, payload.size);
-    PEER(endpoint, frag_service) = service_id;
-    PEER(endpoint, frag_seq) = seq;
-    PEER(endpoint, frag_total) = (uint32_t)payload.size;
-    PEER(endpoint, frag_count) = count;
-    PEER(endpoint, frag_index) = 0U;
-    PEER(endpoint, frag_tx) = 0U;
-    PEER(endpoint, frag_live) = 1U;
-    return DMP_OK;
-}
-
-dmp_status dmp_endpoint_submit_fragmented(dmp_endpoint *endpoint, uint32_t service_id,
-                                          dmp_bytes payload, dmp_time_ms now)
-{
-    dmp_peer_handle peer = {0U, 1U};
-    if (endpoint == NULL || endpoint->profile.peers != 1U) return DMP_INVALID_ARGUMENT;
-    return dmp_endpoint_submit_fragmented_to(endpoint, peer, service_id, payload, now);
-}
-
 static int service_selective(const dmp_admitted_profile *profile, uint32_t service)
 {
     if (service == profile->service_id[0]) {
@@ -3294,6 +3203,53 @@ static dmp_status send_pending_status(dmp_endpoint *endpoint, dmp_time_ms now)
     return DMP_OK;
 }
 
+static void send_unack_data(dmp_endpoint *endpoint, dmp_endpoint_peer_state *peer,
+                             dmp_time_ms now)
+{
+    dmp_endpoint_unack_data *data = &peer->data;
+    dmp_reliability_logical logical = {0};
+    dmp_buffer frame = {endpoint->mem.fragment_frame, local_core_mtu(endpoint)};
+    dmp_bytes full = {unack_data_payload(endpoint, peer->handle.slot), data->length};
+    dmp_status status;
+    size_t size = 0U;
+
+    if (!data->live || data->tx_live || data->stop || now < data->retry_at) {
+        return;
+    }
+    if (dmp_deadline_reached(now, data->deadline)) {
+        stop_unack_data(endpoint, peer);
+        return;
+    }
+    logical.type = DMP_TYPE_DATA;
+    logical.peer = peer->handle;
+    logical.context = data->context;
+    logical.service_id = data->service;
+    logical.own = data->source;
+    if (data->count > 1U) {
+        logical.chunk_size = endpoint->profile.chunk_bytes;
+        logical.total_size = data->length;
+        logical.fragment_index = data->index;
+    }
+    logical.payload = dmp_logical_slice(full, logical.chunk_size, data->index);
+    status = encode_logical(endpoint, &logical, frame, &size);
+    if (status != DMP_OK) {
+        stop_unack_data(endpoint, peer);
+        return;
+    }
+    data->attempts++;
+    data->tx_live = true;
+    status = submit_wire(endpoint, KIND_DATA, (dmp_bytes){frame.data, size}, data->context,
+                         NULL, NULL, (dmp_tx_token){peer->handle.slot, data->generation},
+                         data->deadline);
+    if (status != DMP_OK) {
+        data->tx_live = false;
+        if (status != DMP_BUSY || data->attempts >= endpoint->profile.data_local_attempts ||
+            dmp_deadline_after(now, 1U, &data->retry_at) != DMP_OK) {
+            stop_unack_data(endpoint, peer);
+        }
+    }
+}
+
 static dmp_status poll_endpoint_peer_outputs(dmp_endpoint *endpoint, dmp_time_ms now,
                                               uint32_t peer_index)
 {
@@ -3330,39 +3286,9 @@ static dmp_status poll_endpoint_peer_outputs(dmp_endpoint *endpoint, dmp_time_ms
     if (status != DMP_OK && status != DMP_BUSY) {
         return status;
     }
-    if (PEER(endpoint, frag_live) != 0U && PEER(endpoint, frag_tx) == 0U) {
-        status = send_fragment(endpoint, now);
-        if (status == DMP_OK) {
-            return DMP_OK;
-        }
-        if (status != DMP_BUSY) {
-            if (PEER(endpoint, revoked) != 0U || status == DMP_DEADLINE_EXPIRED ||
-                status == DMP_STALE_HANDLE || status == DMP_AUTHENTICATION_FAILURE) {
-                (void)release_staged_context(endpoint, PEER(endpoint, frag_context),
-                                             &PEER(endpoint, frag_context_retained));
-                PEER(endpoint, frag_live) = 0U;
-                PEER(endpoint, frag_tx) = 0U;
-            } else {
-                return status;
-            }
-        }
-    }
-    if (PEER(endpoint, telem_pending) != 0U && PEER(endpoint, telem_tx) == 0U) {
-        status = send_telem(endpoint, now);
-        if (status == DMP_OK) {
-            return DMP_OK;
-        }
-        if (status != DMP_BUSY) {
-            if (PEER(endpoint, revoked) != 0U || status == DMP_DEADLINE_EXPIRED ||
-                status == DMP_STALE_HANDLE || status == DMP_AUTHENTICATION_FAILURE) {
-                (void)release_staged_context(endpoint, PEER(endpoint, telem_context),
-                                             &PEER(endpoint, telem_context_retained));
-                PEER(endpoint, telem_pending) = 0U;
-                PEER(endpoint, telem_tx) = 0U;
-            } else {
-                return status;
-            }
-        }
+    send_unack_data(endpoint, &endpoint->peers[peer_index], now);
+    if (endpoint->accepted_tx_generation != accepted_before) {
+        return DMP_OK;
     }
     return DMP_OK;
 }
@@ -3387,8 +3313,12 @@ dmp_status dmp_endpoint_poll(dmp_endpoint *endpoint, dmp_time_ms now)
     start_peer = endpoint->poll_peer_cursor % peers;
     for (peer_index = 0U; peer_index < peers; peer_index++) {
         if (endpoint->peers[peer_index].live != 0U) {
+            dmp_endpoint_peer_state *state = &endpoint->peers[peer_index];
             endpoint->active_peer_slot = peer_index;
             expire_drain(endpoint, now);
+            if (state->data.live && dmp_deadline_reached(now, state->data.deadline)) {
+                stop_unack_data(endpoint, state);
+            }
         }
     }
     freshness_maintenance(endpoint, now);
@@ -3412,6 +3342,13 @@ dmp_status dmp_endpoint_poll(dmp_endpoint *endpoint, dmp_time_ms now)
     }
     retire_revoked_peers(endpoint, now);
     retire_expired_identity_contexts(endpoint, now);
+    if (endpoint->data_credit_pending || endpoint->reliability.sender_credit_pending) {
+        dmp_endpoint_notice credit = {0};
+        endpoint->data_credit_pending = false;
+        endpoint->reliability.sender_credit_pending = false;
+        credit.event = DMP_ENDPOINT_DATA_CREDIT;
+        endpoint->notice(endpoint->notice_user, &credit);
+    }
 
     if (endpoint->wire_busy == 0U) {
         for (uint32_t offset = 0U; offset < peers; offset++) {
@@ -3599,9 +3536,9 @@ static int token_equal(const uint8_t *a, const uint8_t *b)
     return diff == 0U;
 }
 
-static dmp_status bind_freshness(dmp_endpoint *endpoint, const dmp_frame_view *frame,
+static dmp_status check_freshness(dmp_endpoint *endpoint, const dmp_frame_view *frame,
                                  uint32_t service, dmp_identity_handle context,
-                                 uint32_t attempt, dmp_time_ms now)
+                                 uint32_t attempt, dmp_time_ms now, bool bind)
 {
     dmp_bytes token;
     dmp_message_key source;
@@ -3626,7 +3563,8 @@ static dmp_status bind_freshness(dmp_endpoint *endpoint, const dmp_frame_view *f
     if (status != DMP_OK) {
         return status;
     }
-    if (freshness_identity_retained(endpoint, source, service, frame->fields.type)) {
+    if (frame->fields.type != DMP_TYPE_DATA &&
+        freshness_identity_retained(endpoint, source, service, frame->fields.type)) {
         return DMP_DUPLICATE;
     }
     if (context.slot >= endpoint->identity.capacity) {
@@ -3654,13 +3592,17 @@ static dmp_status bind_freshness(dmp_endpoint *endpoint, const dmp_frame_view *f
             return DMP_AUTHENTICATION_FAILURE;
         }
         if (dmp_deadline_reached(now, slot->expires_at)) {
-            slot->state = DMP_ENDPOINT_FRESHNESS_CONSUMED;
+            if (bind && frame->fields.type != DMP_TYPE_DATA) {
+                slot->state = DMP_ENDPOINT_FRESHNESS_CONSUMED;
+            }
             return DMP_DEADLINE_EXPIRED;
         }
         if (slot->state == DMP_ENDPOINT_FRESHNESS_ISSUED) {
-            slot->state = DMP_ENDPOINT_FRESHNESS_BOUND;
-            slot->bound_seq = source.seq;
-            slot->service_id = service;
+            if (bind) {
+                slot->state = DMP_ENDPOINT_FRESHNESS_BOUND;
+                slot->bound_seq = source.seq;
+                slot->service_id = service;
+            }
             return DMP_OK;
         }
         if (slot->state == DMP_ENDPOINT_FRESHNESS_BOUND && slot->bound_seq == source.seq &&
@@ -3676,20 +3618,17 @@ static dmp_status reject_authenticated_req(dmp_endpoint *endpoint, const dmp_fra
                                            uint32_t service, dmp_identity_handle context,
                                            uint32_t status_code, dmp_time_ms now)
 {
-    dmp_frame_view logical = *frame;
     dmp_reliability_input input;
     dmp_bytes metadata;
     dmp_status status;
     if (frame->fields.type != DMP_TYPE_REQ) {
         return DMP_OK;
     }
-    logical.fields.options = (uint8_t)(logical.fields.options & (uint8_t)~DMP_OPT_FRAG);
-    memset(&logical.fields.fragment, 0, sizeof logical.fields.fragment);
     memset(&input, 0, sizeof input);
-    input.frame = &logical;
+    input.frame = frame;
     input.service_id = service;
     input.plaintext = frame->payload;
-    status = immutable_metadata(endpoint, &logical, &metadata);
+    status = immutable_metadata(endpoint, frame, &metadata);
     if (status != DMP_OK) {
         freshness_consume_frame(endpoint, frame, service, context, now);
         return status;
@@ -3707,6 +3646,7 @@ static dmp_status reject_authenticated_req(dmp_endpoint *endpoint, const dmp_fra
 
 static dmp_status validate_request_before_accept(dmp_endpoint *endpoint,
                                                  const dmp_frame_view *frame,
+                                                 const dmp_frame_view *wire_frame,
                                                  uint32_t service,
                                                  dmp_identity_handle context,
                                                  dmp_bytes payload,
@@ -3730,14 +3670,14 @@ static dmp_status validate_request_before_accept(dmp_endpoint *endpoint,
     /* SEC-1 duplicates are resolved from retained identity state before any
      * application policy runs again. A new request remains unaccepted until
      * all policy checks below have passed. */
-    if (secured(endpoint) && (frame->fields.options & DMP_OPT_FRAG) == 0U) {
+    if (secured(endpoint)) {
         dmp_reliability_input input;
         dmp_bytes metadata;
         memset(&input, 0, sizeof input);
-        input.frame = frame;
+        input.frame = wire_frame;
         input.service_id = service;
         input.plaintext = payload;
-        status = immutable_metadata(endpoint, frame, &metadata);
+        status = immutable_metadata(endpoint, wire_frame, &metadata);
         if (status != DMP_OK) {
             freshness_consume_frame(endpoint, frame, service, context, now);
             *handled = 1;
@@ -3790,7 +3730,7 @@ static dmp_status validate_request_before_accept(dmp_endpoint *endpoint,
     if (!secured(endpoint)) {
         return DMP_OK;
     }
-    return reject_authenticated_req(endpoint, frame, service, context, protocol_status, now);
+    return reject_authenticated_req(endpoint, wire_frame, service, context, protocol_status, now);
 }
 
 static dmp_status validate_result_before_accept(dmp_endpoint *endpoint,
@@ -3904,24 +3844,9 @@ static dmp_status prepare_freshness_grant(dmp_endpoint *endpoint, const dmp_fram
         *protocol_status = 6U;
         return status;
     }
-    {
-        int authorized_service = 0;
-        uint32_t peer_id = context->peer.origin_id;
-        if (!action_allowed(endpoint, peer_id, 0U, DMP_ENDPOINT_PERMIT_CONTROL)) {
-            *protocol_status = 6U;
-            return DMP_AUTHENTICATION_FAILURE;
-        }
-        for (i = 0U; i < DMP_PROFILE_SERVICE_COUNT; i++) {
-            uint32_t service = endpoint->profile.service_id[i];
-            if (freshness_required(&endpoint->profile, service) &&
-                action_allowed(endpoint, peer_id, service, DMP_ENDPOINT_PERMIT_REQ)) {
-                authorized_service = 1;
-            }
-        }
-        if (!authorized_service) {
-            *protocol_status = 6U;
-            return DMP_AUTHENTICATION_FAILURE;
-        }
+    if (!can_request_freshness(endpoint, context->peer.origin_id)) {
+        *protocol_status = 6U;
+        return DMP_AUTHENTICATION_FAILURE;
     }
     {
         int duplicate = freshness_duplicate_grant(endpoint, source, attempt, requested);
@@ -4106,7 +4031,7 @@ static dmp_status present_assembled(dmp_endpoint *endpoint, const dmp_frame_view
     logical.fields.options = (uint8_t)(logical.fields.options & (uint8_t)~DMP_OPT_FRAG);
     memset(&logical.fields.fragment, 0, sizeof logical.fields.fragment);
     logical.payload = full;
-    status = validate_request_before_accept(endpoint, &logical, service, context, full, 1, now,
+    status = validate_request_before_accept(endpoint, &logical, frame, service, context, full, 1, now,
                                             &handled, &retained_rejection);
     if (status != DMP_OK || handled != 0) {
         return status;
@@ -4116,10 +4041,10 @@ static dmp_status present_assembled(dmp_endpoint *endpoint, const dmp_frame_view
         return status;
     }
     memset(&input, 0, sizeof input);
-    input.frame = &logical;
+    input.frame = frame;
     input.service_id = service;
     input.plaintext = full;
-    status = immutable_metadata(endpoint, &logical, &metadata);
+    status = immutable_metadata(endpoint, frame, &metadata);
     if (status != DMP_OK) {
         freshness_consume_frame(endpoint, frame, service, context, now);
         return status;
@@ -4318,6 +4243,155 @@ static dmp_status open_protected(dmp_endpoint *endpoint, dmp_bytes core, dmp_fra
     return DMP_OK;
 }
 
+static dmp_status data_geometry(const dmp_endpoint *endpoint, const dmp_frame_view *frame,
+                                const dmp_data_policy *policy)
+{
+    const dmp_header_fields *fields = &frame->fields;
+    bool acknowledged = (fields->options & DMP_OPT_ACK_REQ) != 0U;
+    bool fragmented = (fields->options & DMP_OPT_FRAG) != 0U;
+    size_t frame_overhead = frame->header.size + frame->trailer.size;
+    size_t mtu = receive_core_mtu(endpoint);
+    uint32_t total;
+    uint32_t chunk;
+    uint32_t count;
+    uint32_t offset;
+    size_t max_single;
+
+    if ((policy->modes & (acknowledged ? DMP_DATA_ACKNOWLEDGED : DMP_DATA_BEST_EFFORT)) == 0U ||
+        (fragmented && !acknowledged && !policy->best_effort_fragmentation)) {
+        return DMP_UNSUPPORTED;
+    }
+    if ((fields->options & DMP_OPT_SEQ) != 0U) {
+        frame_overhead += 5U - dmp_uleb_width(fields->seq);
+    }
+    if (secured(endpoint)) {
+        size_t pn_width = dmp_uleb_width(fields->security.pn);
+        frame_overhead += 5U - dmp_uleb_width(fields->security.receive_cid);
+        if (pn_width < 4U) {
+            frame_overhead += 4U - pn_width;
+        }
+    }
+    if (!fragmented) {
+        return frame_overhead <= mtu && frame->payload.size <= mtu - frame_overhead &&
+               frame->payload.size <= policy->max_bytes ? DMP_OK : DMP_LIMIT_EXHAUSTED;
+    }
+    total = fields->fragment.total_size;
+    chunk = fields->fragment.chunk_size;
+    if (total > policy->max_bytes || chunk != endpoint->profile.chunk_bytes ||
+        chunk == 0U || chunk >= total) {
+        return DMP_LIMIT_EXHAUSTED;
+    }
+    count = 1U + (total - 1U) / chunk;
+    if (count > endpoint->profile.fragments || fields->fragment.index >= count) {
+        return DMP_LIMIT_EXHAUSTED;
+    }
+    offset = fields->fragment.index * chunk;
+    if (frame->payload.size != (total - offset < chunk ? total - offset : chunk)) {
+        return DMP_MALFORMED;
+    }
+    max_single = frame_overhead - dmp_uleb_width(fields->fragment.index) - dmp_uleb_width(chunk) -
+                 dmp_uleb_width(total);
+    if (max_single <= mtu && total <= mtu - max_single) {
+        return DMP_MALFORMED;
+    }
+    if (frame_overhead > mtu || chunk > mtu - frame_overhead) {
+        return DMP_LIMIT_EXHAUSTED;
+    }
+    return DMP_OK;
+}
+
+static dmp_status receive_data(dmp_endpoint *endpoint, dmp_reliability_input *input,
+                               const dmp_reassembly_input *fragment, dmp_message_key source,
+                               const dmp_data_policy *policy, uint32_t attempt,
+                               dmp_status retained, dmp_time_ms now)
+{
+    const dmp_frame_view *frame = input->frame;
+    dmp_identity_handle context = fragment->context;
+    uint32_t service = input->service_id;
+    bool fragmented = (frame->fields.options & DMP_OPT_FRAG) != 0U;
+    bool acknowledged = (frame->fields.options & DMP_OPT_ACK_REQ) != 0U;
+    dmp_reassembly_handle handle = {0};
+    dmp_status status;
+    if (retained == DMP_DUPLICATE && acknowledged) {
+        use_context(endpoint, context);
+        status = dmp_reliability_repeat_data_receipt(&endpoint->reliability, input, now);
+        use_context(endpoint, PEER(endpoint, context));
+        return status;
+    }
+    status = check_freshness(endpoint, frame, service, context, attempt, now, false);
+    if (status != DMP_OK) {
+        return status;
+    }
+    if (fragmented) {
+        dmp_reassembly_message message;
+        status = dmp_reassembly_can_accept_fragment(&endpoint->reassembly, fragment, now);
+        if (status != DMP_OK) {
+            return status;
+        }
+        status = check_freshness(endpoint, frame, service, context, attempt, now, true);
+        if (status != DMP_OK) {
+            return status;
+        }
+        status = dmp_reassembly_on_fragment(&endpoint->reassembly, fragment, now, &handle);
+        if (status != DMP_OK) {
+            return status;
+        }
+        status = dmp_reassembly_get(&endpoint->reassembly, handle, &message);
+        if (status != DMP_OK) {
+            (void)dmp_reassembly_reject(&endpoint->reassembly, handle);
+            return status;
+        }
+        input->plaintext = message.payload;
+    }
+    if (policy->validate) {
+        bool accepted = endpoint->mem.validate_data(endpoint->mem.validate_data_user, service,
+                                                    source, input->plaintext);
+        dmp_time_ms after = endpoint->mem.read_time(endpoint->mem.read_time_user);
+        if (!accepted) {
+            status = DMP_MALFORMED;
+            goto reject;
+        }
+        if (after > now) {
+            now = after;
+        }
+    }
+    if (fragmented && dmp_deadline_reached(now, endpoint->mem.assemblies[handle.slot].deadline)) {
+        status = DMP_DEADLINE_EXPIRED;
+        goto reject;
+    }
+    if (acknowledged) {
+        use_context(endpoint, context);
+        status = dmp_reliability_data_can_accept(&endpoint->reliability, input, now);
+        if (status == DMP_OK) {
+            status = check_freshness(endpoint, frame, service, context, attempt, now, true);
+        }
+        if (status == DMP_OK) {
+            status = dmp_reliability_on_rx(&endpoint->reliability, input, now);
+        }
+        use_context(endpoint, PEER(endpoint, context));
+        if (status != DMP_OK) {
+            goto reject;
+        }
+    } else {
+        dmp_time_ms horizon;
+        if (fragmented && dmp_deadline_after(now, endpoint->profile.data_completion_ms,
+                                              &horizon) != DMP_OK) {
+            status = DMP_LIMIT_EXHAUSTED;
+            goto reject;
+        }
+        emit_with_context(endpoint, DMP_ENDPOINT_DATA, (dmp_reliability_handle){0}, service,
+                          0U, input->plaintext, source, context);
+    }
+    return fragmented ? dmp_reassembly_finish_data(&endpoint->reassembly, handle, now) : DMP_OK;
+
+reject:
+    if (fragmented) {
+        freshness_consume_key(endpoint, source, service);
+        (void)dmp_reassembly_reject(&endpoint->reassembly, handle);
+    }
+    return status;
+}
+
 static dmp_status take_frame(dmp_endpoint *endpoint, dmp_bytes core, dmp_time_ms now)
 {
     dmp_frame_view view;
@@ -4374,6 +4448,78 @@ static dmp_status take_frame(dmp_endpoint *endpoint, dmp_bytes core, dmp_time_ms
     if (status != DMP_OK) {
         return status;
     }
+    if (secured(endpoint) && view.fields.seq == 0U) {
+        return DMP_UNSUPPORTED;
+    }
+    if ((view.fields.options & DMP_OPT_SEQ) != 0U || view.fields.type == DMP_TYPE_DATA) {
+        const dmp_data_policy *data_policy = NULL;
+        const bool has_seq = (view.fields.options & DMP_OPT_SEQ) != 0U;
+        const dmp_reassembly_input fragment = {
+            .frame = &view, .context = rx_context, .service_id = service,
+            .plaintext = view.payload, .immutable_metadata = view.extensions,
+        };
+        dmp_message_key source;
+        dmp_status retained = DMP_OK;
+        status = dmp_identity_source_key(&view, &endpoint->identity, rx_context, now, &source);
+        if (status != DMP_OK) {
+            return status;
+        }
+        if (view.fields.type == DMP_TYPE_DATA) {
+            int index = freshness_service_index(&endpoint->profile, service);
+            if (index < 0 || !action_allowed(endpoint, source.origin.origin_id, service,
+                                              DMP_ENDPOINT_PERMIT_DATA)) {
+                return DMP_AUTHENTICATION_FAILURE;
+            }
+            data_policy = &endpoint->profile.data[index];
+            status = data_geometry(endpoint, &view, data_policy);
+            if (status != DMP_OK) {
+                return status;
+            }
+        }
+        if (has_seq && endpoint->reassembly.initialized != 0U) {
+            status = dmp_reassembly_preflight(&endpoint->reassembly, source, &fragment, now);
+            if (status != DMP_OK && status != DMP_INCOMPLETE) {
+                return status;
+            }
+        }
+        input = (dmp_reliability_input){.frame = &view, .service_id = service, .plaintext = view.payload};
+        status = immutable_metadata(endpoint, &view, &input.immutable_metadata);
+        if (status != DMP_OK) {
+            return status;
+        }
+        if (has_seq) {
+            use_context(endpoint, rx_context);
+            retained = dmp_reliability_own_is_retained(&endpoint->reliability, &input, NULL, now);
+            use_context(endpoint, PEER(endpoint, context));
+            if (retained != DMP_OK && retained != DMP_DUPLICATE) {
+                return retained;
+            }
+        }
+        if (secured(endpoint) && dmp_hs_awaiting_ready(PEER(endpoint, association), opened_attempt)) {
+            if (service == 0U ||
+                (view.fields.type != DMP_TYPE_DATA &&
+                 ((view.fields.type != DMP_TYPE_REQ && view.fields.type != DMP_TYPE_EVENT) ||
+                  !action_allowed(endpoint, source.origin.origin_id, service, DMP_ENDPOINT_PERMIT_REQ)))) {
+                return DMP_AUTHENTICATION_FAILURE;
+            }
+            status = check_freshness(endpoint, &view, service, rx_context, opened_attempt, now, false);
+            if (status != DMP_OK) {
+                return status;
+            }
+            status = from_hs(dmp_hs_accept_implicit_ready(PEER(endpoint, association), opened_attempt));
+            if (status != DMP_OK) {
+                return status;
+            }
+            status = retain_active_association(endpoint);
+            if (status != DMP_OK) {
+                return status;
+            }
+        }
+        if (data_policy != NULL) {
+            return receive_data(endpoint, &input, &fragment, source, data_policy,
+                                opened_attempt, retained, now);
+        }
+    }
     freshness_maintenance(endpoint, now);
     if (service == 0U) {
         dmp_bytes token;
@@ -4391,26 +4537,12 @@ static dmp_status take_frame(dmp_endpoint *endpoint, dmp_bytes core, dmp_time_ms
         }
         if (view.fields.type == DMP_TYPE_REQ) {
             const dmp_identity_slot *peer_slot;
-            int authorized_service = 0;
-            size_t service_index;
             if (rx_context.slot >= endpoint->identity.capacity ||
                 (peer_slot = &endpoint->identity.slots[rx_context.slot])->generation !=
                     rx_context.generation ||
                 opened_attempt != PEER(endpoint, association_attempt) ||
                 require_attempt(endpoint, opened_attempt) != DMP_OK ||
-                !action_allowed(endpoint, peer_slot->peer.origin_id, 0U,
-                                DMP_ENDPOINT_PERMIT_CONTROL)) {
-                return reject_authenticated_req(endpoint, &view, service, rx_context, 6U, now);
-            }
-            for (service_index = 0U; service_index < DMP_PROFILE_SERVICE_COUNT; service_index++) {
-                uint32_t app_service = endpoint->profile.service_id[service_index];
-                if (freshness_required(&endpoint->profile, app_service) &&
-                    action_allowed(endpoint, peer_slot->peer.origin_id, app_service,
-                                   DMP_ENDPOINT_PERMIT_REQ)) {
-                    authorized_service = 1;
-                }
-            }
-            if (authorized_service == 0) {
+                !can_request_freshness(endpoint, peer_slot->peer.origin_id)) {
                 return reject_authenticated_req(endpoint, &view, service, rx_context, 6U, now);
             }
             status = prepare_freshness_grant(endpoint, &view, opened_attempt, now,
@@ -4423,7 +4555,7 @@ static dmp_status take_frame(dmp_endpoint *endpoint, dmp_bytes core, dmp_time_ms
             }
         }
     } else {
-        status = bind_freshness(endpoint, &view, service, rx_context, opened_attempt, now);
+        status = check_freshness(endpoint, &view, service, rx_context, opened_attempt, now, true);
         if (status != DMP_OK && status != DMP_DUPLICATE) {
             dmp_message_key source;
             if (dmp_identity_source_key(&view, &endpoint->identity, rx_context, now, &source) == DMP_OK) {
@@ -4440,18 +4572,15 @@ static dmp_status take_frame(dmp_endpoint *endpoint, dmp_bytes core, dmp_time_ms
             return status;
         }
     }
-    if (secured(endpoint)) {
+    {
         const dmp_identity_slot *peer_slot;
         uint32_t need = 0U;
         if (rx_context.slot >= endpoint->identity.capacity) {
             return DMP_STALE_HANDLE;
         }
         peer_slot = &endpoint->identity.slots[rx_context.slot];
-        if (view.fields.type == DMP_TYPE_REQ || view.fields.type == DMP_TYPE_DATA ||
-            view.fields.type == DMP_TYPE_EVENT) {
+        if (view.fields.type == DMP_TYPE_REQ || view.fields.type == DMP_TYPE_EVENT) {
             need = DMP_ENDPOINT_PERMIT_REQ;
-        } else if (view.fields.type == DMP_TYPE_TELEM) {
-            need = DMP_ENDPOINT_PERMIT_TELEM;
         } else if (view.fields.type == DMP_TYPE_RSP) {
             need = DMP_ENDPOINT_PERMIT_RESULT;
         } else if (view.fields.type == DMP_TYPE_ERR) {
@@ -4471,10 +4600,7 @@ static dmp_status take_frame(dmp_endpoint *endpoint, dmp_bytes core, dmp_time_ms
         if (need != 0U &&
             !action_allowed(endpoint, peer_slot->peer.origin_id, service, need)) {
             freshness_consume_frame(endpoint, &view, service, rx_context, now);
-            /* PN is already marked. Do not call the application handler.
-             * A fragmented REQ is not admitted to reassembly. Reliability
-             * rejects FRAG, so the best-effort STATUS=6 uses the same
-             * unfragmented rejection path. */
+            /* Retain the original geometry without reserving an assembly. */
             if (view.fields.type == DMP_TYPE_REQ &&
                 (view.fields.options & DMP_OPT_ACK_REQ) != 0U) {
                 return reject_authenticated_req(endpoint, &view, service, rx_context, 6U, now);
@@ -4486,7 +4612,7 @@ static dmp_status take_frame(dmp_endpoint *endpoint, dmp_bytes core, dmp_time_ms
         int handled = 0;
         int retained_rejection = 0;
         int run_validator = (view.fields.options & DMP_OPT_FRAG) == 0U;
-        status = validate_request_before_accept(endpoint, &view, service, rx_context, view.payload,
+        status = validate_request_before_accept(endpoint, &view, &view, service, rx_context, view.payload,
                                                 run_validator, now, &handled,
                                                 &retained_rejection);
         if (status != DMP_OK || handled != 0) {
@@ -4546,18 +4672,6 @@ static dmp_status take_frame(dmp_endpoint *endpoint, dmp_bytes core, dmp_time_ms
             }
         }
         return status;
-    }
-    if (view.fields.type == DMP_TYPE_TELEM) {
-        dmp_reliability_handle none;
-        dmp_message_key source;
-        memset(&none, 0, sizeof none);
-        status = dmp_identity_source_key(&view, &endpoint->identity, rx_context, now, &source);
-        if (status != DMP_OK) {
-            return status;
-        }
-        emit_with_context(endpoint, DMP_ENDPOINT_TELEMETRY, none, service, 0U, view.payload,
-                          source, rx_context);
-        return DMP_OK;
     }
     if (view.fields.type != DMP_TYPE_REQ && view.fields.type != DMP_TYPE_RSP &&
         view.fields.type != DMP_TYPE_ERR && view.fields.type != DMP_TYPE_ACK &&

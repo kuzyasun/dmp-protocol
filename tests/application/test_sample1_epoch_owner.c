@@ -22,19 +22,14 @@ typedef struct {
     dmp_sample1_port_result activate_result;
     dmp_sample1_port_result association_result;
     dmp_sample1_port_result read_result;
-    dmp_sample1_port_result publish_result;
     unsigned reserve_calls;
     unsigned fence_calls;
     unsigned activate_calls;
     unsigned association_calls;
     unsigned read_calls;
-    unsigned publish_calls;
     uint64_t fenced_epoch;
     uint64_t activated_epoch;
     uint64_t association_epoch;
-    uint64_t published_epoch;
-    uint32_t published_index;
-    uint32_t published_value;
     uint32_t read_status;
     size_t read_len;
     uint8_t read_payload[DMP_SAMPLE1_READ_BYTES];
@@ -166,27 +161,6 @@ static dmp_sample1_port_result queue_read_result(void *user,
     return test->read_result;
 }
 
-static dmp_sample1_port_result publish_telem(void *user,
-                                              dmp_sample1_principal principal,
-                                              uint64_t sample_epoch,
-                                              uint32_t sample_index,
-                                              const uint8_t payload[DMP_SAMPLE1_TELEM_BYTES])
-{
-    test_ports *test = user;
-    (void)principal;
-    if (!test->entered || payload == NULL) {
-        return DMP_SAMPLE1_PORT_FAILED;
-    }
-    test->publish_calls++;
-    test->published_epoch = sample_epoch;
-    test->published_index = sample_index;
-    test->published_value = (uint32_t)payload[12] | ((uint32_t)payload[13] << 8U) |
-                            ((uint32_t)payload[14] << 16U) |
-                            ((uint32_t)payload[15] << 24U);
-    record(test, 'p');
-    return test->publish_result;
-}
-
 static dmp_sample1_epoch_owner_ports make_ports(test_ports *test)
 {
     dmp_sample1_epoch_owner_ports ports;
@@ -199,7 +173,6 @@ static dmp_sample1_epoch_owner_ports make_ports(test_ports *test)
     ports.activate_epoch = activate_epoch;
     ports.activate_association = activate_association;
     ports.queue_read_result = queue_read_result;
-    ports.publish_telem = publish_telem;
     return ports;
 }
 
@@ -211,7 +184,6 @@ static void initialize_test(test_ports *test)
     test->activate_result = DMP_SAMPLE1_PORT_ACCEPTED;
     test->association_result = DMP_SAMPLE1_PORT_ACCEPTED;
     test->read_result = DMP_SAMPLE1_PORT_ACCEPTED;
-    test->publish_result = DMP_SAMPLE1_PORT_ACCEPTED;
 }
 
 static dmp_sample1_principal principal(void)
@@ -246,8 +218,6 @@ static int test_restart_fence_snapshot_and_publication_order(void)
     CHECK(dmp_sample1_epoch_owner_publish(&owner, UINT32_C(0x01020304), 0U) ==
           DMP_SAMPLE1_OWNER_OK);
     CHECK(owner.sample_index == 1U && owner.sample_value == UINT32_C(0x01020304));
-    CHECK(test.published_epoch == 8U && test.published_index == 1U);
-    CHECK(test.published_value == UINT32_C(0x01020304));
 
     CHECK(dmp_sample1_epoch_owner_accept_read(&owner, association,
                                               (dmp_reliability_handle){0}, request, 0U) ==
@@ -262,7 +232,7 @@ static int test_restart_fence_snapshot_and_publication_order(void)
     CHECK(test.read_payload[13] == 4U && test.read_payload[14] == 3U &&
           test.read_payload[15] == 2U && test.read_payload[16] == 1U);
     CHECK(!test.entered);
-    CHECK(test.event_count == 6U && memcmp(test.events, "RFAapr", 6U) == 0);
+    CHECK(test.event_count == 5U && memcmp(test.events, "RFAar", 5U) == 0);
     return 0;
 }
 
@@ -284,7 +254,7 @@ static int test_first_boot_no_sample_read(void)
     CHECK(test.fence_calls == 0U && owner.epoch == 1U);
     test.entered = true;
     CHECK(dmp_sample1_epoch_owner_publish(&owner, 123U, 0U) == DMP_SAMPLE1_OWNER_BUSY);
-    CHECK(test.publish_calls == 0U && test.event_count == 2U);
+    CHECK(!owner.have_sample && test.event_count == 2U);
     test.entered = false;
     CHECK(dmp_sample1_epoch_owner_accept_read(&owner, association,
                                               (dmp_reliability_handle){0}, request, 0U) ==
@@ -314,7 +284,7 @@ static int test_fence_failure_stops_before_activation(void)
     CHECK(test.event_count == 2U && memcmp(test.events, "RF", 2U) == 0);
     CHECK(test.activate_calls == 0U);
     CHECK(dmp_sample1_epoch_owner_publish(&owner, 99U, 0U) == DMP_SAMPLE1_OWNER_STOPPED);
-    CHECK(test.publish_calls == 0U && !test.entered);
+    CHECK(!owner.have_sample && !test.entered);
     return 0;
 }
 
@@ -460,8 +430,7 @@ static int test_retryable_read_results_do_not_stop_owner(void)
         CHECK(dmp_sample1_epoch_owner_publish(&owner, 100U, 3U) ==
               DMP_SAMPLE1_OWNER_OK);
         CHECK(owner.active && !owner.stopped && owner.sample_index == 2U &&
-              owner.sample_value == 100U && test.publish_calls == 2U &&
-              !test.entered);
+              owner.sample_value == 100U && !test.entered);
     }
     return 0;
 }
@@ -494,7 +463,7 @@ static int test_rollback_and_exhaustion_fail_closed(void)
     return 0;
 }
 
-static int test_uncertain_reserve_activation_read_and_publish_stop(void)
+static int test_uncertain_reserve_activation_and_read_stop(void)
 {
     dmp_sample1_epoch_owner owner;
     dmp_sample1_epoch_owner_ports ports;
@@ -535,17 +504,7 @@ static int test_uncertain_reserve_activation_read_and_publish_stop(void)
           DMP_SAMPLE1_OWNER_STOPPED);
     CHECK(owner.stopped && !owner.active);
     CHECK(dmp_sample1_epoch_owner_publish(&owner, 1U, 0U) == DMP_SAMPLE1_OWNER_STOPPED);
-    CHECK(test.publish_calls == 0U && !test.entered);
-
-    initialize_test(&test);
-    test.next = 4U;
-    ports = make_ports(&test);
-    CHECK(dmp_sample1_epoch_owner_init(&owner, principal(), &ports) ==
-          DMP_SAMPLE1_OWNER_OK);
-    CHECK(dmp_sample1_epoch_owner_begin_epoch(&owner, 0U) == DMP_SAMPLE1_OWNER_OK);
-    test.publish_result = DMP_SAMPLE1_PORT_UNKNOWN;
-    CHECK(dmp_sample1_epoch_owner_publish(&owner, 1U, 0U) == DMP_SAMPLE1_OWNER_STOPPED);
-    CHECK(owner.stopped && !owner.active && owner.sample_index == 0U);
+    CHECK(!owner.have_sample && !test.entered);
     CHECK(dmp_sample1_epoch_owner_activate_association(&owner, association) ==
           DMP_SAMPLE1_OWNER_STOPPED);
     CHECK(test.association_calls == 0U && !test.entered);
@@ -569,9 +528,8 @@ static int test_index_exhaustion_rotates_before_publication(void)
     CHECK(dmp_sample1_epoch_owner_publish(&owner, 7U, 0U) == DMP_SAMPLE1_OWNER_OK);
     CHECK(owner.epoch == 41U && owner.sample_index == 1U && owner.sample_value == 7U);
     CHECK(test.fence_calls == 1U && test.fenced_epoch == 40U);
-    CHECK(test.activated_epoch == 41U && test.published_epoch == 41U);
-    CHECK(test.published_index == 1U);
-    if (test.event_count != 6U || memcmp(test.events, "RARFAp", 6U) != 0) {
+    CHECK(test.activated_epoch == 41U);
+    if (test.event_count != 5U || memcmp(test.events, "RARFA", 5U) != 0) {
         (void)fprintf(stderr, "epoch rollover event order: count=%zu events=%.*s\n",
                       test.event_count, (int)test.event_count, test.events);
         return 1;
@@ -603,8 +561,7 @@ static int test_rollover_fence_busy_retries_publish_without_reserving_again(void
     CHECK(!owner.stopped && !owner.active &&
           owner.transition_state == DMP_SAMPLE1_TRANSITION_RESERVED);
     CHECK(owner.transition_reserved_epoch == 41U);
-    CHECK(test.fence_calls == 1U && test.activate_calls == 1U &&
-          test.publish_calls == 0U);
+    CHECK(test.fence_calls == 1U && test.activate_calls == 1U && !owner.have_sample);
 
     /* The borrowed TX reaches its terminal callback, so fencing can complete. */
     test.borrowed_tx_pending = false;
@@ -613,9 +570,40 @@ static int test_rollover_fence_busy_retries_publish_without_reserving_again(void
     CHECK(owner.active && owner.epoch == 41U && owner.sample_index == 1U &&
           owner.sample_value == 7U);
     CHECK(test.fence_calls == 2U && test.activated_epoch == 41U);
-    CHECK(test.publish_calls == 1U && test.published_epoch == 41U &&
-          test.published_index == 1U && test.published_value == 7U);
     CHECK(!test.entered);
+    return 0;
+}
+
+static int test_read_observes_latest_commit_before_publication(void)
+{
+    static const uint8_t expected[DMP_SAMPLE1_TELEM_BYTES] = {
+        0x08U, 0x07U, 0x06U, 0x05U, 0x04U, 0x03U, 0x02U, 0x01U,
+        0x03U, 0x00U, 0x00U, 0x00U, 0x0DU, 0x0CU, 0x0BU, 0x0AU
+    };
+    dmp_sample1_epoch_owner owner;
+    dmp_sample1_epoch_owner_ports ports;
+    dmp_identity_handle association = {1U, 2U};
+    dmp_message_key request = {{7U, 10U, 3U}, 41U};
+    uint8_t publication[DMP_SAMPLE1_TELEM_BYTES];
+    test_ports test;
+
+    initialize_test(&test);
+    test.next = UINT64_C(0x0102030405060708);
+    ports = make_ports(&test);
+    CHECK(dmp_sample1_epoch_owner_init(&owner, principal(), &ports) == DMP_SAMPLE1_OWNER_OK);
+    CHECK(dmp_sample1_epoch_owner_begin_epoch(&owner, 0U) == DMP_SAMPLE1_OWNER_OK);
+    CHECK(dmp_sample1_epoch_owner_publish(&owner, 0x11U, 1U) == DMP_SAMPLE1_OWNER_OK);
+    CHECK(dmp_sample1_epoch_owner_publish(&owner, 0x22U, 2U) == DMP_SAMPLE1_OWNER_OK);
+    CHECK(dmp_sample1_epoch_owner_publish(&owner, UINT32_C(0x0A0B0C0D), 3U) ==
+          DMP_SAMPLE1_OWNER_OK);
+    CHECK(test.event_count == 2U && owner.have_sample && owner.sample_index == 3U);
+    CHECK(dmp_sample1_epoch_owner_accept_read(&owner, association,
+                                              (dmp_reliability_handle){0}, request, 4U) ==
+          DMP_SAMPLE1_OWNER_OK);
+    CHECK(test.read_len == DMP_SAMPLE1_READ_BYTES);
+    CHECK(memcmp(test.read_payload + 1U, expected, sizeof expected) == 0);
+    dmp_sample1_encode_sample(publication, owner.epoch, owner.sample_index, owner.sample_value);
+    CHECK(memcmp(publication, expected, sizeof expected) == 0);
     return 0;
 }
 
@@ -628,9 +616,10 @@ int main(void)
         test_read_during_epoch_transition_is_retried_after_activation() != 0 ||
         test_retryable_read_results_do_not_stop_owner() != 0 ||
         test_rollback_and_exhaustion_fail_closed() != 0 ||
-        test_uncertain_reserve_activation_read_and_publish_stop() != 0 ||
+        test_uncertain_reserve_activation_and_read_stop() != 0 ||
         test_index_exhaustion_rotates_before_publication() != 0 ||
-        test_rollover_fence_busy_retries_publish_without_reserving_again() != 0) {
+        test_rollover_fence_busy_retries_publish_without_reserving_again() != 0 ||
+        test_read_observes_latest_commit_before_publication() != 0) {
         return 1;
     }
     (void)puts("SAMPLE-1 epoch owner tests passed");

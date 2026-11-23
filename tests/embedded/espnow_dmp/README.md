@@ -61,7 +61,21 @@ The S3/C3 pair runner uses the two-attempt `retry-2` profile:
 - Message body: up to `1024` bytes.
 - Chunk size: `64` bytes.
 - Maximum fragments: `16` fragments.
+- One-frame DATA capacity: `219` bytes with the worst admitted headers.
 - The runner rejects larger payloads before opening a serial port.
+
+The pair and multi-peer workloads use acknowledged DATA for Service 2. SAMPLE-1
+publishes the latest committed 16-byte sample as best-effort DATA after association
+activation. The serialized loop flushes pending samples and READ results outside
+the endpoint notice callback.
+
+The typed endpoint input, ACL, and runner's one-frame capacity come from the
+validated manifests. Regenerate them after an approved manifest change with
+`python tests/embedded/espnow_dmp/generate_profiles.py`. `--check` verifies the
+checked-in output. The endpoint uses the direct binding's framing and timing
+configuration. The ESP-NOW adapter reports actual SDK send callbacks separately
+from authenticated acceptance. Physical deadline and cancellation behavior
+require target evidence.
 
 ## 5. Workload Geometry: Multi-Peer Service-2 4096-Byte Transfers
 
@@ -124,7 +138,7 @@ The qualification firmware responds to line-oriented ASCII commands over USB Ser
   under the newly reserved epoch. It does not add a wire command or alter the manifest.
 - `HANDSHAKE <peer_handle>`: Start a SEC-1 Noise handshake with the given peer.
 - `SAMPLE_READ <peer_handle>`: Submit an authenticated SAMPLE-1 initialization READ request.
-- `TRANSFER <peer_handle> <bytes>`: Initiate a fragmented Service-2 transfer within the active
+- `TRANSFER <peer_handle> <bytes>`: Initiate an acknowledged Service-2 transfer within the active
   profile bound (`retry-2`: up to 1024 bytes; `multi-peer`: up to 4096 bytes).
 - `STATS`: Emit frame and transfer assembly statistics.
 - `CORE_DUMP_TEST`: Emit an intentional-abort event and panic so the hardware-only coredump

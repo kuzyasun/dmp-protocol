@@ -69,7 +69,7 @@ void app_main(void)
     g_sample1_anchor_ops_ref = &dmp_sample1_nvs_anchor_ops;
 
     memset(&frame, 0, sizeof frame);
-    frame.fields.type = DMP_TYPE_TELEM;
+    frame.fields.type = DMP_TYPE_DATA;
     frame.payload = (dmp_bytes){ payload, sizeof payload };
     if (dmp_core_encode(&frame, &limits, (dmp_buffer){ core, sizeof core },
                         &core_size) != DMP_OK ||

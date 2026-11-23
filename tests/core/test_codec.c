@@ -13,22 +13,28 @@ static int parse_ok(const uint8_t *p, size_t n, dmp_frame_view *v)
 }
 static int test_independent_golden_vectors(void)
 {
-    static const uint8_t minimal[] = {0x45,0x02,0xaa,0xbb};
+    static const uint8_t minimal[] = {0x47,0x02,0xaa,0xbb};
     static const uint8_t request[] = {0x40,0x04,0x03,0x2a,0xaa};
     static const uint8_t ack[] = {0x46,0x11,0x81,0x08,0x05,0x0b,0x01,0x0a,0x07,0,0,0,0,0,0,0,0x2a};
-    static const uint8_t routed[] = {0x45,0x11,0x85,0x51,0x30,0x1b,0x0b,0x09,0x01,0x07,0,0,0,0,0,0,0xaa};
+    static const uint8_t routed[] = {0x47,0x11,0x85,0x51,0x30,0x1b,0x0b,0x09,0x01,0x07,0,0,0,0,0,0,0xaa};
+    static const uint8_t reserved[] = {0x45,0x11,0x85,0x51,0x30,0x1b,0x0b,0x09,0x01,0x07,0,0,0,0,0,0,0xaa};
     static const uint8_t frag[] = {0x47,0x07,0x09,0x09,0x01,0x02,0x03,0xcc};
     static const uint8_t desc[] = {0x47,0x07,0x20,0x03,0x00,0x2a,0x01,0xde,0xad};
     static const uint8_t unknown[] = {0x47,0x08,0x80,0x81,0x02,0x02,0xde,0xad};
     dmp_frame_view v; dmp_role_policy role;
     CHECK(parse_ok(minimal, sizeof minimal, &v));
-    CHECK(v.fields.type == DMP_TYPE_TELEM && v.header.size == 2U && v.payload.size == 2U && v.payload.data[0] == 0xaa);
+    CHECK(v.fields.type == DMP_TYPE_DATA && v.header.size == 2U && v.payload.size == 2U && v.payload.data[0] == 0xaa);
     CHECK(parse_ok(request, sizeof request, &v));
     CHECK(v.fields.type == DMP_TYPE_REQ && v.fields.seq == 42U && v.payload.data[0] == 0xaa);
     CHECK(parse_ok(ack, sizeof ack, &v));
     CHECK(v.fields.type == DMP_TYPE_ACK && v.fields.seq == 8U && v.payload.size == 0U);
     CHECK(parse_ok(routed, sizeof routed, &v));
     CHECK(v.fields.route.ttl == 3U && v.fields.route.source == 27U && v.extensions.size == 11U);
+    CHECK(parse_ok(reserved, sizeof reserved, &v));
+    role = (dmp_role_policy){DMP_ROLE_ENDPOINT, 1U, false};
+    CHECK(dmp_core_check_role(&v, &role) == DMP_UNSUPPORTED);
+    role.role = DMP_ROLE_FORWARDER;
+    CHECK(dmp_core_check_role(&v, &role) == DMP_OK);
     CHECK(parse_ok(frag, sizeof frag, &v));
     CHECK(v.fields.fragment.index == 1U && v.payload.size == 1U && v.payload.data[0] == 0xcc);
     CHECK(parse_ok(desc, sizeof desc, &v));
@@ -111,11 +117,11 @@ static int test_uleb_boundaries(void)
 }
 static int test_malformed_and_limits(void)
 {
-    static const uint8_t short_hdr[] = {0x45,0x01};
-    static const uint8_t long_hdr[] = {0x45,0x04,0x01};
-    static const uint8_t no_options[] = {0x45,0x03,0x00};
-    static const uint8_t unexplained[] = {0x45,0x05,0x01,0x01,0xaa};
-    static const uint8_t unknown_integrity[] = {0x45,0x04,0x10,0x02};
+    static const uint8_t short_hdr[] = {0x47,0x01};
+    static const uint8_t long_hdr[] = {0x47,0x04,0x01};
+    static const uint8_t no_options[] = {0x47,0x03,0x00};
+    static const uint8_t unexplained[] = {0x47,0x05,0x01,0x01,0xaa};
+    static const uint8_t unknown_integrity[] = {0x47,0x04,0x10,0x02};
     static const uint8_t frag_bad_len[] = {0x47,0x07,0x09,0x09,0x01,0x02,0x03,0xcc,0xdd};
     dmp_frame_view v; dmp_parse_result r;
     memset(&v, 0xa5, sizeof v);
@@ -145,22 +151,22 @@ static int test_roles_and_safe_unknown(void)
 }
 static int test_encoder_preflight_and_header_placeholders(void)
 {
-    static const uint8_t expected[] = {0x45,0x02,0xaa,0xbb};
+    static const uint8_t expected[] = {0x47,0x02,0xaa,0xbb};
     uint8_t output[8], before[8]; size_t written = 123U;
     dmp_frame_spec f; dmp_core_limits lim = limits;
     memset(&f, 0, sizeof f); memset(output, 0x5a, sizeof output);
-    f.fields.type = DMP_TYPE_TELEM; f.payload = (dmp_bytes){expected + 2,2U};
+    f.fields.type = DMP_TYPE_DATA; f.payload = (dmp_bytes){expected + 2,2U};
     CHECK(dmp_core_encode(&f, &lim, (dmp_buffer){output,sizeof output}, &written) == DMP_OK);
     CHECK(written == sizeof expected && memcmp(output, expected, sizeof expected) == 0);
     f.payload.data = NULL;
     memset(output, 0x5a, sizeof output); memcpy(before, output, sizeof output); written = 99U;
     CHECK(dmp_core_encode_header(&f, &lim, (dmp_buffer){output,sizeof output}, &written) == DMP_OK);
-    CHECK(written == 2U && output[0] == 0x45 && output[1] == 2U && output[2] == before[2]);
+    CHECK(written == 2U && output[0] == 0x47 && output[1] == 2U && output[2] == before[2]);
     memcpy(before, output, sizeof output);
     written = 99U; CHECK(dmp_core_encode(&f, &lim, (dmp_buffer){output,sizeof output}, &written) == DMP_INVALID_ARGUMENT);
     CHECK(written == 0U && memcmp(output, before, sizeof output) == 0);
     lim.max_frame_bytes = 3U; written = 99U;
-    CHECK(dmp_core_encode(&((dmp_frame_spec){.fields={.type=DMP_TYPE_TELEM},.payload={expected+2,2U}}), &lim, (dmp_buffer){output,sizeof output}, &written) == DMP_LIMIT_EXHAUSTED);
+    CHECK(dmp_core_encode(&((dmp_frame_spec){.fields={.type=DMP_TYPE_DATA},.payload={expected+2,2U}}), &lim, (dmp_buffer){output,sizeof output}, &written) == DMP_LIMIT_EXHAUSTED);
     CHECK(written == 0U && memcmp(output, before, sizeof output) == 0);
     return 0;
 }
@@ -210,7 +216,7 @@ static int test_role_extension_precedence(void)
 static int test_extension_structure_and_roles(void)
 {
     static const uint8_t unknown_safe[] = {0x47,0x06,0x80,0x80,0x02,0x00,0xaa};
-    static const uint8_t known_empty_reply[] = {0x45,0x06,0x80,0x05,0x00,0xaa};
+    static const uint8_t known_empty_reply[] = {0x47,0x06,0x80,0x05,0x00,0xaa};
     static const uint8_t duplicate[] = {0x47,0x09,0x80,0x80,0x02,0x00,0x80,0x02,0x00,0xaa};
     static const uint8_t unordered[] = {0x47,0x09,0x80,0x85,0x02,0x00,0x80,0x02,0x00,0xaa};
     static const uint8_t crossing[] = {0x47,0x06,0x80,0x80,0x02,0x02,0xaa};
@@ -265,7 +271,7 @@ static int test_descriptors_security_and_fragment_geometry(void)
 }
 static int test_fragmentation_disabled_limits(void)
 {
-    static const uint8_t telemetry[] = {0x45, 0x02, 0xaa};
+    static const uint8_t best_effort_data[] = {0x47, 0x02, 0xaa};
     static const uint8_t fragment[] = {0x47, 0x07, 0x09, 0x01, 0x00, 0x01, 0x03, 0xaa};
     uint8_t output[8];
     dmp_core_limits single = limits;
@@ -275,16 +281,16 @@ static int test_fragmentation_disabled_limits(void)
     size_t written = 0U;
 
     single.max_fragments = 1U;
-    parsed = dmp_core_parse((dmp_bytes){telemetry, sizeof telemetry}, &single, &view);
-    CHECK(parsed.status == DMP_OK && parsed.offset == sizeof telemetry);
+    parsed = dmp_core_parse((dmp_bytes){best_effort_data, sizeof best_effort_data}, &single, &view);
+    CHECK(parsed.status == DMP_OK && parsed.offset == sizeof best_effort_data);
     parsed = dmp_core_parse((dmp_bytes){fragment, sizeof fragment}, &single, &view);
     CHECK(parsed.status == DMP_LIMIT_EXHAUSTED);
     memset(&frame, 0, sizeof frame);
-    frame.fields.type = DMP_TYPE_TELEM;
-    frame.payload = (dmp_bytes){telemetry + 2U, 1U};
+    frame.fields.type = DMP_TYPE_DATA;
+    frame.payload = (dmp_bytes){best_effort_data + 2U, 1U};
     CHECK(dmp_core_encode(&frame, &single, (dmp_buffer){output, sizeof output}, &written) ==
           DMP_OK);
-    CHECK(written == sizeof telemetry && memcmp(output, telemetry, sizeof telemetry) == 0);
+    CHECK(written == sizeof best_effort_data && memcmp(output, best_effort_data, sizeof best_effort_data) == 0);
     frame.fields.type = DMP_TYPE_DATA;
     frame.fields.options = DMP_OPT_FRAG;
     frame.fields.fragment.chunk_size = 1U;
@@ -293,7 +299,7 @@ static int test_fragmentation_disabled_limits(void)
     CHECK(dmp_core_encode(&frame, &single, (dmp_buffer){output, sizeof output}, &written) ==
           DMP_LIMIT_EXHAUSTED);
     single.max_fragments = 0U;
-    CHECK(dmp_core_parse((dmp_bytes){telemetry, sizeof telemetry}, &single, &view).status ==
+    CHECK(dmp_core_parse((dmp_bytes){best_effort_data, sizeof best_effort_data}, &single, &view).status ==
           DMP_INVALID_ARGUMENT);
     CHECK(dmp_core_encode(&frame, &single, (dmp_buffer){output, sizeof output}, &written) ==
           DMP_INVALID_ARGUMENT);
@@ -301,13 +307,13 @@ static int test_fragmentation_disabled_limits(void)
 }
 static int test_type_rules_and_endpoint_canonical_service(void)
 {
-    static const uint8_t no_seq_ackreq[] = {0x45,0x03,0x02};
+    static const uint8_t no_seq_ackreq[] = {0x47,0x03,0x02};
     static const uint8_t no_seq_sec[] = {0x47,0x06,0x40,0x01,0x01,0x01,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
     static const uint8_t service_default[] = {0x47,0x06,0x80,0x11,0x01,0x01,0xaa};
     static const uint8_t service_nondefault[] = {0x47,0x06,0x80,0x11,0x01,0x02,0xaa};
     static const uint8_t service_control[] = {0x47,0x06,0x80,0x11,0x01,0x00,0xaa};
     static const uint8_t unknown_endpoint_type[] = {0x4f,0x02,0xaa};
-    static const uint8_t ackreq_broadcast[] = {0x45,0x06,0x07,0x01,0x02,0x01};
+    static const uint8_t ackreq_broadcast[] = {0x47,0x06,0x07,0x01,0x02,0x01};
     dmp_frame_view v; dmp_role_policy role = {DMP_ROLE_ENDPOINT,1U,false};
     CHECK(dmp_core_parse((dmp_bytes){no_seq_ackreq,sizeof no_seq_ackreq}, &limits, &v).status == DMP_MALFORMED);
     CHECK(dmp_core_parse((dmp_bytes){no_seq_sec,sizeof no_seq_sec}, &limits, &v).status == DMP_MALFORMED);
@@ -364,7 +370,7 @@ static int test_encoder_failure_sentinels(void)
 {
     uint8_t out[64], before[64]; size_t written; dmp_frame_spec f; dmp_status st;
     memset(&f,0,sizeof f); memset(out,0xa5,sizeof out); memcpy(before,out,sizeof out);
-    f.fields.type = DMP_TYPE_TELEM; f.fields.options = DMP_OPT_ACK_REQ;
+    f.fields.type = DMP_TYPE_DATA; f.fields.options = DMP_OPT_ACK_REQ;
     written = 77U; st = dmp_core_encode(&f,&limits,(dmp_buffer){out,sizeof out},&written);
     CHECK(st == DMP_MALFORMED && written == 0U && memcmp(out,before,sizeof out)==0);
     memset(&f,0,sizeof f); f.fields.type=DMP_TYPE_DATA; f.fields.options=DMP_OPT_EXT;
@@ -405,7 +411,7 @@ static int test_encoder_required_identity_and_ttl(void)
     CHECK(rejects_both_encoders(&f, DMP_MALFORMED) == 0);
 
     memset(&f, 0, sizeof f);
-    f.fields.type = DMP_TYPE_TELEM;
+    f.fields.type = DMP_TYPE_DATA;
     f.fields.options = DMP_OPT_ROUTE;
     f.fields.route.source = 1U;
     CHECK(rejects_both_encoders(&f, DMP_MALFORMED) == 0);
@@ -426,7 +432,7 @@ static int test_nested_error_offsets_and_zero_default(void)
     static const uint8_t value_trailing[] = {0x47,7,0x80,0x11,2,1,0,0xaa};
     static const uint8_t context_short[] = {0x47,7,0x80,0x0b,2,1,0,0xaa};
     static const uint8_t context_trailing[] = {0x47,15,0x80,0x0b,10,1,0,0,0,0,0,0,0,0,0x55};
-    static const uint8_t full_reply_missing_seq[] = {0x45,15,0x80,5,10,1,2,0,0,0,0,0,0,0,0};
+    static const uint8_t full_reply_missing_seq[] = {0x47,15,0x80,5,10,1,2,0,0,0,0,0,0,0,0};
     static const uint8_t duplicate_truncated_value[] = {0x47,7,0x80,0x1c,0,0x1c,1,0xaa};
     static const uint8_t duplicate_truncated_length[] = {0x47,7,0x80,0x1c,0,0x1c,0x80,0xaa};
     static const uint8_t next_truncated_value[] = {0x47,7,0x80,0x1c,0,0x20,1,0xaa};

@@ -88,12 +88,7 @@ typedef struct {
 typedef struct {
     uint64_t committed_epoch;
     uint64_t next_epoch;
-    uint64_t published_epoch;
-    uint32_t published_index;
-    uint32_t published_value;
-    uint8_t published_payload[DMP_SAMPLE1_TELEM_BYTES];
     uint32_t reservations;
-    uint32_t publications;
     uint8_t locked;
 } application_store;
 
@@ -118,11 +113,11 @@ struct node {
     dmp_reassembly_tombstone tombstones[TOMBSTONES * SAMPLE_PEERS];
     uint8_t assembly_payload[ASSEMBLIES * SAMPLE_PEERS * MESSAGE_BYTES];
     uint8_t assembly_metadata[ASSEMBLIES * SAMPLE_PEERS * DMP_REASSEMBLY_METADATA_BYTES];
-    uint8_t fragment_message[SAMPLE_PEERS * MESSAGE_BYTES];
+    uint8_t fragment_message[SAMPLE_PEERS * DMP_SAMPLE1_TELEM_BYTES];
+#if !defined(DMP_NONE_MANIFEST_PROBE)
+    dmp_endpoint_grant sample_grants[MAX_SAMPLE_PEERS + 2U];
+#endif
     uint8_t fragment_frame[CORE_MTU];
-    uint8_t telemetry_payload[SAMPLE_PEERS * MESSAGE_BYTES];
-    uint8_t telemetry_next[SAMPLE_PEERS * MESSAGE_BYTES];
-    uint8_t telemetry_frame[CORE_MTU];
     uint8_t stream_tx[CORE_MTU];
     uint8_t stream_rx[CORE_MTU * SAMPLE_PEERS];
     uint8_t parsed_view_storage[CORE_MTU];
@@ -287,6 +282,11 @@ static void fill_none_profile(dmp_config *config, uint32_t local_id,
     config->security_mode = DMP_PROFILE_SECURITY_NONE;
     config->service_id[0] = 1U;
     config->service_id[1] = 2U;
+    config->data[0] = (dmp_data_policy){.max_bytes = DMP_SAMPLE1_TELEM_BYTES,
+                                      .modes = DMP_DATA_BEST_EFFORT, .validate = true};
+    config->data_local_attempts = 2U;
+    config->data_local_lifetime_ms = 1088U;
+    config->data_settle_ms = 90U;
 #if SAMPLE_RADIO
     config->recovery[0] = DMP_PROFILE_RECOVERY_SELECTIVE32;
     config->recovery[1] = DMP_PROFILE_RECOVERY_SELECTIVE32;
@@ -425,9 +425,19 @@ static dmp_status tx_cancel(void *context, dmp_tx_token token)
     return DMP_OK;
 }
 
+static dmp_time_ms fixture_now(void *user)
+{
+    const node *self = user;
+    return self->tx.now;
+}
+
 static void on_notice(void *user, const dmp_endpoint_notice *notice)
 {
     node *self = (node *)user;
+    if (self->is_producer && (notice->event == DMP_ENDPOINT_DATA_RELEASED ||
+                              notice->event == DMP_ENDPOINT_DATA_CREDIT)) {
+        (void)dmp_sample1_endpoint_handle_notice(&self->sample_endpoint, notice, self->tx.now);
+    }
     if (notice->event == DMP_ENDPOINT_REQUEST && self->is_producer != 0U &&
         notice->service_id == 1U && notice->payload.size == 1U &&
         notice->payload.data != NULL &&
@@ -437,7 +447,7 @@ static void on_notice(void *user, const dmp_endpoint_notice *notice)
         self->read_payload[0] = notice->payload.data[0];
         self->read_notice.payload.data = self->read_payload;
         self->pending_read = 1U;
-    } else if (notice->event == DMP_ENDPOINT_TELEMETRY && self->is_producer == 0U &&
+    } else if ((notice->event == DMP_ENDPOINT_DATA && notice->service_id == 1U) && self->is_producer == 0U &&
                notice->service_id == 1U &&
                notice->payload.size == DMP_SAMPLE1_TELEM_BYTES) {
         (void)memcpy(self->last_telem, notice->payload.data, sizeof(self->last_telem));
@@ -511,30 +521,10 @@ static dmp_sample1_port_result hook_reserve(void *user, dmp_sample1_principal pr
     return DMP_SAMPLE1_PORT_ACCEPTED;
 }
 
-static dmp_sample1_port_result hook_publish(void *user, dmp_sample1_principal principal,
-                                           uint64_t sample_epoch, uint32_t sample_index,
-                                           const uint8_t payload[DMP_SAMPLE1_TELEM_BYTES])
-{
-    application_store *state = (application_store *)user;
-    (void)principal;
-    if (state == NULL || payload == NULL || sample_epoch != state->committed_epoch ||
-        sample_index == 0U) {
-        return DMP_SAMPLE1_PORT_FAILED;
-    }
-    state->published_epoch = sample_epoch;
-    state->published_index = sample_index;
-    state->published_value = (uint32_t)payload[12] |
-                             ((uint32_t)payload[13] << 8U) |
-                             ((uint32_t)payload[14] << 16U) |
-                             ((uint32_t)payload[15] << 24U);
-    (void)memcpy(state->published_payload, payload, DMP_SAMPLE1_TELEM_BYTES);
-    state->publications++;
-    return DMP_SAMPLE1_PORT_ACCEPTED;
-}
-
 static void fill_storage(node *self, dmp_endpoint_storage *storage,
                          const dmp_admitted_profile *profile, uint32_t local_id,
-                         uint32_t peer_id, uint64_t local_epoch, uint64_t peer_epoch)
+                         uint32_t peer_id, uint64_t local_epoch, uint64_t peer_epoch,
+                         const uint32_t *granted_peers)
 {
     (void)memset(storage, 0, sizeof(*storage));
     storage->profile = profile;
@@ -553,6 +543,35 @@ static void fill_storage(node *self, dmp_endpoint_storage *storage,
     storage->transport = &self->transport;
     storage->notice = on_notice;
     storage->notice_user = self;
+    storage->validate_data = dmp_sample1_validate_data;
+    storage->read_time = fixture_now;
+    storage->read_time_user = self;
+#if defined(DMP_NONE_MANIFEST_PROBE)
+    (void)granted_peers;
+    storage->maximum_grants = dmp_none_manifest_grants;
+    storage->maximum_grant_count = sizeof dmp_none_manifest_grants / sizeof dmp_none_manifest_grants[0];
+#else
+    self->sample_grants[0] = (dmp_endpoint_grant){10U, 1U,
+        DMP_ENDPOINT_PERMIT_DATA | DMP_ENDPOINT_PERMIT_RESULT};
+    for (size_t i = 0; i < SAMPLE_PEERS; i++) {
+        uint32_t principal = granted_peers == NULL ? 20U + (uint32_t)i : granted_peers[i];
+        self->sample_grants[1U + i] = (dmp_endpoint_grant){principal, 1U, DMP_ENDPOINT_PERMIT_REQ};
+    }
+    if (self->is_producer == 0U && local_id != 10U) {
+        self->sample_grants[1] = (dmp_endpoint_grant){local_id, 1U, DMP_ENDPOINT_PERMIT_REQ};
+    }
+    storage->maximum_grants = self->sample_grants;
+    storage->maximum_grant_count = SAMPLE_PEERS + 1U;
+#if SAMPLE_PEERS > 1U
+    if (self->is_producer != 0U) {
+        /* Use the opaque service to keep producer-side reliable work live
+         * during replacement without granting the SAMPLE-1 producer READ. */
+        self->sample_grants[SAMPLE_PEERS + 1U] =
+            (dmp_endpoint_grant){local_id, 2U, DMP_ENDPOINT_PERMIT_REQ};
+        storage->maximum_grant_count++;
+    }
+#endif
+#endif
     storage->senders = self->senders;
     storage->sender_capacity = SENDERS;
     storage->sender_payload = self->sender_payload;
@@ -587,12 +606,7 @@ static void fill_storage(node *self, dmp_endpoint_storage *storage,
     storage->fragment_message_capacity = sizeof(self->fragment_message);
     storage->fragment_frame = self->fragment_frame;
     storage->fragment_frame_capacity = sizeof(self->fragment_frame);
-    storage->telemetry_payload = self->telemetry_payload;
-    storage->telemetry_payload_capacity = sizeof(self->telemetry_payload);
-    storage->telemetry_next = self->telemetry_next;
-    storage->telemetry_next_capacity = sizeof(self->telemetry_next);
-    storage->telemetry_frame = self->telemetry_frame;
-    storage->telemetry_frame_capacity = sizeof(self->telemetry_frame);
+
     if (sample_framing() == DMP_ENDPOINT_FRAMING_STREAM_R) {
         storage->stream_tx = self->stream_tx;
         storage->stream_tx_capacity = sizeof(self->stream_tx);
@@ -601,9 +615,10 @@ static void fill_storage(node *self, dmp_endpoint_storage *storage,
     }
 }
 
-static int init_node(node *self, application_store *app_store, bool is_producer,
-                     uint32_t local_id, uint32_t peer_id,
-                     uint64_t local_epoch, uint64_t peer_epoch, dmp_time_ms now)
+static int init_node_with_peer_roles(node *self, application_store *app_store, bool is_producer,
+                                     uint32_t local_id, uint32_t peer_id,
+                                     uint64_t local_epoch, uint64_t peer_epoch, dmp_time_ms now,
+                                     const uint32_t *granted_peers)
 {
     dmp_config input;
     dmp_admitted_profile admitted;
@@ -631,7 +646,7 @@ static int init_node(node *self, application_store *app_store, bool is_producer,
         }
     }
     fill_storage(self, &storage, &admitted, local_id, peer_id, local_epoch,
-                 peer_epoch);
+                 peer_epoch, granted_peers);
     {
         dmp_status status = dmp_endpoint_init(&self->endpoint, &storage, now);
         if (status != DMP_OK) {
@@ -640,6 +655,14 @@ static int init_node(node *self, application_store *app_store, bool is_producer,
         }
         return status == DMP_OK ? 0 : 1;
     }
+}
+
+static int init_node(node *self, application_store *app_store, bool is_producer,
+                     uint32_t local_id, uint32_t peer_id,
+                     uint64_t local_epoch, uint64_t peer_epoch, dmp_time_ms now)
+{
+    return init_node_with_peer_roles(self, app_store, is_producer, local_id, peer_id,
+                                     local_epoch, peer_epoch, now, NULL);
 }
 
 static int init_sample_endpoint(node *self)
@@ -653,7 +676,6 @@ static int init_sample_endpoint(node *self)
     hooks.try_enter = hook_try_enter;
     hooks.leave = hook_leave;
     hooks.reserve_next = hook_reserve;
-    hooks.publish_telem = hook_publish;
     if (self->endpoint.profile.peers > DMP_SAMPLE1_ENDPOINT_RESULT_SLOTS &&
         dmp_sample1_endpoint_init_with_peer_storage(
             &self->sample_endpoint, &self->endpoint, principal, &hooks,
@@ -750,6 +772,19 @@ static int process_sample_notice(node *self, dmp_time_ms now)
         return -1;
     }
     return 1;
+}
+
+static dmp_sample1_owner_result publish_sample(dmp_sample1_endpoint *sample,
+                                                uint32_t value, dmp_time_ms now)
+{
+    dmp_sample1_owner_result result = dmp_sample1_endpoint_publish(sample, value, now);
+    if (result == DMP_SAMPLE1_OWNER_OK && g_defer_sample_flush == 0U) {
+        dmp_sample1_owner_result flushed = dmp_sample1_endpoint_flush(sample, now);
+        if (flushed != DMP_SAMPLE1_OWNER_OK && flushed != DMP_SAMPLE1_OWNER_BUSY) {
+            return flushed;
+        }
+    }
+    return result;
 }
 
 static int deliver(node *from, node *to, dmp_time_ms now)
@@ -903,6 +938,12 @@ static int pump(dmp_time_ms now)
         int delivered;
         producer.tx.now = now;
         consumer.tx.now = now;
+        if (producer.sample_endpoint.initialized != 0U && g_defer_sample_flush == 0U) {
+            dmp_sample1_owner_result flushed = dmp_sample1_endpoint_flush(&producer.sample_endpoint, now);
+            if (flushed != DMP_SAMPLE1_OWNER_OK && flushed != DMP_SAMPLE1_OWNER_BUSY) {
+                return 1;
+            }
+        }
         if (dmp_endpoint_poll(&producer.endpoint, now) != DMP_OK ||
             dmp_endpoint_poll(&consumer.endpoint, now) != DMP_OK) {
             return 1;
@@ -1016,7 +1057,7 @@ static int run_multi_peer_round_trips(void)
                   handles[i].generation != handles[j].generation);
         }
     }
-    CHECK(dmp_sample1_endpoint_publish(&producer.sample_endpoint, 0xabcU, now) ==
+    CHECK(publish_sample(&producer.sample_endpoint, 0xabcU, now) ==
           DMP_SAMPLE1_OWNER_OK);
     for (i = 0U; i < SAMPLE_PEERS; i++) {
         CHECK(dmp_endpoint_poll(&producer.endpoint, now) == DMP_OK);
@@ -1035,7 +1076,7 @@ static int run_multi_peer_round_trips(void)
             producer.tx.frame[i], producer.tx.length[i], now, &telem_view,
             producer.parsed_view_storage);
         CHECK(parsed.status == DMP_OK);
-        CHECK(telem_view.fields.type == DMP_TYPE_TELEM);
+        CHECK(telem_view.fields.type == DMP_TYPE_DATA);
         CHECK((telem_view.fields.options & DMP_OPT_INTEGRITY) != 0U);
 #if SAMPLE_RADIO
         CHECK((telem_view.fields.options & DMP_OPT_ROUTE) != 0U);
@@ -1273,6 +1314,10 @@ static int run_multi_peer_round_trips(void)
         CHECK(dmp_endpoint_submit_req_to(
                   &producer.endpoint, peer1, 1U,
                   span(status_request, sizeof(status_request)), now + 4U,
+                  &accepted_request) == DMP_UNSUPPORTED);
+        CHECK(dmp_endpoint_submit_req_to(
+                  &producer.endpoint, peer1, 2U,
+                  span(status_request, sizeof(status_request)), now + 4U,
                   &accepted_request) == DMP_OK);
         CHECK(dmp_endpoint_poll(&producer.endpoint, now + 4U) == DMP_OK);
         CHECK(producer.tx.count != 0U);
@@ -1291,6 +1336,10 @@ static int run_multi_peer_round_trips(void)
         replacement_context.peer.origin_id = 20U + SAMPLE_PEERS - 1U;
         replacement_context.peer.epoch = consumer_epoch;
         replacement_context.security = 0U;
+        CHECK(dmp_endpoint_replace_none_peer_context(
+                  &producer.endpoint, replaced_peer, &replacement_context, now + 5U,
+                  &replacement) == DMP_DUPLICATE);
+        replacement_context.peer.epoch++;
         replace_status = dmp_endpoint_replace_none_peer_context(
             &producer.endpoint, replaced_peer, &replacement_context, now + 5U,
             &replacement);
@@ -1359,7 +1408,7 @@ static int run_persistent_consumer_history(void)
                                                   handles[i]) ==
               DMP_SAMPLE1_OWNER_OK);
     }
-    CHECK(dmp_sample1_endpoint_publish(&producer.sample_endpoint, 0x111U, now) ==
+    CHECK(publish_sample(&producer.sample_endpoint, 0x111U, now) ==
           DMP_SAMPLE1_OWNER_OK);
     for (i = 0U; i < SAMPLE_PEERS; i++) {
         CHECK(dmp_endpoint_poll(&producer.endpoint, now) == DMP_OK);
@@ -1616,7 +1665,7 @@ static int run_persistent_consumer_history(void)
     /* Publish a newer snapshot, then replay peer 0's exact completed request.
      * It is acknowledged without re-running application work or rolling the
      * current snapshot/history back. */
-    CHECK(dmp_sample1_endpoint_publish(&producer.sample_endpoint, 0x222U,
+    CHECK(publish_sample(&producer.sample_endpoint, 0x222U,
                                        now + 3U) == DMP_SAMPLE1_OWNER_OK);
     for (i = 0U; i < SAMPLE_PEERS; i++) {
         CHECK(dmp_endpoint_poll(&producer.endpoint, now + 3U) == DMP_OK);
@@ -1711,6 +1760,137 @@ static int run_persistent_consumer_history(void)
     return 0;
 }
 
+static int run_sample_latest_under_backpressure(void)
+{
+    const dmp_time_ms now = 17000U;
+    const dmp_time_ms released_at = now + 3U;
+    const uint64_t producer_epoch = 0x1801U;
+    const uint64_t consumer_epoch = 0x1802U;
+    const uint64_t sample_epoch = 2000U;
+    const uint8_t read_request = DMP_SAMPLE1_READ_OPCODE;
+    dmp_identity_context_config context = {
+        .local = {1U, 10U, producer_epoch},
+        .peer = {1U, 21U, consumer_epoch},
+    };
+    dmp_peer_handle lagging_peer;
+    dmp_peer_handle fast_peer;
+    dmp_reliability_handle read;
+    const dmp_endpoint_unack_data *lagging_tx;
+    node *lagging = &persistent_consumers[0];
+    node *fast = &persistent_consumers[1];
+    uint8_t sample_a[DMP_SAMPLE1_TELEM_BYTES];
+    uint8_t sample_c[DMP_SAMPLE1_TELEM_BYTES];
+    uint8_t expected_result[DMP_SAMPLE1_READ_BYTES];
+
+    (void)memset(&store, 0, sizeof store);
+    store.next_epoch = sample_epoch - 1U;
+    CHECK(init_node(&producer, &store, true, 10U, 20U,
+                    producer_epoch, consumer_epoch, now) == 0);
+    lagging_peer = producer.endpoint.peers[0].handle;
+    CHECK(dmp_endpoint_add_peer(&producer.endpoint, &context, now, &fast_peer) == DMP_OK);
+    CHECK(lagging_peer.slot == 0U && fast_peer.slot == 1U);
+    CHECK(init_sample_endpoint(&producer) == 0);
+    CHECK(dmp_sample1_endpoint_begin_epoch(&producer.sample_endpoint, now) ==
+          DMP_SAMPLE1_OWNER_OK);
+    CHECK(dmp_sample1_endpoint_activate_peer(&producer.sample_endpoint, lagging_peer) ==
+          DMP_SAMPLE1_OWNER_OK);
+    CHECK(dmp_sample1_endpoint_activate_peer(&producer.sample_endpoint, fast_peer) ==
+          DMP_SAMPLE1_OWNER_OK);
+    CHECK(init_node(lagging, &store, false, 20U, 10U, consumer_epoch, producer_epoch, now) == 0);
+    CHECK(init_node(fast, &store, false, 21U, 10U, consumer_epoch, producer_epoch, now) == 0);
+    fast->tx.route_peer_override = 1U;
+    fast->tx.route_peer_slot = fast_peer.slot;
+    g_persistent_consumers_active = 1U;
+
+    /* Both peers have admitted A. Keep its accepted BORROW on peer 0 pinned
+     * while the authoritative snapshot advances twice and peer 1 issues READ. */
+    producer.tx.delay_peer_completion = 1U;
+    producer.tx.delayed_peer_slot = lagging_peer.slot;
+    CHECK(publish_sample(&producer.sample_endpoint, 0xA1U, now) == DMP_SAMPLE1_OWNER_OK);
+    CHECK(dmp_endpoint_poll(&producer.endpoint, now) == DMP_OK);
+    CHECK(producer.tx.count == 1U && producer.tx.peer_slot[0] == lagging_peer.slot);
+    CHECK(producer.tx.delayed.live != 0U && producer.endpoint.wire_busy != 0U);
+    g_route_peer_slot = lagging_peer.slot;
+    CHECK(deliver(&producer, &consumer, now) == 0);
+    expected_telem(sample_a, sample_epoch, 1U, 0xA1U);
+    CHECK(lagging->telem_count == 1U && memcmp(lagging->last_telem, sample_a, sizeof sample_a) == 0);
+
+    CHECK(publish_sample(&producer.sample_endpoint, 0xB2U, now + 1U) == DMP_SAMPLE1_OWNER_OK);
+    CHECK(producer.sample_endpoint.owner.sample_index == 2U);
+    CHECK(producer.sample_peers[0].last_admitted_index == 1U &&
+          producer.sample_peers[1].last_admitted_index == 1U);
+    CHECK(memcmp(producer.fragment_message, sample_a, sizeof sample_a) == 0);
+    CHECK(publish_sample(&producer.sample_endpoint, 0xC3U, now + 2U) == DMP_SAMPLE1_OWNER_OK);
+    CHECK(producer.sample_endpoint.owner.sample_index == 3U);
+    CHECK(producer.sample_peers[0].last_admitted_index == 1U &&
+          producer.sample_peers[1].last_admitted_index == 1U);
+    CHECK(memcmp(producer.fragment_message, sample_a, sizeof sample_a) == 0);
+
+    fast->tx.now = now + 2U;
+    producer.tx.now = now + 2U;
+    CHECK(dmp_endpoint_submit_req(&fast->endpoint, 1U, span(&read_request, 1U), now + 2U,
+                                  &read) == DMP_OK);
+    CHECK(dmp_endpoint_poll(&fast->endpoint, now + 2U) == DMP_OK && fast->tx.count == 1U);
+    g_route_peer_slot = fast_peer.slot;
+    g_defer_sample_flush = 1U;
+    CHECK(deliver(fast, &producer, now + 2U) == 1);
+    g_defer_sample_flush = 0U;
+    expected_read(expected_result, sample_epoch, 3U, 0xC3U);
+    CHECK(producer.sample_results[0].live != 0U &&
+          producer.sample_results[0].payload_len == sizeof expected_result &&
+          memcmp(producer.sample_results[0].payload, expected_result, sizeof expected_result) == 0);
+    CHECK(dmp_sample1_endpoint_flush(&producer.sample_endpoint, now + 2U) == DMP_SAMPLE1_OWNER_OK);
+    CHECK(dmp_endpoint_poll(&producer.endpoint, now + 2U) == DMP_OK && producer.tx.count == 0U);
+    CHECK(producer.tx.delayed.live != 0U && producer.tx.delayed.borrowed_size != 0U &&
+          memcmp(producer.tx.delayed.borrowed_data, producer.tx.delayed.borrowed_snapshot,
+                 producer.tx.delayed.borrowed_size) == 0);
+
+    /* The shared wire can progress only after the terminal callback. Refuse
+     * peer 0's first C submission and pump at the same time so that peer 1 can
+     * finish A, deliver C and receive the READ result before peer 0 retries. */
+    producer.tx.block_peer = 1U;
+    producer.tx.blocked_peer_slot = lagging_peer.slot;
+    producer.tx.now = released_at;
+    fast->tx.now = released_at;
+    CHECK(complete_delayed_tx(&producer, released_at) == 0);
+    lagging_tx = &producer.peers[lagging_peer.slot].data;
+    for (unsigned round = 0U; round < 16U; round++) {
+        uint8_t prior_fast_count = fast->telem_count;
+
+        CHECK(dmp_sample1_endpoint_flush(&producer.sample_endpoint, released_at) ==
+              DMP_SAMPLE1_OWNER_OK);
+        CHECK(dmp_endpoint_poll(&producer.endpoint, released_at) == DMP_OK);
+        CHECK(deliver(&producer, &consumer, released_at) >= 0 && producer.tx.count == 0U);
+        if (prior_fast_count == 0U && fast->telem_count != 0U) {
+            CHECK(fast->telem_count == 1U && memcmp(fast->last_telem, sample_a, sizeof sample_a) == 0);
+        }
+        CHECK(dmp_endpoint_poll(&fast->endpoint, released_at) == DMP_OK);
+        CHECK(deliver(fast, &producer, released_at) >= 0);
+        if (fast->telem_count == 2U && fast->result_count == 1U && lagging_tx->attempts == 1U) {
+            break;
+        }
+    }
+    expected_telem(sample_c, sample_epoch, 3U, 0xC3U);
+    CHECK(fast->telem_count == 2U && memcmp(fast->last_telem, sample_c, sizeof sample_c) == 0);
+    CHECK(fast->result_count == 1U && memcmp(fast->last_result, expected_result, sizeof expected_result) == 0);
+    CHECK(fast->result_request.slot == read.slot && fast->result_request.generation == read.generation);
+    CHECK(lagging->telem_count == 1U && lagging_tx->live && !lagging_tx->tx_live &&
+          lagging_tx->attempts == 1U && lagging_tx->retry_at == released_at + 1U);
+    CHECK(producer.sample_peers[0].last_admitted_index == 3U &&
+          memcmp(producer.fragment_message, sample_c, sizeof sample_c) == 0);
+
+    producer.tx.block_peer = 0U;
+    producer.tx.now = released_at + 1U;
+    CHECK(dmp_endpoint_poll(&producer.endpoint, producer.tx.now) == DMP_OK);
+    CHECK(producer.tx.count == 1U && producer.tx.peer_slot[0] == lagging_peer.slot);
+    g_route_peer_slot = lagging_peer.slot;
+    CHECK(deliver(&producer, &consumer, producer.tx.now) == 0);
+    CHECK(lagging->telem_count == 2U && memcmp(lagging->last_telem, sample_c, sizeof sample_c) == 0);
+    CHECK(fast->telem_count == 2U && !lagging_tx->live);
+    g_persistent_consumers_active = 0U;
+    return 0;
+}
+
 static int run_shared_replace_borrow_fence(void)
 {
     const dmp_time_ms now = 20000U;
@@ -1762,7 +1942,7 @@ static int run_shared_replace_borrow_fence(void)
         persistent_consumers[i].tx.route_peer_slot = i;
     }
     g_persistent_consumers_active = 1U;
-    CHECK(dmp_sample1_endpoint_publish(&producer.sample_endpoint, 0x123U, now) ==
+    CHECK(publish_sample(&producer.sample_endpoint, 0x123U, now) ==
           DMP_SAMPLE1_OWNER_OK);
     CHECK(dmp_endpoint_poll(&producer.endpoint, now) == DMP_OK);
     CHECK(dmp_endpoint_poll(&producer.endpoint, now) == DMP_OK);
@@ -1977,18 +2157,17 @@ static int begin_and_activate_sample(dmp_time_ms now)
 static int publish_and_check(dmp_time_ms now, uint32_t value,
                              uint64_t expected_epoch)
 {
-    uint8_t expected[DMP_SAMPLE1_TELEM_BYTES];
-    if (dmp_sample1_endpoint_publish(&producer.sample_endpoint, value, now) !=
-        DMP_SAMPLE1_OWNER_OK ||
+    if (publish_sample(&producer.sample_endpoint, value, now) !=
+            DMP_SAMPLE1_OWNER_OK ||
+        dmp_sample1_endpoint_flush(&producer.sample_endpoint, now) !=
+            DMP_SAMPLE1_OWNER_OK ||
         dmp_endpoint_poll(&producer.endpoint, now) != DMP_OK ||
         producer.tx.count != 1U) {
         return 1;
     }
-    expected_telem(expected, expected_epoch, 1U, value);
-    if (memcmp(producer.store->published_payload, expected, sizeof(expected)) != 0) {
-        return 1;
-    }
-    return 0;
+    return producer.sample_endpoint.owner.epoch == expected_epoch &&
+           producer.sample_endpoint.owner.sample_index == 1U &&
+           producer.sample_endpoint.owner.sample_value == value ? 0 : 1;
 }
 #endif
 
@@ -2020,8 +2199,8 @@ static int run_shared_producer_peer_driver(void)
     uint32_t i;
     (void)memset(&store, 0, sizeof(store));
     store.next_epoch = 2U;
-    if (init_node(&producer, &store, true, 10U, peer_ids[0],
-                  producer_epoch, peer_epoch, 1U) != 0) {
+    if (init_node_with_peer_roles(&producer, &store, true, 10U, peer_ids[0],
+                                  producer_epoch, peer_epoch, 1U, peer_ids) != 0) {
         return 2;
     }
     for (i = 1U; i < 5U; i++) {
@@ -2106,7 +2285,7 @@ static int run_shared_producer_peer_driver(void)
             char *end = NULL;
             unsigned long value = strtoul(line + 4, &end, 10);
             if (end == line + 4 || value > UINT32_MAX ||
-                dmp_sample1_endpoint_publish(&producer.sample_endpoint,
+                publish_sample(&producer.sample_endpoint,
                                              (uint32_t)value,
                                              ++producer.tx.now) !=
                     DMP_SAMPLE1_OWNER_OK) {
@@ -2153,7 +2332,7 @@ static int run_sample_workload(int argc, char **argv)
         return 1;
     }
     if (sample_framing() == DMP_ENDPOINT_FRAMING_PACKET && SAMPLE_RADIO == 0) {
-        if (run_persistent_consumer_history() != 0) {
+        if (run_sample_latest_under_backpressure() != 0 || run_persistent_consumer_history() != 0) {
             return 1;
         }
         return run_shared_replace_borrow_fence();
@@ -2214,7 +2393,6 @@ static int run_sample_workload(int argc, char **argv)
                                      &request) == DMP_OK);
     CHECK(pump(now + 1U) == 0);
     CHECK(store.reservations == 1U);
-    CHECK(store.publications == 1U);
     CHECK(consumer.result_count == 1U);
     CHECK(consumer.result_source.namespace_id == 1U);
     CHECK(consumer.result_source.origin_id == 10U);
@@ -2272,7 +2450,6 @@ static int run_sample_workload(int argc, char **argv)
                                      &request) == DMP_OK);
     CHECK(pump(now + 4U) == 0);
     CHECK(store.reservations == 2U);
-    CHECK(store.publications == 2U);
     CHECK(consumer.result_count == 1U);
     CHECK(consumer.result_source.epoch == producer_boot_2);
     expected_read(expected, second_sample_epoch, 1U, 301U);

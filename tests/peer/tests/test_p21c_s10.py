@@ -597,13 +597,13 @@ class TestP21CS10SecurityLifecycle(unittest.TestCase):
         out = ep_resp.handle(Receive(link=0, bytes=raw_plaintext, at_ms=300))
         self.assertEqual(len(out), 0)  # No processing, no response
 
-        # Case 2: Node 10 sends REQ to Node 20 on Service 1 (Node 10 has produce/result only, not read)
-        bad_req_evts = ep_resp.handle(ApplicationRequest(service_id=1, payload=b"\x01", ack_req=True, at_ms=310))
-        bad_req_wires = _extract_and_settle(ep_resp, bad_req_evts, at_ms=311)
-        self.assertEqual(len(bad_req_wires), 1)
-
-        # Node 20 evaluates ACL: Node 10 is not authorized for read on Service 1 -> emits STATUS 6 ERR
-        acl_err_evts = ep_init.handle(Receive(link=0, bytes=bad_req_wires[0], at_ms=320))
+        # The producer cannot submit a SAMPLE-1 READ. A forged request
+        # also fails the consumer's independently enforced receive ACL.
+        rejected = ep_resp.handle(ApplicationRequest(1, b"\x01", 310))
+        self.assertEqual([e.status for e in rejected if isinstance(e, ApplicationEvent)], [6])
+        self.assertFalse(any(isinstance(e, TxSubmit) for e in rejected))
+        forged, = ep_resp._build_req_frames(1, ep_resp._alloc_seq(), b"\x01", ack_req=True)
+        acl_err_evts = ep_init.handle(Receive(link=0, bytes=encode_stream_r(forged), at_ms=320))
         err_wires = _extract_and_settle(ep_init, acl_err_evts, at_ms=321)
         self.assertEqual(len(err_wires), 1)
         err_frame = parse_frame(decode_stream_r(err_wires[0]))
@@ -761,7 +761,7 @@ class TestP21CS10SecurityLifecycle(unittest.TestCase):
             )
             frame = CoreFrame(
                 message_type=7,
-                options=0x85,  # SEQ | ROUTE | EXT
+                options=0x87,  # SEQ | ACK_REQ | ROUTE | EXT
                 sequence=ep_init._alloc_seq(),
                 route=route,
                 extensions=extensions,
@@ -783,7 +783,7 @@ class TestP21CS10SecurityLifecycle(unittest.TestCase):
         self.assertEqual(ep_resp.association.replay_window.h, original_pn)
         self.assertTrue(any(
             isinstance(event, ApplicationEvent)
-            and event.kind == "request_accepted"
+            and event.kind == "data_received"
             and event.payload == b"telemetry_data"
             for event in delivered
         ))
@@ -798,7 +798,7 @@ class TestP21CS10SecurityLifecycle(unittest.TestCase):
         rejected = ep_resp.handle(Receive(link=0, bytes=encode_stream_r(bytes(bad_header)), at_ms=221))
         self.assertEqual(ep_resp.association.failed_aead_count, before + 1)
         self.assertFalse(any(
-            isinstance(event, ApplicationEvent) and event.kind == "request_accepted"
+            isinstance(event, ApplicationEvent) and event.kind == "data_received"
             for event in rejected
         ))
 
@@ -1110,6 +1110,9 @@ class TestP21CS10SecurityLifecycle(unittest.TestCase):
         """A HELLO flood cannot starve an admitted protected ACK behind a full app queue."""
         ep_init, ep_resp = self._setup_pair_nnpsk0()
         self._perform_nnpsk0_handshake(ep_init, ep_resp)
+        # The configured SAMPLE-1 consumer supplies the outbound pressure.
+        # The opaque service can accept requests at either endpoint.
+        ep_init, ep_resp = ep_resp, ep_init
         active_association = ep_resp.association
         self.assertIsNotNone(active_association)
 
@@ -1580,26 +1583,28 @@ class TestP21CS10SecurityLifecycle(unittest.TestCase):
         self.assertIsNone(ep_init.association)
         self.assertIsNotNone(ep_init.pending_association)
 
-        unknown_req = _extract_and_settle(
-            ep_resp,
-            ep_resp.handle(ApplicationRequest(service_id=99, payload=b"unknown", ack_req=True, at_ms=140)),
-            at_ms=141,
-        )[0]
+        unknown_raw, = ep_resp._build_req_frames(
+            service_id=99, seq=ep_resp._alloc_seq(), payload=b"unknown", ack_req=True,
+        )
+        unknown_req = encode_stream_r(unknown_raw)
         self.assertEqual(ep_init.handle(Receive(link=0, bytes=unknown_req, at_ms=150)), ())
         self.assertIsNone(ep_init.association)
         self.assertIsNotNone(ep_init.pending_association)
         self.assertEqual(ep_init.pending_association.status, "candidate")
 
         invalid_candidates = (
+            ep_resp._encrypt_and_encode(
+                CoreFrame(7, sequence=0), plaintext=Sample(epoch=1, index=1, value=5).encode_telemetry()
+            ),
             ep_resp._build_req_frames(service_id=2, seq=900, payload=b"no-ack", ack_req=False)[0],
             ep_resp._build_req_frames(service_id=2, seq=901, payload=b"oversize", ack_req=True)[0],
             ep_resp._encrypt_and_encode(
-                CoreFrame(message_type=5, options=1, sequence=902, payload=b""),
+                CoreFrame(message_type=7, options=1, sequence=902, payload=b""),
                 plaintext=b"\x00" * 15,
             ),
             ep_resp._encrypt_and_encode(
                 CoreFrame(
-                    message_type=5,
+                    message_type=7,
                     options=0x21,
                     sequence=903,
                     payload_descriptor=PayloadDescriptor(flags=0, codec_id=128),
@@ -1758,7 +1763,7 @@ class TestP21CS10SecurityLifecycle(unittest.TestCase):
         retained_sample = ep_init.sample_consumer.cached_sample
 
         critical_sample = CoreFrame(
-            message_type=5,
+            message_type=7,
             options=0x81,
             sequence=6100,
             extensions=(Extension(64, True, False, b"future"),),
@@ -1771,7 +1776,7 @@ class TestP21CS10SecurityLifecycle(unittest.TestCase):
 
         # Unknown noncritical metadata remains opaque and does not block delivery.
         opaque_sample = CoreFrame(
-            message_type=5,
+            message_type=7,
             options=0x81,
             sequence=6101,
             extensions=(Extension(64, False, False, b"future"),),
@@ -1922,7 +1927,7 @@ class TestP21CS10SecurityLifecycle(unittest.TestCase):
                 service_id=2,
                 seq=seq,
                 payload=f"candidate-{seq}".encode(),
-                ack_req=False,
+                ack_req=True,
             )[0]
             wire = encode_stream_r(raw)
             ep_init.handle(Receive(link=0, bytes=wire[:-1], at_ms=start_ms))
@@ -1934,7 +1939,7 @@ class TestP21CS10SecurityLifecycle(unittest.TestCase):
             key = (1, ep_resp.local_node_id, ep_init.association.peer_epoch, seq)
             self.assertEqual(key in ep_init.delivery.accepted_messages, accepted)
             self.assertEqual(
-                any(isinstance(event, ApplicationEvent) and event.kind == "request_accepted"
+                any(isinstance(event, ApplicationEvent) and event.kind == "data_received"
                     for event in delivered),
                 accepted,
             )
@@ -2223,7 +2228,7 @@ class TestP21CS10SecurityLifecycle(unittest.TestCase):
         self.assertIsNotNone(current_sample)
 
         malformed_telem = ep_resp._encrypt_and_encode(
-            CoreFrame(message_type=5, options=1, sequence=5000, payload=b""),
+            CoreFrame(message_type=7, options=1, sequence=5000, payload=b""),
             plaintext=b"\xAA" * 15,
         )
         received = ep_init.handle(Receive(
@@ -2494,7 +2499,7 @@ class TestP21CS10SecurityLifecycle(unittest.TestCase):
         # while the aborted bootstrap item is removed.
         queued_ep, _ = self._setup_pair_nnpsk0()
         filler_events: list[Any] = []
-        filler_frame = encode_frame(CoreFrame(message_type=5, options=0, payload=b"\x00" * 16))
+        filler_frame = encode_frame(CoreFrame(message_type=7, options=0, payload=b"\x00" * 16))
         for _ in range(queued_ep.adapter_slots):
             queued_ep._enqueue_tx(filler_frame, not_after_ms=None, service_id=0, out=filler_events)
         queued_ep._enqueue_tx(filler_frame, not_after_ms=None, service_id=0, out=filler_events)
@@ -2511,7 +2516,7 @@ class TestP21CS10SecurityLifecycle(unittest.TestCase):
 
     def test_queued_bootstrap_tx_expires_on_terminal_without_advance(self) -> None:
         ep, _ = self._setup_pair_nnpsk0()
-        filler_frame = encode_frame(CoreFrame(message_type=5, options=0, payload=b"filler"))
+        filler_frame = encode_frame(CoreFrame(message_type=7, options=0, payload=b"filler"))
         filler_events: list[Any] = []
         for _ in range(ep.adapter_slots):
             ep._enqueue_tx(filler_frame, not_after_ms=None, service_id=0, out=filler_events)

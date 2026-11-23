@@ -370,8 +370,7 @@ class NoneEndpointTests(unittest.TestCase):
             self.assertTrue(all(peer.stream_r_decoder._synced
                                 for peer in peers.values()))
 
-            # Each SAMPLE-1 consumer explicitly synchronizes its epoch with a
-            # STATUS result before it accepts subsequent telemetry.
+            # Check STATUS on both consumer roles before issuing their READs.
             for node_id in (20, 30):
                 peer = peers[node_id]
                 status_events = route_consumer_events(
@@ -426,7 +425,7 @@ class NoneEndpointTests(unittest.TestCase):
             }
             self.assertEqual(set(targeted_publications), {0, 1})
             for metadata in targeted_publications.values():
-                self.assertEqual(metadata[:4], [5, 1, 11, 10])
+                self.assertEqual(metadata[:4], [7, 1, 11, 10])
                 self.assertEqual(metadata[5], 1)
                 self.assertTrue(metadata[7])
             consumer_a = peers[20]

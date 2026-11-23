@@ -56,7 +56,7 @@ static int run_core_paths(void)
     dmp_role_policy policy = { DMP_ROLE_ENDPOINT, 1U, false };
 
     memset(&frame, 0, sizeof frame);
-    frame.fields.type = DMP_TYPE_TELEM;
+    frame.fields.type = DMP_TYPE_DATA;
     frame.payload = (dmp_bytes){ payload, sizeof payload };
     if (dmp_core_encode(&frame, &limits,
                         (dmp_buffer){ encoded, sizeof encoded },
@@ -71,7 +71,7 @@ static int run_core_paths(void)
 
 static int run_stream_paths(void)
 {
-    static const uint8_t core[] = { 0x45U, 0x02U, 0xAAU, 0xBBU };
+    static const uint8_t core[] = { 0x47U, 0x02U, 0xAAU, 0xBBU };
     static const uint8_t r_sync = 0U;
     uint8_t wire_l[32], wire_r[32], storage_l[128], storage_r[134];
     uint8_t r_input[33];

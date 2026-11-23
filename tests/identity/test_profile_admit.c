@@ -1,6 +1,7 @@
 #include "dmp/reassembly.h"
 #include "dmp/reliability.h"
 
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -74,6 +75,40 @@ static void valid_config(dmp_config *config)
     config->return_mtu = 32U;
     config->tx_borrow = true;
     config->synchronous_completion = false;
+}
+
+static int test_config_equal(void)
+{
+    dmp_config left;
+    dmp_config right;
+    unsigned char *bytes = (unsigned char *)&right;
+    size_t i;
+
+    valid_config(&left);
+    memcpy(&right, &left, sizeof right);
+    /* Vary the padding after a nested policy and before the scalar limits. */
+    for (i = offsetof(dmp_data_policy, validate) + sizeof right.data[0].validate;
+         i < sizeof right.data[0]; i++) {
+        bytes[offsetof(dmp_config, data) + i] ^= (unsigned char)0xFFU;
+    }
+    for (i = offsetof(dmp_config, freshness_required_mask) + sizeof right.freshness_required_mask;
+         i < offsetof(dmp_config, freshness_lease_ms); i++) {
+        bytes[i] ^= (unsigned char)0xFFU;
+    }
+    CHECK(dmp_config_equal(&left, &right));
+
+    right.namespace_id ^= 0x01000000U;
+    CHECK(!dmp_config_equal(&left, &right));
+    right.namespace_id = left.namespace_id;
+    right.frame_tx_ms++;
+    CHECK(!dmp_config_equal(&left, &right));
+    right.frame_tx_ms = left.frame_tx_ms;
+    right.record_margin_ms++;
+    CHECK(!dmp_config_equal(&left, &right));
+    right.record_margin_ms = left.record_margin_ms;
+    right.sha256[DMP_PROFILE_SHA256_BYTES - 1U] ^= (uint8_t)1U;
+    CHECK(!dmp_config_equal(&left, &right));
+    return 0;
 }
 
 #define REJECT(setup, status)                                                \
@@ -1121,6 +1156,21 @@ static int expect_u32(const char *name, uint32_t *out)
     return 1;
 }
 
+#define DMP_DATA_CONFIG_FIELDS(field) \
+    field(freshness_lease_ms) \
+    field(freshness_grant_delivery_age_ms) \
+    field(freshness_tokens_per_association) \
+    field(freshness_tokens_per_principal) \
+    field(freshness_grant_requests_per_pair) \
+    field(freshness_token_record_ms) \
+    field(freshness_grant_result_ms) \
+    field(data_local_attempts) \
+    field(data_completions_per_peer) \
+    field(data_local_lifetime_ms) \
+    field(data_completion_ms) \
+    field(data_settle_ms) \
+    field(receipt_repeat_gap_ms)
+
 static int admit_config_stdio(void)
 {
     dmp_config in;
@@ -1197,6 +1247,35 @@ static int admit_config_stdio(void)
         return 2;
     }
     in.origin_ttl = (uint8_t)flag;
+    if (!expect_u32("security_mode", &flag) || flag > 1U) {
+        return 2;
+    }
+    in.security_mode = (dmp_profile_security)flag;
+    if (!expect_u32("frame_tx_ms", &in.frame_tx_ms) ||
+        !expect_u32("freshness_required_mask", &flag) || flag > UINT8_MAX) {
+        return 2;
+    }
+    in.freshness_required_mask = (uint8_t)flag;
+#define READ_DATA_FIELD(field) if (!expect_u32(#field, &in.field)) return 2;
+    DMP_DATA_CONFIG_FIELDS(READ_DATA_FIELD)
+#undef READ_DATA_FIELD
+    for (size_t index = 0U; index < DMP_PROFILE_SERVICE_COUNT; index++) {
+        dmp_data_policy *policy = &in.data[index];
+        char key[48];
+        (void)snprintf(key, sizeof key, "data%zu_max_bytes", index);
+        if (!expect_u32(key, &policy->max_bytes)) return 2;
+        (void)snprintf(key, sizeof key, "data%zu_processing_ms", index);
+        if (!expect_u32(key, &policy->processing_ms)) return 2;
+        (void)snprintf(key, sizeof key, "data%zu_modes", index);
+        if (!expect_u32(key, &flag) || flag > UINT8_MAX) return 2;
+        policy->modes = (uint8_t)flag;
+        (void)snprintf(key, sizeof key, "data%zu_best_effort_fragmentation", index);
+        if (!expect_u32(key, &flag) || flag > 1U) return 2;
+        policy->best_effort_fragmentation = flag != 0U;
+        (void)snprintf(key, sizeof key, "data%zu_validate", index);
+        if (!expect_u32(key, &flag) || flag > 1U) return 2;
+        policy->validate = flag != 0U;
+    }
     in.recovery[0] = (dmp_profile_recovery)recovery0;
     in.recovery[1] = (dmp_profile_recovery)recovery1;
     status = dmp_config_admit(&in, &out);
@@ -1238,12 +1317,26 @@ static int admit_config_stdio(void)
         out.forward_delay_ms, out.return_delay_ms, out.feedback_guard_ms, out.feedback_delay_ms,
         out.max_probes, out.max_status, out.record_margin_ms, out.tx_borrow ? 1U : 0U,
         out.synchronous_completion ? 1U : 0U, out.origin_route, out.origin_ttl);
+    (void)printf("security_mode %u\nframe_tx_ms %u\nfreshness_required_mask %u\n",
+                 (unsigned)out.security_mode, out.frame_tx_ms, (unsigned)out.freshness_required_mask);
+#define PRINT_DATA_FIELD(field) (void)printf(#field " %u\n", out.field);
+    DMP_DATA_CONFIG_FIELDS(PRINT_DATA_FIELD)
+#undef PRINT_DATA_FIELD
+    for (size_t index = 0U; index < DMP_PROFILE_SERVICE_COUNT; index++) {
+        const dmp_data_policy *policy = &out.data[index];
+        (void)printf("data%zu_max_bytes %u\ndata%zu_processing_ms %u\ndata%zu_modes %u\n"
+                     "data%zu_best_effort_fragmentation %u\ndata%zu_validate %u\n",
+                     index, policy->max_bytes, index, policy->processing_ms, index,
+                     (unsigned)policy->modes, index, (unsigned)policy->best_effort_fragmentation,
+                     index, (unsigned)policy->validate);
+    }
     return 0;
 }
 
 static int run_tests(void)
 {
     CHECK(test_arguments_and_copy() == 0);
+    CHECK(test_config_equal() == 0);
     CHECK(header_closed() == 0);
     CHECK(test_budget() == 0);
     return 0;

@@ -162,7 +162,8 @@ dmp_status dmp_identity_context_open(dmp_identity_table *table,
         slot->peer = config->peer;
         slot->not_after = UINT64_MAX;
         slot->generation = generation;
-        slot->next_seq = shared_next;
+        /* FINISH and READY reserve zero in protected traffic epochs. */
+        slot->next_seq = config->security == 0U ? shared_next : 1U;
         slot->retained = 0U;
         slot->security = config->security;
         slot->state = DMP_IDENTITY_SLOT_ACTIVE;
@@ -413,7 +414,10 @@ static dmp_status source_identity(const dmp_frame_view *frame, const dmp_identit
     if (routed && ext->have_origin) {
         return DMP_MALFORMED;
     }
-    if ((frame->fields.options & DMP_OPT_SEQ) == 0U) {
+    if ((frame->fields.options & DMP_OPT_SEQ) == 0U &&
+        (frame->fields.type != DMP_TYPE_DATA ||
+         (frame->fields.options & (DMP_OPT_ACK_REQ | DMP_OPT_FRAG | DMP_OPT_ROUTE |
+                                  DMP_OPT_SECURITY)) != 0U)) {
         return DMP_CONTEXT_REQUIRED;
     }
     if (ext->have_context &&

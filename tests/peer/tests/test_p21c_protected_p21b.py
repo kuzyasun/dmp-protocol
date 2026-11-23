@@ -699,11 +699,9 @@ class TestP21CProtectedP21B(unittest.TestCase):
         ep_init, ep_resp = self._setup_pair_nnpsk0()
         self._perform_nnpsk0_handshake(ep_init, ep_resp)
 
-        request_wires = _extract_and_settle(
-            ep_init,
-            ep_init.handle(ApplicationRequest(service_id=99, payload=b"unsupported", ack_req=True, at_ms=210)),
-            at_ms=211,
-        )
+        request_wires = [encode_stream_r(raw) for raw in ep_init._build_req_frames(
+            service_id=99, seq=ep_init._alloc_seq(), payload=b"unsupported", ack_req=True,
+        )]
         self.assertEqual(len(request_wires), 1)
         first_events = ep_resp.handle(Receive(link=0, bytes=request_wires[0], at_ms=220))
         first_rejections = _extract_and_settle(ep_resp, first_events, at_ms=221)

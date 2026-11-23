@@ -35,6 +35,7 @@ from serial_dmp_common import (
     SerialDeviceSession,
     create_evidence_dir,
     default_serial_factory,
+    service2_frame_count,
     validate_nvs_check,
     validate_resources_event,
     validate_ready_event,
@@ -455,7 +456,7 @@ def validate_dmp_four_events(
             raise DmpTestError(f"S3 SAMPLE-1 response TX failed for peer handle {peer_idx}")
 
     # Validate transfers - mapping every transfer_started and assembly to correct peer
-    expected_fragments = (bytes_per_peer + CHUNK_BYTES - 1) // CHUNK_BYTES
+    expected_fragments = service2_frame_count("multi-peer", bytes_per_peer, CHUNK_BYTES)
 
     # Validate S3 transfer_started events mapped to each peer
     for i in range(peer_count):

@@ -375,9 +375,6 @@ static int run(void)
     uint8_t assembly_metadata[DMP_REASSEMBLY_METADATA_BYTES];
     uint8_t fragment_message[RADIO_MESSAGE];
     uint8_t fragment_frame[RADIO_MTU];
-    uint8_t telemetry_payload[RADIO_MESSAGE];
-    uint8_t telemetry_next[RADIO_MESSAGE];
-    uint8_t telemetry_frame[RADIO_MTU];
     uint8_t stream_tx[1024];
     uint8_t stream_rx[1024];
     harness_adapter *endpoint_adapter;
@@ -617,12 +614,12 @@ static int run(void)
     storage.fragment_message_capacity = sizeof fragment_message;
     storage.fragment_frame = fragment_frame;
     storage.fragment_frame_capacity = sizeof fragment_frame;
-    storage.telemetry_payload = telemetry_payload;
-    storage.telemetry_payload_capacity = sizeof telemetry_payload;
-    storage.telemetry_next = telemetry_next;
-    storage.telemetry_next_capacity = sizeof telemetry_next;
-    storage.telemetry_frame = telemetry_frame;
-    storage.telemetry_frame_capacity = sizeof telemetry_frame;
+
+
+
+
+
+
     storage.stream_tx = stream_tx;
     storage.stream_tx_capacity = sizeof stream_tx;
     storage.stream_rx = stream_rx;

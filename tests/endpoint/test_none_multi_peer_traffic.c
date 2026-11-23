@@ -30,6 +30,8 @@ enum {
 typedef struct {
     dmp_endpoint endpoint;
     dmp_endpoint_peer_state peers[MAX_PEERS];
+    dmp_endpoint_grant grants[2U * (MAX_PEERS + 1U)];
+    dmp_reassembly_completion completed_data[MAX_PEERS];
     dmp_identity_slot identities[MAX_PEERS * 2];
     dmp_reliability_sender_slot senders[SENDER_SLOTS];
     uint8_t sender_payload[SENDER_SLOTS * MESSAGE_BYTES];
@@ -48,9 +50,6 @@ typedef struct {
     uint8_t assembly_metadata[MAX_PEERS * DMP_MAX_HEADER_BYTES];
     uint8_t fragment_message[MAX_PEERS * MESSAGE_BYTES];
     uint8_t fragment_frame[ENCODED_MTU];
-    uint8_t telemetry_payload[MAX_PEERS * MESSAGE_BYTES];
-    uint8_t telemetry_next[MAX_PEERS * MESSAGE_BYTES];
-    uint8_t telemetry_frame[ENCODED_MTU];
     dmp_admitted_profile profile;
     dmp_transport transport;
 } fixture;
@@ -85,7 +84,7 @@ static dmp_status discard_submit(void *user, const dmp_tx_submission *submission
     }
     if (dmp_core_parse(submission->frame, &limits, &decoded).status != DMP_OK ||
         decoded.fields.integrity != 1U ||
-        (decoded.fields.type != DMP_TYPE_REQ && decoded.fields.type != DMP_TYPE_TELEM)) {
+        (decoded.fields.type != DMP_TYPE_REQ && decoded.fields.type != DMP_TYPE_DATA)) {
         return DMP_INVALID_ARGUMENT;
     }
     tx_attempts[submission->peer.slot]++;
@@ -118,7 +117,7 @@ static dmp_status hold_submit(void *user, const dmp_tx_submission *submission)
 static void discard_notice(void *user, const dmp_endpoint_notice *notice)
 {
     (void)user;
-    if (notice != NULL && notice->event == DMP_ENDPOINT_TELEMETRY &&
+    if (notice != NULL && (notice->event == DMP_ENDPOINT_DATA && notice->service_id == 1U) &&
         notice->peer.slot < MAX_PEERS) {
         rx_telemetry[notice->peer.slot]++;
     }
@@ -133,6 +132,17 @@ static void make_profile(dmp_config *profile, uint32_t peers)
     profile->default_service = 1U;
     profile->service_id[0] = 1U;
     profile->service_id[1] = 2U;
+    profile->data[0] = (dmp_data_policy){.max_bytes = 16U,
+                                         .modes = DMP_DATA_BEST_EFFORT};
+    profile->data[1] = (dmp_data_policy){.max_bytes = MESSAGE_BYTES,
+                                         .modes = DMP_DATA_ACKNOWLEDGED};
+    profile->data_local_attempts = 2U;
+    profile->data_local_lifetime_ms = 1088U;
+    profile->data_settle_ms = 90U;
+    profile->data[1].modes |= DMP_DATA_BEST_EFFORT;
+    profile->data[1].best_effort_fragmentation = true;
+    profile->data_completions_per_peer = 1U;
+    profile->data_completion_ms = 1113U;
     profile->recovery[0] = DMP_PROFILE_RECOVERY_RETRY_ALL;
     profile->recovery[1] = DMP_PROFILE_RECOVERY_RETRY_ALL;
     profile->security_mode = DMP_PROFILE_SECURITY_NONE;
@@ -217,6 +227,17 @@ static int boot_with_transport(fixture *f, uint32_t peers, dmp_tx_submission *he
     storage.context = initial;
     storage.transport = &f->transport;
     storage.notice = discard_notice;
+    for (uint32_t i = 0U; i <= peers; i++) {
+        uint32_t principal = i == 0U ? 10U : (i == 1U ? 20U : 99U + i);
+        f->grants[2U * i] = (dmp_endpoint_grant){principal, 1U,
+            DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_DATA | DMP_ENDPOINT_PERMIT_RESULT};
+        f->grants[2U * i + 1U] = (dmp_endpoint_grant){principal, 2U,
+            DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_DATA | DMP_ENDPOINT_PERMIT_RESULT};
+    }
+    storage.maximum_grants = f->grants;
+    storage.maximum_grant_count = 2U * (peers + 1U);
+    storage.data_completions = f->completed_data;
+    storage.data_completion_capacity = peers;
     storage.senders = f->senders;
     storage.sender_capacity = SENDER_SLOTS;
     storage.sender_payload = f->sender_payload;
@@ -251,12 +272,12 @@ static int boot_with_transport(fixture *f, uint32_t peers, dmp_tx_submission *he
     storage.fragment_message_capacity = sizeof f->fragment_message;
     storage.fragment_frame = f->fragment_frame;
     storage.fragment_frame_capacity = sizeof f->fragment_frame;
-    storage.telemetry_payload = f->telemetry_payload;
-    storage.telemetry_payload_capacity = sizeof f->telemetry_payload;
-    storage.telemetry_next = f->telemetry_next;
-    storage.telemetry_next_capacity = sizeof f->telemetry_next;
-    storage.telemetry_frame = f->telemetry_frame;
-    storage.telemetry_frame_capacity = sizeof f->telemetry_frame;
+
+
+
+
+
+
     CHECK(dmp_endpoint_init(&f->endpoint, &storage, 100U) == DMP_OK);
     return 0;
 }
@@ -299,7 +320,7 @@ static int test_capacity(uint32_t peers)
         CHECK(f.endpoint.peers[0].handle.generation == admitted[0].generation);
         CHECK(f.endpoint.peer_count == peers);
 
-        CHECK(dmp_endpoint_submit_data_to(&f.endpoint, admitted[0], 2U,
+        CHECK(dmp_endpoint_submit_data_to(&f.endpoint, admitted[0], 2U, true,
                                           (dmp_bytes){&body, 1U},
                                           (dmp_bytes){NULL, 0U}, 210U, &work) == DMP_OK);
         for (i = 0U; i < SENDER_SLOTS; i++) {
@@ -388,7 +409,7 @@ static int report_layout(uint32_t peers)
                   sizeof(f.correlations) + sizeof(f.history_metadata) +
                   sizeof(f.correlation_metadata) + sizeof(f.adapters) +
                   sizeof(f.frames) + sizeof(f.receive_payload) +
-                  sizeof(f.fragment_frame) + sizeof(f.telemetry_frame);
+                  sizeof(f.fragment_frame) + sizeof(f.fragment_frame);
     per_peer_bytes = sizeof(dmp_endpoint_peer_state) +
                      2U * sizeof(dmp_identity_slot) +
                      sizeof(dmp_reassembly_slot) +
@@ -454,9 +475,9 @@ static int test_multi_peer_traffic(void)
     }
     CHECK(live_senders == 2U);
     for (i = 0U; i < 5U; i++) {
-        CHECK(dmp_endpoint_submit_telem_to(&f.endpoint, peers[i], 1U,
-                                           (dmp_bytes){&payload, 1U},
-                                           207U + i) == DMP_OK);
+        CHECK(dmp_endpoint_submit_data_to(&f.endpoint, peers[i], 1U, false,
+                                           (dmp_bytes){&payload, 1U}, (dmp_bytes){0},
+                                           207U + i, &(dmp_reliability_handle){0}) == DMP_OK);
     }
     for (i = 0U; i < 5U; i++) {
         uint32_t origin = i == 0U ? 20U : 100U + i;
@@ -475,7 +496,7 @@ static int test_multi_peer_traffic(void)
         extensions[cursor++] = 1U;
         extensions[cursor++] = (uint8_t)origin;
         (void)memset(&spec, 0, sizeof spec);
-        spec.fields.type = DMP_TYPE_TELEM;
+        spec.fields.type = DMP_TYPE_DATA;
         spec.fields.options = DMP_OPT_SEQ | DMP_OPT_INTEGRITY | DMP_OPT_EXT;
         spec.fields.seq = i + 1U;
         spec.fields.integrity = 1U;
@@ -518,6 +539,7 @@ static int test_borrowed_fragment_probes(void)
     dmp_identity_context_config context = context_for(101U);
     dmp_peer_handle first;
     dmp_peer_handle second;
+    dmp_peer_handle third;
     dmp_reliability_handle data;
     dmp_tx_submission held = {0};
     const dmp_bytes empty = {NULL, 0U};
@@ -526,21 +548,31 @@ static int test_borrowed_fragment_probes(void)
     uint32_t next;
     size_t length;
 
+    /* DATA probes headers before copying, so an idle encoding buffer can be
+     * read into separate logical storage by either mode. */
+    CHECK(boot(&f, 5U) == 0);
+    first = f.peers[0].handle;
+    f.fragment_frame[0] = 0xA7U;
+    CHECK(dmp_endpoint_submit_data_to(&f.endpoint, first, 2U, true,
+                                      (dmp_bytes){f.fragment_frame, 1U}, empty,
+                                      102U, &data) == DMP_OK);
+    CHECK(data.slot < SENDER_SLOTS);
+    CHECK(f.sender_payload[data.slot * MESSAGE_BYTES] == 0xA7U);
+    f.fragment_frame[0] = 0x5EU;
+    CHECK(dmp_endpoint_submit_data_to(&f.endpoint, first, 2U, false,
+                                      (dmp_bytes){f.fragment_frame, 1U}, empty,
+                                      102U, &(dmp_reliability_handle){0}) == DMP_OK);
+    CHECK(f.sender_payload[data.slot * MESSAGE_BYTES] == 0xA7U);
+    CHECK(f.fragment_message[0] == 0x5EU);
+
     CHECK(boot_with_transport(&f, 5U, &held) == 0);
     first = f.peers[0].handle;
     CHECK(dmp_endpoint_add_peer(&f.endpoint, &context, 101U, &second) == DMP_OK);
-    /* Keep the NONE overlap status when the frame storage is idle. */
-    next = f.endpoint.identity.none_next_seq;
-    CHECK(dmp_endpoint_submit_data_to(&f.endpoint, second, 2U,
-                                      (dmp_bytes){f.fragment_frame, 1U}, empty,
-                                      102U, &data) == DMP_INVALID_ARGUMENT);
-    CHECK(dmp_endpoint_submit_fragmented_to(&f.endpoint, second, 2U,
-                                             (dmp_bytes){f.fragment_frame, sizeof f.fragment_frame},
-                                             102U) == DMP_INVALID_ARGUMENT);
-    CHECK(f.endpoint.identity.none_next_seq == next);
+    context = context_for(102U);
+    CHECK(dmp_endpoint_add_peer(&f.endpoint, &context, 101U, &third) == DMP_OK);
     memset(payload, 0x51, sizeof payload);
-    CHECK(dmp_endpoint_submit_fragmented_to(&f.endpoint, first, 2U,
-                                             (dmp_bytes){payload, sizeof payload}, 102U) == DMP_OK);
+    CHECK(dmp_endpoint_submit_data_to(&f.endpoint, first, 2U, false,
+                                             (dmp_bytes){payload, sizeof payload}, (dmp_bytes){0}, 102U, &(dmp_reliability_handle){0}) == DMP_OK);
     CHECK(dmp_endpoint_poll(&f.endpoint, 102U) == DMP_OK);
     CHECK(held.complete != NULL && held.frame.data == f.fragment_frame);
     CHECK(held.peer.slot == first.slot && held.peer.generation == first.generation);
@@ -549,21 +581,31 @@ static int test_borrowed_fragment_probes(void)
     memcpy(saved, held.frame.data, length);
 
     next = f.endpoint.identity.none_next_seq;
-    CHECK(dmp_endpoint_submit_fragmented_to(&f.endpoint, second, 2U,
-                                             (dmp_bytes){payload, 1U}, 103U) == DMP_INVALID_ARGUMENT);
-    CHECK(f.endpoint.identity.none_next_seq == next);
-    CHECK(memcmp(saved, held.frame.data, length) == 0);
-    CHECK(dmp_endpoint_submit_fragmented_to(&f.endpoint, second, 2U,
-                                             (dmp_bytes){payload, sizeof payload}, 103U) == DMP_OK);
+    CHECK(dmp_endpoint_submit_data_to(&f.endpoint, second, 2U, false,
+                                      (dmp_bytes){payload, 1U}, empty, 103U,
+                                      &(dmp_reliability_handle){0}) == DMP_OK);
+    CHECK(f.peers[second.slot].data.count == 1U);
     CHECK(f.endpoint.identity.none_next_seq == next + 1U);
     CHECK(memcmp(saved, held.frame.data, length) == 0);
-    CHECK(dmp_endpoint_submit_data_to(&f.endpoint, second, 2U, (dmp_bytes){payload, 1U}, empty,
+    CHECK(dmp_endpoint_submit_data_to(&f.endpoint, second, 2U, false,
+                                      (dmp_bytes){payload, sizeof payload}, empty, 103U,
+                                      &(dmp_reliability_handle){0}) == DMP_BUSY);
+    CHECK(f.endpoint.identity.none_next_seq == next + 1U);
+    CHECK(memcmp(saved, held.frame.data, length) == 0);
+    CHECK(dmp_endpoint_submit_data_to(&f.endpoint, third, 2U, false,
+                                      (dmp_bytes){payload, sizeof payload}, empty, 103U,
+                                      &(dmp_reliability_handle){0}) == DMP_OK);
+    CHECK(f.peers[third.slot].data.count > 1U);
+    CHECK(f.endpoint.identity.none_next_seq == next + 2U);
+    CHECK(dmp_endpoint_submit_data_to(&f.endpoint, second, 2U, true, (dmp_bytes){payload, 1U}, empty,
                                       103U, &data) == DMP_OK);
+    CHECK(f.endpoint.identity.none_next_seq == next + 3U);
     CHECK(memcmp(saved, held.frame.data, length) == 0);
 
     held.complete(held.owner, held.token, DMP_TX_TRANSMITTED, 104U);
-    CHECK(f.peers[first.slot].frag_index == 1U);
-    CHECK(f.peers[second.slot].frag_index == 0U && f.peers[second.slot].frag_live != 0U);
+    CHECK(f.peers[first.slot].data.index == 1U);
+    CHECK(f.peers[second.slot].data.index == 0U && f.peers[second.slot].data.live != 0U);
+    CHECK(f.peers[third.slot].data.index == 0U && f.peers[third.slot].data.live != 0U);
     return 0;
 }
 

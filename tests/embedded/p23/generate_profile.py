@@ -5,14 +5,13 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "identity"))
-from parity_drive import typed_fields, validator  # noqa: E402
+from parity_drive import SERVICE_POLICY_FIELDS, c_grants, typed_fields, validator  # noqa: E402
 
 
 def generate(manifest: Path) -> str:
     raw = manifest.read_bytes()
     digest = json.loads(manifest.with_name("digests.json").read_bytes())["manifests"][manifest.name]
-    validator.validate_bytes(raw, digest)
-    document = json.loads(raw)
+    document, _ = validator.validate_manifest_bytes(raw, digest)
     fields = typed_fields(raw, document)
     binding = document["binding"]
     security = document["security"]
@@ -28,14 +27,6 @@ def generate(manifest: Path) -> str:
             or tuple(fields[k] for k in ("namespace_id", "node_id0", "node_id1", "service_id0", "service_id1"))
             != (1, 10, 20, 1, 2)):
         raise ValueError(f"{manifest.name} is incompatible with the P23 responder fixture")
-
-    fields["frame_tx_ms"] = binding["frame_tx_ms"]
-    fields["freshness_required_mask"] = sum(
-        1 << index for index, service in enumerate(document["services"]) if service["freshness"]
-    )
-    for key in ("lease_ms", "grant_delivery_age_ms", "tokens_per_association", "tokens_per_principal",
-                "grant_requests_per_pair", "token_record_ms", "grant_result_ms"):
-        fields[f"freshness_{key}"] = document["freshness"][key]
 
     budget = {
         "max_pending": "pending_per_pair", "max_scratch": "crypto_slots",
@@ -62,21 +53,18 @@ def generate(manifest: Path) -> str:
     lines.extend(f"#define P23_TARGET_{key.upper()} {fields[key]}U" for key in capacities)
     lines.extend(["", "static const dmp_config p23_target_config = {",
                   "    .sha256 = {" + ", ".join(f"0x{b:02x}U" for b in bytes.fromhex(fields.pop("sha256"))) + "},",
-                  "    .security_mode = DMP_PROFILE_SECURITY_SEC1,"])
+                  "    .data = {"])
+    for index in range(2):
+        policy = ", ".join(f".{key} = {fields.pop(f'data{index}_{key}')}U"
+                           for key in SERVICE_POLICY_FIELDS)
+        lines.append(f"        {{ {policy} }},")
+    lines.append("    },")
     for key in ("node_id", "service_id", "recovery"):
         lines.append(f"    .{key} = {{{fields.pop(key + '0')}U, {fields.pop(key + '1')}U}},")
     lines.extend(f"    .{key} = {value}U," for key, value in fields.items())
     lines.extend(["};", "", "static const dmp_hs_budget p23_target_budget = {"])
     lines.extend(f"    .{key} = {security[field]}U," for key, field in budget.items())
-    lines.extend(["};", "", "static const dmp_endpoint_grant p23_target_grants[] = {"])
-    permits = {"produce": "TELEM", "result": "RESULT", "read": "REQ", "status": "REQ", "data": "REQ"}
-    for service in document["services"]:
-        for grant in service["acl"]:
-            mask = " | ".join(f"DMP_ENDPOINT_PERMIT_{key}" for key in sorted({permits[a] for a in grant["actions"]}))
-            lines.append(f"    {{ .principal = {grant['node']}U, .service_id = {service['id']}U, .permit = {mask} }},")
-    for node in document["freshness"]["grant_nodes"]:
-        lines.append(f"    {{ .principal = {node}U, .service_id = 0U, .permit = DMP_ENDPOINT_PERMIT_CONTROL }},")
-    lines.append("};")
+    lines.extend(["};", "", *c_grants(document, "p23_target_grants")])
     return "\n".join(lines) + "\n"
 
 

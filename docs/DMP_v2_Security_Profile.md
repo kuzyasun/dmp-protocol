@@ -1,12 +1,12 @@
 # DMP v2 security profile SEC-1
 
-**Status:** normative implementation draft accompanying DMP document revision 11\
-**Profile revision:** 5\
-**Date:** 2026-09-26
+**Status:** normative annex accompanying DMP document revision 12\
+**Profile revision:** 6\
+**Date:** 2026-11-20
 
 This annex is part of the [DMP specification](DMP_v2_Device_Messaging_Protocol_Specification.md). MUST, MUST NOT, SHOULD and MAY have the same meanings. SEC-1 specifies pairwise, end-to-end authenticated encryption, including bootstrap and lifecycle. It is optional to implement; once a service requires SEC-1, plaintext fallback is forbidden. This is a complete draft contract for the stated scope, not a claim of independent cryptographic audit or production implementation interoperability.
 
-Profile revision 5 uses main document revision 11 and BOOT_VERSION=2. It replaces mandatory preserve-state receive with the abort-first rules in S3.1 and permits a reviewed controlled Noise core. Bootstrap layouts, standard Noise algorithms, protected framing, credentials and the hard failed-AEAD ceiling are unchanged. Failure semantics are not compatible merely because byte layouts match: exact agreed manifests MUST identify this revision; an old digest MUST NOT be reinterpreted under the new policy. No automatic policy fallback exists. SELECTIVE-32 remains optional. The informative [design tradeoffs guide](DMP_v2_Design_Tradeoffs.md) explains the design choices.
+Profile revision 6 uses main document revision 12 and BOOT_VERSION=2. Use the exact admitted manifest in bootstrap. Bootstrap layouts, standard Noise algorithms, abort-first receive, protected framing, credentials and the hard failed-AEAD ceiling remain in force. SELECTIVE-32 remains optional. The informative [design tradeoffs guide](DMP_v2_Design_Tradeoffs.md) explains the design choices.
 
 ## S1. Scope, threat model and alternatives
 
@@ -184,6 +184,8 @@ The initiator retries FINISH under a bounded confirmation timer until READY. For
 
 The initiator becomes active on READY; a valid authorized application packet from the responder while waiting for READY can also prove readiness and is accepted normally. The responder becomes active after authorized FINISH and may send application traffic only after sending READY. Reordering can therefore recover readiness without accepting unauthenticated traffic. Other application traffic received before the local authorization/confirmation conditions are met is dropped. A candidate peer key must not become trusted merely because it can produce an AEAD tag before the required pin/out-of-band check.
 
+Bind a candidate association only with the admitted manifest digest and derive its immutable effective profile and maximum grants from the same manifest. Reserve protected own SEQ zero for FINISH/READY in their respective directions. Before treating a candidate application record as implicit READY, check its authentication, own SEQ, supported local TYPE, source/service/action, permitted mode, correlation where required, and applicable frame preflight using the bound policy and its current effective grants. If S7 is required, apply its non-mutating token eligibility check. Reject a candidate with missing or ineligible FRESHNESS or an ACK with no matching live exchange. A reserved TYPE, an unauthorized record or a structurally ineligible record cannot prove readiness. Complete application validation and the final admission check still apply before dispatch or an acceptance receipt.
+
 ## S5. Protected packet encoding
 
 SECURITY=1 selects the following descriptor after PAYLOAD_DESC and before EXTENSIONS:
@@ -250,6 +252,8 @@ SELECTIVE-32 deployments additionally follow the [recovery annex](DMP_v2_Selecti
 
 After AEAD verification, check the peer's service/type authorization, schema and required freshness before accepting a new logical message or issuing a success ACK. An accepted duplicate may obtain its receipt/result without passing a now-expired freshness lease again; it MUST NOT execute again. Verify its identity, authenticated association/principal and retained logical metadata under main §7 first. Do not revalidate or dispatch the duplicate payload as a new command, and do not require retention of historical payload solely to regenerate receipts. A repeated receipt confirms only the original accepted identity. If acceptance state is gone, do not infer previous acceptance from a replay-window bit. Incomplete assemblies still reject conflicting duplicate plaintext slices.
 
+Apply source grants in both directions: check the local principal before outgoing submission, and the authenticated origin principal before receive-side admission. The DATA publication action is separate from the REQ action. ACK_REQ selects a service-admitted mode for DATA and adds no permission. Result authorization and receipt correlation retain their independent checks. Runtime grants, including updates after a successful bind, MUST be subsets of the bound role-specific maximum for each principal, service and action. Apply revocation and drain rules to narrowing. Confirming a digest does not authorize adding a grant absent from that manifest.
+
 SEC-1 authenticates a sender, not a command's age. The security control service below supplies a receiver-timed, single-message freshness lease without synchronized clocks. A service that requires freshness MUST reject a new command without a valid token. Services that tolerate delay may omit it. The manifest specifies which services require tokens and a maximum lifetime; there is no implicit 'all encrypted commands are fresh' rule.
 
 ### S7.1 Built-in freshness control service
@@ -257,6 +261,8 @@ SEC-1 authenticates a sender, not a command's age. The security control service 
 The freshness service is an optional component of SEC-1. An endpoint with no service requiring leases may omit the token table and reliable control exchange, while still conforming to basic SEC-1. Its manifest MUST declare freshness support and which application services require it; a service requiring leases cannot be enabled without this component. Unsupported freshness requests are rejected before acceptance under the ordinary error policy, never downgraded to unfresh commands.
 
 SERVICE_ID=0 remains reserved for SEC-1 control, even when the component is omitted, and must be explicit on its REQ/RSP, correlated ERR and receipt ACK. Application services use IDs >=1 when SEC-1 is enabled. This service requires SECURITY, the active association and the single reliable request/result behavior of main §8.1; its payload codec is the fixed encoding below, so PAYLOAD_DESC is forbidden. It is accessible only to an authenticated principal authorized to request freshness leases. It cannot authorize additional application services. All control replies use compact same-association REPLY_TO. The generic ACK still has empty plaintext; a control ERR uses the normal STATUS field and empty diagnostic payload.
+
+Lease request eligibility requires the service-0 control action and at least one currently permitted operation on an enabled S7-required service: a permitted reliable REQ or acknowledged DATA with DATA publication permission. A DATA-only principal can qualify. Use this same predicate for the early control authorization check and grant creation. An issued grant gives no service or message permission of its own; binding still requires authorization for the actual service/action and fixes the token to that service and full message key.
 
 ```text
 REQ payload: 10 | requested_lifetime_ms:u32LE
@@ -269,7 +275,7 @@ Grant results follow the ordinary retention rules of main §8.1. While the origi
 
 Freshness control messages MUST NOT carry FRESHNESS themselves: requesting a lease requires authentication/authorization but no previous lease. This prevents a circular freshness requirement. Grant and token-table admission are bounded before accepting the control REQ.
 
-FRESHNESS extension ID=6, C=1/U=0, EXT_LEN=16 carries that token on the protected command. It is invalid without SECURITY and is repeated identically on all fragments. At the first valid command frame, atomically bind an unused token to that command's full message identity and service; another identity cannot claim it. Binding does not extend expiry. Check expiry on new slices and at final admission immediately before application dispatch. Consume the token on acceptance or terminal rejection; an incomplete/expired assembly cannot recycle the token. An accepted duplicate follows the retained receipt rules. The receiving endpoint is the time authority; a slow route can legitimately make a freshly transmitted token-bearing command expire.
+FRESHNESS extension ID=6, C=1/U=0, EXT_LEN=16 carries that token on the protected command. It is invalid without SECURITY and is repeated identically on all fragments. Newly admitted DATA on a service requiring S7 MUST set ACK_REQ. Before binding an unused token for new DATA, check authorization, permitted ACK mode, complete advertised geometry, resource admission for the first slice and the retained-key conflicts from main §5. For fragmented DATA, bind to the full message identity and service atomically with accepting its first slice. For one-frame DATA, bind and consume atomically with final acceptance after schema validation and reservation of reliable acceptance history. Schema or history refusal of a new one-frame record leaves the token unbound. Binding does not extend expiry. Check expiry on new slices and again after schema validation at final admission, before application dispatch. Consume an already bound token on acceptance or terminal rejection; an incomplete/expired assembly cannot recycle it. An accepted duplicate follows the bounded retained receipt rules, including after token expiry, independently of replay marking for that new packet. The receiving endpoint is the time authority.
 
 Token state is bounded per association/principal and disappears when its association is destroyed. Unexpired bound records and required acceptance records must not be silently evicted. Tokens do not survive rotation, do not create durable operation identity, and do not guarantee when an accepted operation finishes; execution deadlines/interlocks remain application semantics. A valid token copied by a forwarding attacker is unusable for a new command without the traffic key. There is no separate timestamp/deadline wire extension in SEC-1.
 

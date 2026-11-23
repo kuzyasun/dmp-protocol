@@ -428,15 +428,15 @@ class P21BRepairTests(unittest.TestCase):
         self.assertEqual(len(producer.active_submissions), producer.adapter_slots)
         initial_tx_queue_len = len(producer.tx_queue)  # 1 fragment from request 801
 
-        # Publish initial sample under backpressure -> queued in tx_queue
+        # Publish initial sample under backpressure -> retained as application state
         producer.handle(PublishSample(100, 12))
-        self.assertEqual(len(producer.tx_queue), initial_tx_queue_len + 1)
-        self.assertTrue(any(item.get("is_sample_telemetry") for item in producer.tx_queue))
+        self.assertEqual(len(producer.tx_queue), initial_tx_queue_len)
+        self.assertIsNotNone(producer._pending_sample)
 
         # Publish 50 more samples: replaces unsent sample in-place, bounded queue, no exception
         for v in range(101, 151):
             producer.handle(PublishSample(v, 13))
-        self.assertEqual(len(producer.tx_queue), initial_tx_queue_len + 1)
+        self.assertEqual(len(producer.tx_queue), initial_tx_queue_len)
         self.assertEqual(producer.sample_coalesced_count, 50)
         self.assertEqual(producer.counters["coalesced_samples"], 50)
 
@@ -464,18 +464,17 @@ class P21BRepairTests(unittest.TestCase):
         # Direction 1: Fragmented DATA accepted -> same-identity unfragmented DATA rejected without ACK
         responder = endpoint(20)
         settle_all(responder, 5)
-        f0 = service2_frame(7, 500, b"abcde", ack=True, fragment=Fragment(0, 5, 10))
-        f1 = service2_frame(7, 500, b"fghij", ack=True, fragment=Fragment(1, 5, 10))
-        responder.handle(Receive(0, encode_stream_r(f0), 10))
-        out1 = responder.handle(Receive(0, encode_stream_r(f1), 11))
+        for index in range(4):
+            frame = service2_frame(7, 500, b"a" * 64, ack=True, fragment=Fragment(index, 64, 256))
+            out1 = responder.handle(Receive(0, encode_stream_r(frame), 10 + index))
         self.assertTrue(any(isinstance(e, TxSubmit) for e in out1))  # Acceptance ACK emitted
-        self.assertTrue(any(type(e).__name__ == "ApplicationEvent" and e.kind == "request_accepted" for e in out1))
+        self.assertTrue(any(type(e).__name__ == "ApplicationEvent" and e.kind == "data_received" for e in out1))
         key = (1, 10, 7, 500)
         self.assertIn(key, responder.delivery.accepted_messages)
         rec = responder.delivery.accepted_messages[key]
         self.assertTrue(rec.immutable_metadata[0])  # is_fragmented
-        self.assertEqual(rec.immutable_metadata[1], (5, 10))  # geometry
-        settle_all(responder, 12)
+        self.assertEqual(rec.immutable_metadata[1], (64, 256))  # geometry
+        settle_all(responder, 14)
 
         # Same-identity unfragmented DATA with same payload is dropped without ACK replay or dispatch
         unfrag = service2_frame(7, 500, b"abcdefghij", ack=True)
@@ -495,11 +494,11 @@ class P21BRepairTests(unittest.TestCase):
         settle_all(responder, 21)
 
         # Fragment arrives for unfragmented identity: dropped before starting assembly
-        frag2_0 = service2_frame(7, 501, b"12345", ack=True, fragment=Fragment(0, 5, 10))
+        frag2_0 = service2_frame(7, 501, b"a" * 64, ack=True, fragment=Fragment(0, 64, 256))
         out_frag = responder.handle(Receive(0, encode_stream_r(frag2_0), 25))
         self.assertFalse(any(isinstance(e, TxSubmit) for e in out_frag))
         self.assertNotIn(key2, responder.reassembly.active)  # No unnecessary assembly created!
-        frag2_1 = service2_frame(7, 501, b"67890", ack=True, fragment=Fragment(1, 5, 10))
+        frag2_1 = service2_frame(7, 501, b"a" * 64, ack=True, fragment=Fragment(1, 64, 256))
         out_frag1 = responder.handle(Receive(0, encode_stream_r(frag2_1), 26))
         self.assertFalse(any(isinstance(e, TxSubmit) for e in out_frag1))
         self.assertNotIn(key2, responder.reassembly.active)
@@ -586,7 +585,7 @@ class P21BRepairTests(unittest.TestCase):
         self.assertFalse(any(isinstance(e, TxSubmit) for e in out_frag))
         self.assertNotIn(key2, responder.reassembly.active)
 
-    def test_sample_coalescing_and_full_queue_drop_local_reporting(self):
+    def test_sample_coalescing_preserves_committed_state_under_full_queue(self):
         producer = endpoint(10)
         settle_all(producer, 5)
         # Fill adapter slots using 4-fragment request
@@ -597,7 +596,7 @@ class P21BRepairTests(unittest.TestCase):
 
         # Initial sample under backpressure queued
         producer.handle(PublishSample(1, 12))
-        self.assertTrue(any(item.get("is_sample_telemetry") for item in producer.tx_queue))
+        self.assertIsNotNone(producer._pending_sample)
         self.assertEqual(producer.sample_coalesced_count, 0)
         self.assertEqual(producer.sample_dropped_count, 0)
 
@@ -620,25 +619,20 @@ class P21BRepairTests(unittest.TestCase):
         producer.tx_queue.append({"wire_bytes": b"non_sample_2", "not_after_ms": None, "service_id": 2, "exchange_id": None})
         self.assertEqual(len(producer.tx_queue), producer.max_queued_frames)
 
-        # Publish sample when queue is full without unsent sample: drops locally with diagnostic
-        drop_out = producer.handle(PublishSample(3, 14))
-        self.assertEqual(len(producer.tx_queue), producer.max_queued_frames)  # bounded queue use
-        self.assertEqual(producer.sample_dropped_count, 1)
-        self.assertEqual(producer.counters["dropped_samples"], 1)
-        self.assertTrue(any(
-            isinstance(e, ApplicationEvent)
-            and e.kind == "diagnostic"
-            and e.service_id == 1
-            and e.payload == b"sample_dropped"
-            for e in drop_out
-        ))
+        # The application keeps its current revision even when the transport queue is full.
+        producer.handle(PublishSample(3, 14))
+        self.assertEqual(len(producer.tx_queue), producer.max_queued_frames)
+        self.assertEqual(producer._pending_sample.value, 3)
+        self.assertEqual(producer.sample_producer.current_sample.value, 3)
+        self.assertEqual(producer.sample_dropped_count, 0)
+
     def test_unfragmented_frame_cannot_reopen_expired_assembly_tombstone(self):
         receiver = endpoint(20)
         settle_all(receiver, 5)
         key = (1, 10, 7, 500)
 
         # 1. Receiver node 20 accepts first DATA fragment identity (1, 10, 7, 500) at t=10
-        frag0 = service2_frame(7, 500, b"abcde", ack=True, fragment=Fragment(0, 5, 10))
+        frag0 = service2_frame(7, 500, b"a" * 64, ack=True, fragment=Fragment(0, 64, 256))
         receiver.handle(Receive(0, encode_stream_r(frag0), 10))
         self.assertIn(key, receiver.reassembly.active)
         self.assertNotIn(key, receiver.reassembly.tombstones)
@@ -667,7 +661,7 @@ class P21BRepairTests(unittest.TestCase):
         unfrag_other = service2_frame(7, 501, b"unrelated", ack=True)
         out_other = receiver.handle(Receive(0, encode_stream_r(unfrag_other), expiry_ms + 2))
         self.assertTrue(any(isinstance(e, TxSubmit) for e in out_other))
-        self.assertTrue(any(isinstance(e, ApplicationEvent) and e.kind == "request_accepted" for e in out_other))
+        self.assertTrue(any(isinstance(e, ApplicationEvent) and e.kind == "data_received" for e in out_other))
         self.assertIn((1, 10, 7, 501), receiver.delivery.accepted_messages)
 
         # 5. REQ identity: fragmented REQ expires into tombstone; unfragmented REQ cannot reopen

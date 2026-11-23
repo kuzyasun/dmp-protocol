@@ -16,6 +16,14 @@ static void store_u64_le(uint8_t *out, uint64_t value)
     store_u32_le(out + 4U, (uint32_t)(value >> 32U));
 }
 
+void dmp_sample1_encode_sample(uint8_t payload[DMP_SAMPLE1_TELEM_BYTES],
+                               uint64_t epoch, uint32_t index, uint32_t value)
+{
+    store_u64_le(payload, epoch);
+    store_u32_le(payload + 8U, index);
+    store_u32_le(payload + 12U, value);
+}
+
 static dmp_sample1_owner_result enter_owner(dmp_sample1_epoch_owner *owner)
 {
     if (owner == NULL || !owner->initialized || owner->ports.try_enter == NULL ||
@@ -126,8 +134,7 @@ dmp_sample1_owner_result dmp_sample1_epoch_owner_init(
     if (owner == NULL || ports == NULL || ports->try_enter == NULL ||
         ports->leave == NULL || ports->reserve_next == NULL ||
         ports->fence_epoch == NULL || ports->activate_epoch == NULL ||
-        ports->activate_association == NULL || ports->queue_read_result == NULL ||
-        ports->publish_telem == NULL) {
+        ports->activate_association == NULL || ports->queue_read_result == NULL) {
         return DMP_SAMPLE1_OWNER_INVALID;
     }
 
@@ -208,9 +215,8 @@ dmp_sample1_owner_result dmp_sample1_epoch_owner_accept_read(
         owner->now = now;
         if (owner->have_sample) {
             payload[0] = DMP_SAMPLE1_READ_OPCODE;
-            store_u64_le(payload + 1U, owner->epoch);
-            store_u32_le(payload + 9U, owner->sample_index);
-            store_u32_le(payload + 13U, owner->sample_value);
+            dmp_sample1_encode_sample(payload + 1U, owner->epoch, owner->sample_index,
+                                      owner->sample_value);
             wire_status = 0U;
             payload_ptr = payload;
             payload_len = sizeof(payload);
@@ -237,9 +243,6 @@ dmp_sample1_owner_result dmp_sample1_epoch_owner_publish(
     dmp_sample1_epoch_owner *owner, uint32_t value, dmp_time_ms now)
 {
     dmp_sample1_owner_result result = enter_owner(owner);
-    dmp_sample1_port_result port_result;
-    uint8_t payload[DMP_SAMPLE1_TELEM_BYTES];
-    uint32_t next_index;
 
     if (result != DMP_SAMPLE1_OWNER_OK) {
         return result;
@@ -258,24 +261,9 @@ dmp_sample1_owner_result dmp_sample1_epoch_owner_publish(
             result = begin_epoch_locked(owner);
         }
         if (result == DMP_SAMPLE1_OWNER_OK && owner->active) {
-            next_index = owner->sample_index + 1U;
-            store_u64_le(payload, owner->epoch);
-            store_u32_le(payload + 8U, next_index);
-            store_u32_le(payload + 12U, value);
-            port_result = owner->ports.publish_telem(owner->ports.user,
-                                                      owner->principal,
-                                                      owner->epoch, next_index,
-                                                      payload);
-            if (port_result == DMP_SAMPLE1_PORT_BUSY) {
-                result = DMP_SAMPLE1_OWNER_BUSY;
-            } else if (port_result != DMP_SAMPLE1_PORT_ACCEPTED) {
-                stop_owner(owner);
-                result = DMP_SAMPLE1_OWNER_STOPPED;
-            } else {
-                owner->sample_index = next_index;
-                owner->sample_value = value;
-                owner->have_sample = true;
-            }
+            owner->sample_index++;
+            owner->sample_value = value;
+            owner->have_sample = true;
         }
     }
     owner->ports.leave(owner->ports.user);

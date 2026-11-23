@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from .frame import FrameError, crc32c, parse_frame
+from .frame import FrameError, _parse_frame, crc32c, parse_frame
 from .manifest import ManifestError, identify_frozen_manifest
 
 
@@ -205,6 +205,35 @@ def _parse_protected_route(raw: bytes) -> _Parsed:
     return _Parsed(key, source, route_control_offset, ttl, destination, packet_number, metadata)
 
 
+def _parse_none_route(raw: bytes, *, max_frame: int) -> _Parsed:
+    """Verify NONE integrity and forwarding fields while treating TYPE as opaque."""
+    try:
+        frame = _parse_frame(raw, max_frame=max_frame, forwarding=True)
+    except FrameError as exc:
+        raise RelayError("malformed NONE frame") from exc
+    route = frame.route
+    if (route is None or route.mode != 1 or route.destination_id is None or route.ttl == 0
+            or frame.sequence is None or frame.integrity != 1 or frame.security is not None):
+        raise RelayError("NONE relay requires an integrity-protected TO_NODE route")
+    context = None
+    for extension in frame.extensions:
+        if extension.unsafe and extension.extension_id not in {1, 2, 3, 4, 5, 6}:
+            raise RelayError("unsafe extension cannot be forwarded")
+        if extension.extension_id == 2:
+            namespace, end = _uleb(extension.value, 0)
+            context = namespace, int.from_bytes(extension.value[end:], "little")
+    if context is None:
+        raise RelayError("routed NONE frame requires explicit CONTEXT")
+    fragment = frame.fragment
+    index = fragment.index if fragment else None
+    geometry = (fragment.chunk_size, fragment.total_length) if fragment else ()
+    key = (context[0], route.source_id, context[1], frame.sequence, index)
+    metadata = (frame.message_type, frame.options, route.mode, route.destination_id,
+                geometry, frame.payload_descriptor, frame.extensions)
+    return _Parsed(key, route.source_id, 3 + len(_encode_uleb(frame.sequence)),
+                   route.ttl, route.destination_id, None, metadata, integrity=True)
+
+
 def _parse_bootstrap_route(raw: bytes, *, preauth_bytes: int) -> _Parsed:
     """Validate the routed SEC-1 bootstrap subset without interpreting its payload."""
     try:
@@ -261,6 +290,7 @@ class TransparentRelay:
         except (ManifestError, TypeError) as exc:
             raise RelayError("relay requires exact frozen manifest bytes") from exc
         values = manifest.values
+        self.security_policy = values["security"]["mode"]
         profile_id = values.get("profile", {}).get("id")
         if profile_id not in {
             "RADIO-1",
@@ -327,7 +357,9 @@ class TransparentRelay:
         try:
             if not isinstance(frame, bytes) or len(frame) < 3:
                 raise RelayError("frame must be immutable bytes with a complete header")
-            if frame[2] & 0x40:
+            if self.security_policy == "NONE":
+                parsed = _parse_none_route(frame, max_frame=maximum_core)
+            elif frame[2] & 0x40:
                 parsed = _parse_protected_route(frame)
             else:
                 parsed = _parse_bootstrap_route(frame, preauth_bytes=self.preauth_bytes)

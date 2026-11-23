@@ -205,7 +205,7 @@ def packet(label, h, keys, cipher, direction, kind, seq, pn, plaintext, **kwargs
 def fixture(mode, cipher):
     ie, re, si, sr, psk = [bytes(range(start, start + 32)) for start in (0, 32, 64, 96, 128)]
     attempt = bytes(range(16))
-    manifest = b"DMP-SEC1-PUBLIC-VECTOR-PROFILE/3\nmain=10;sec1=5;handshake_error=abort-first;default_service=1;explicit_application_service=2\n"
+    manifest = b"DMP-SEC1-PUBLIC-VECTOR-PROFILE/4\nmain=12;sec1=6;handshake_error=abort-first;default_service=1;explicit_application_service=2\n"
     ph = sha(manifest)
     prefix = struct.pack("<BBBB16sIII32sII", 2, mode, cipher, 1, attempt, 1, 10, 20, ph, 5 if mode == 1 else 0, 7)
     assert len(prefix) == 72
@@ -233,7 +233,7 @@ def fixture(mode, cipher):
     packets = [
         packet("finish", h, keys, cipher, 0, 3, 0, 0, b"\x04"),
         packet("ready", h, keys, cipher, 1, 3, 0, 0, b"\x05"),
-        packet("telemetry", h, keys, cipher, 0, 5, 1, 1, b"\xaa\xbb"),
+        packet("data_best_effort", h, keys, cipher, 0, 7, 1, 1, b"\xaa\xbb"),
         packet("routed_request", h, keys, cipher, 0, 0, 2, 2, b"\xde\xad", route=(3, 10, 20), extensions=context + service, ack_req=True),
         packet("fragment_0", h, keys, cipher, 0, 7, 3, 3, b"\xaa\xbb", frag=(0, 2, 3)),
         packet("fragment_1", h, keys, cipher, 0, 7, 3, 4, b"\xcc", frag=(1, 2, 3)),
@@ -241,7 +241,7 @@ def fixture(mode, cipher):
         packet("request_receipt", h, keys, cipher, 1, 6, 1, 1, b"", extensions=reply + service),
         packet("request_receipt_retry", h, keys, cipher, 1, 6, 1, 2, b"", extensions=reply + service),
         packet("freshness_command_encoding", h, keys, cipher, 0, 0, 4, 6, b"\x01", extensions=service + ext(6, bytes(range(16))), ack_req=True),
-        packet("unknown_safe_extension", h, keys, cipher, 0, 5, 5, 7, b"\xaa", extensions=bytes.fromhex("800200")),
+        packet("unknown_safe_extension", h, keys, cipher, 0, 7, 5, 7, b"\xaa", extensions=bytes.fromhex("800200")),
         packet("freshness_request", h, keys, cipher, 0, 0, 6, 8, b"\x10" + struct.pack("<I", 1000), extensions=control_service, ack_req=True),
         packet("freshness_grant", h, keys, cipher, 1, 1, 2, 3, b"\x11" + bytes(range(16)) + struct.pack("<I", 1000), extensions=grant_reply + control_service, ack_req=True),
         packet("freshness_grant_receipt", h, keys, cipher, 0, 6, 7, 9, b"", extensions=grant_ack_reply + control_service),
@@ -319,7 +319,7 @@ def main():
     args = ap.parse_args()
     provenance = check_upstream(args.upstream)
     fixtures = [fixture(m, c) for m in (1, 2) for c in (1, 2)]
-    report = {"specification": "DMP v2 revision 10 / SEC-1 revision 5 / BOOT_VERSION 2",
+    report = {"specification": "DMP v2 revision 12 / SEC-1 revision 6 / BOOT_VERSION 2",
               "warning": "PUBLIC TEST KEYS ONLY. Encoding fixtures do not establish live trust, ACLs or token grants.",
               "upstream_validation": provenance, "vectors": fixtures}
     path = Path(__file__).resolve().parents[1] / "docs" / "DMP_v2_Security_Test_Vectors.json"

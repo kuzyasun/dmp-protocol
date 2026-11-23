@@ -5,6 +5,7 @@ from __future__ import annotations
 from .endpoint import PeerEndpoint
 from .events import (
     Advance,
+    ApplicationData,
     ApplicationEvent,
     ApplicationRequest,
     Cancel,
@@ -21,6 +22,7 @@ from .events import (
 
 __all__ = [
     "Advance",
+    "ApplicationData",
     "ApplicationEvent",
     "ApplicationRequest",
     "Cancel",

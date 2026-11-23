@@ -17,11 +17,9 @@ typedef struct {
                                             bool *has_previous,
                                             uint64_t *previous_epoch,
                                             uint64_t *reserved_epoch);
-    dmp_sample1_port_result (*publish_telem)(void *user,
-                                             dmp_sample1_principal principal,
-                                             uint64_t sample_epoch,
-                                             uint32_t sample_index,
-                                             const uint8_t payload[DMP_SAMPLE1_TELEM_BYTES]);
+    /* Optional coalescible wake-up. Schedule a later serialized flush; this
+     * hook can run in an endpoint notice and must not reenter either owner. */
+    void (*schedule_flush)(void *user);
 } dmp_sample1_endpoint_hooks;
 
 typedef struct {
@@ -30,7 +28,13 @@ typedef struct {
     dmp_identity_handle draining_association;
     uint64_t active_epoch;
     uint64_t draining_epoch;
+    uint64_t publication_generation;
+    uint32_t publication_slot;
+    uint32_t last_admitted_index;
     uint8_t live;
+    uint8_t release_pending;
+    uint8_t retry_unsent;
+    uint8_t release_unsent;
 } dmp_sample1_peer_epoch;
 
 typedef struct {
@@ -62,9 +66,10 @@ typedef struct {
 } dmp_sample1_endpoint;
 
 /* Compose the reusable SAMPLE-1 epoch owner with a real libdmp endpoint.
- * Durable reservation, locking and best-effort publication remain injected
- * application ports. Endpoint fencing, epoch activation, association checks,
- * and correlated READ responses use production endpoint APIs. */
+ * Durable reservation, locking and loop wake-up are application ports.
+ * Association activation, notices and flush run on the serialized endpoint
+ * owner. The gate also protects the authoritative sample from concurrent READ
+ * and commit. Calls that can fence an epoch must own the endpoint loop. */
 dmp_sample1_owner_result dmp_sample1_endpoint_init(
     dmp_sample1_endpoint *sample, dmp_endpoint *endpoint,
     dmp_sample1_principal principal, const dmp_sample1_endpoint_hooks *hooks);
@@ -88,14 +93,20 @@ dmp_sample1_owner_result dmp_sample1_endpoint_begin_epoch(dmp_sample1_endpoint *
                                                           dmp_time_ms now);
 dmp_sample1_owner_result dmp_sample1_endpoint_activate_peer(
     dmp_sample1_endpoint *sample, dmp_peer_handle peer);
-/* Call after endpoint RX returns. READ notices queue a copied response while
- * running inside the endpoint callback; flush submits those results later. */
+/* REQUEST queues a copied result. DATA_RELEASED records a terminal outcome
+ * for later flush, and DATA_CREDIT wakes waiters. Flush submits work outside
+ * the endpoint callback. */
 dmp_sample1_owner_result dmp_sample1_endpoint_handle_notice(
     dmp_sample1_endpoint *sample, const dmp_endpoint_notice *notice, dmp_time_ms now);
 dmp_sample1_owner_result dmp_sample1_endpoint_flush(dmp_sample1_endpoint *sample,
                                                     dmp_time_ms now);
+/* Commit the authoritative snapshot and request a later flush. */
 dmp_sample1_owner_result dmp_sample1_endpoint_publish(
     dmp_sample1_endpoint *sample, uint32_t value, dmp_time_ms now);
+
+/* dmp_endpoint_data_validate_fn for the fixed SAMPLE-1 service-1 payload. */
+bool dmp_sample1_validate_data(void *user, uint32_t service_id,
+                              dmp_message_key source, dmp_bytes plaintext);
 
 #ifdef __cplusplus
 }

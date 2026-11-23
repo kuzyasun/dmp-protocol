@@ -43,7 +43,7 @@ _OP_SUBMIT_DATA = 4
 _OP_COMPLETE = 5
 _OP_POLL = 6
 _OP_COMPLETE_SAMPLE = 7
-_OP_SUBMIT_TELEM = 8
+_OP_SUBMIT_SAMPLE_DATA = 8
 _OP_SUBMIT_FRESH_REQ = 9
 _OP_SUBMIT_FRESH_DATA = 10
 _OP_COMPLETE_TX = 11
@@ -174,9 +174,9 @@ class _CProcess:
             struct.pack("<QI", now_ms, len(payload)) + payload,
         )
 
-    def submit_telem(self, service_id: int, payload: bytes, now_ms: int) -> _CState:
+    def submit_sample_data(self, service_id: int, payload: bytes, now_ms: int) -> _CState:
         return self.call(
-            _OP_SUBMIT_TELEM,
+            _OP_SUBMIT_SAMPLE_DATA,
             struct.pack("<QII", now_ms, service_id, len(payload)) + payload,
         )
 
@@ -439,7 +439,7 @@ def _submit_c_data_until_peer_accepts(
         observed.extend(_pump(c_endpoint, peer, frames, clock))
         if any(
             isinstance(event, ApplicationEvent)
-            and event.kind == "request_accepted"
+            and event.kind == "data_received"
             and event.service_id == service_id
             and event.payload == payload
             for event in observed
@@ -667,7 +667,7 @@ class TestP23CPrimaryInterop(unittest.TestCase):
         self.assertTrue(peer.sample_consumer.is_live)
 
         produced = Sample(epoch=snapshot.epoch, index=2, value=12345)
-        state = c_endpoint.submit_telem(1, produced.encode_telemetry(), clock.next())
+        state = c_endpoint.submit_sample_data(1, produced.encode_telemetry(), clock.next())
         self.assertEqual(state.status, 0)
         _pump(c_endpoint, peer, state.frames, clock)
         self.assertEqual(peer.sample_consumer.cached_sample, produced)
@@ -680,7 +680,7 @@ class TestP23CPrimaryInterop(unittest.TestCase):
         )
         self.assertTrue(any(
             isinstance(event, ApplicationEvent)
-            and event.kind == "request_accepted"
+            and event.kind == "data_received"
             and event.service_id == 2
             and event.payload == opaque_data
             for event in data_events
@@ -748,7 +748,7 @@ class TestP23CPrimaryInterop(unittest.TestCase):
                 self.assertTrue(
                     any(
                         isinstance(event, ApplicationEvent)
-                        and event.kind == "request_accepted"
+                        and event.kind == "data_received"
                         and event.service_id == 2
                         and event.payload == c_data
                         for event in peer_events

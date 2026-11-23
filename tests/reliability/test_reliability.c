@@ -970,9 +970,12 @@ static int test_receipt_loss_and_retry(void)
     CHECK(side_b.history[0].deadline == history_deadline);
     CHECK(side_b.tx.n >= 2);
     {
+        dmp_frame_view first;
         dmp_frame_view ack;
+        CHECK(parse_hold(&side_b, 0, &first) == 0);
         CHECK(parse_hold(&side_b, side_b.tx.n - 1, &ack) == 0);
         CHECK(ack.fields.type == DMP_TYPE_ACK);
+        CHECK(ack.fields.seq == first.fields.seq);
     }
     finish_all(&side_b, DMP_TX_TRANSMITTED, RECEIPT_DELAY);
     CHECK(deliver_index(&side_b, 0, &side_a, 1U, span(META1, sizeof META1), span(NULL, 0),
@@ -1003,6 +1006,15 @@ static int test_receipt_loss_and_retry(void)
         CHECK(dmp_reliability_poll(&side_b.engine, RECEIPT_DELAY + 5U) == DMP_OK);
         CHECK(deliver_index(&side_b, rsp, &side_a, 1U, span(META1, sizeof META1), span(NULL, 0),
                             RECEIPT_DELAY + 5U, DMP_OK) == 0);
+        {
+            dmp_frame_view first;
+            dmp_frame_view repeat;
+            CHECK(parse_hold(&side_a, side_a.tx.n - 1, &first) == 0);
+            CHECK(deliver_index(&side_b, rsp, &side_a, 1U, span(META1, sizeof META1),
+                                span(NULL, 0), RECEIPT_DELAY + 6U, DMP_OK) == 0);
+            CHECK(parse_hold(&side_a, side_a.tx.n - 1, &repeat) == 0);
+            CHECK(repeat.fields.type == DMP_TYPE_ACK && repeat.fields.seq == first.fields.seq);
+        }
     }
     CHECK(event_count(&side_a.notes, DMP_REL_EVENT_RESULT) == 1);
     CHECK(event_count(&side_a.notes, DMP_REL_EVENT_RECEIPT) == 1);
@@ -1133,9 +1145,9 @@ static int test_duplicate_metadata_and_service(void)
     view.fields.type = DMP_TYPE_REQ;
     view.fields.options = (uint8_t)(DMP_OPT_FRAG | DMP_OPT_ACK_REQ | DMP_OPT_SEQ |
                                     DMP_OPT_EXT | DMP_OPT_INTEGRITY);
-    CHECK(dmp_reliability_on_rx(&side_b.engine, &input, 14U) == DMP_UNSUPPORTED);
+    CHECK(dmp_reliability_on_rx(&side_b.engine, &input, 14U) == DMP_MALFORMED);
     view.fields.options = (uint8_t)(DMP_OPT_SEQ | DMP_OPT_EXT | DMP_OPT_INTEGRITY);
-    CHECK(dmp_reliability_on_rx(&side_b.engine, &input, 14U) == DMP_UNSUPPORTED);
+    CHECK(dmp_reliability_on_rx(&side_b.engine, &input, 14U) == DMP_MALFORMED);
     view.fields.options = (uint8_t)(DMP_OPT_ACK_REQ | DMP_OPT_SEQ |
                                     DMP_OPT_EXT | DMP_OPT_INTEGRITY);
     view.extensions = span(NONE_B_CONTEXT, sizeof NONE_B_CONTEXT);
@@ -1469,6 +1481,8 @@ static int test_late_cancel_and_retention(void)
     CHECK(dmp_reliability_cancel(&side_a.engine, req, 0U) == DMP_OK);
     CHECK(event_count(&side_a.notes, DMP_REL_EVENT_DATA_LOCAL_UNSENT) == 1);
     CHECK(event_count(&side_a.notes, DMP_REL_EVENT_DATA_UNKNOWN) == 0);
+    CHECK(side_a.notes.items[1].event == DMP_REL_EVENT_DATA_RELEASED);
+    CHECK(side_a.notes.items[1].data_local_outcome == DMP_REL_DATA_LOCAL_UNSENT);
     CHECK(side_a.tx.submits == 0);
 
     CHECK(boot(&side_a, 0, 0) == 0);
@@ -1481,6 +1495,8 @@ static int test_late_cancel_and_retention(void)
     CHECK(dmp_reliability_cancel(&side_a.engine, req, 1U) == DMP_OK);
     CHECK(event_count(&side_a.notes, DMP_REL_EVENT_DATA_UNKNOWN) == 1);
     CHECK(event_count(&side_a.notes, DMP_REL_EVENT_DATA_LOCAL_UNSENT) == 0);
+    CHECK(side_a.notes.items[1].event == DMP_REL_EVENT_DATA_RELEASED);
+    CHECK(side_a.notes.items[1].data_local_outcome == DMP_REL_DATA_LOCAL_UNCERTAIN);
 
     CHECK(boot(&side_b, 1, 0) == 0);
     CHECK(boot(&side_a, 0, 0) == 0);
@@ -1714,7 +1730,7 @@ static int test_secured_provisional(void)
     CHECK(parse_hold(&side_a, side_a.tx.n - 1, &view) == 0);
     second_pn = view.fields.security.pn;
     CHECK(second_pn == first_pn + 1U);
-    CHECK(view.fields.seq == 0U);
+    CHECK(view.fields.seq == 1U);
     finish_all(&side_a, DMP_TX_TRANSMITTED, RESP_MS + JITTER_MS);
     CHECK(dmp_reliability_poll(&side_a.engine, RESP_MS + JITTER_MS) == DMP_OK);
     memcpy(plain_buf, PING, sizeof PING);
@@ -1731,12 +1747,12 @@ static int test_secured_provisional(void)
     CHECK((view.fields.options & DMP_OPT_SECURITY) != 0U);
     CHECK(extension_value(&view, 1U, &reply) == 0);
     CHECK(reply.size == 1U);
-    CHECK(reply.data[0] == 0U);
+    CHECK(reply.data[0] == 1U);
     CHECK(dmp_identity_reply_to(&view, &side_a.table, side_a.handle, 0U, &resolved) == DMP_OK);
     CHECK(resolved.origin.namespace_id == 1U);
     CHECK(resolved.origin.origin_id == 10U);
     CHECK(resolved.origin.epoch == 7U);
-    CHECK(resolved.seq == 0U);
+    CHECK(resolved.seq == 1U);
     memcpy(plain_buf, PONG, sizeof PONG);
     plain = span(plain_buf, sizeof PONG);
     finish_all(&side_b, DMP_TX_TRANSMITTED, 0U);
@@ -2121,7 +2137,7 @@ static int test_large_result_slices(void)
     input.service_id = 1U;
     input.plaintext = span(&keep, 0U);
     input.immutable_metadata = span(META1, sizeof META1);
-    CHECK(dmp_reliability_on_rx(&side_a.engine, &input, now) == DMP_UNSUPPORTED);
+    CHECK(dmp_reliability_on_rx(&side_a.engine, &input, now) == DMP_INCOMPLETE);
     CHECK(event_count(&side_a.notes, DMP_REL_EVENT_RESULT) == 0);
 
     CHECK(boot(&side_a, 0, 0) == 0);
@@ -2208,6 +2224,274 @@ static int test_probe_rejection(void)
     CHECK(dmp_reliability_submit_req(&side_a.engine, 1U, span(PING, sizeof PING), 1000U, 0U, &handle) ==
           DMP_OK);
     CHECK(side_a.senders[handle.slot].live == 1U);
+    CHECK(boot(&side_a, 0, 0) == 0);
+    side_a.enc.probe_status = (int)DMP_MALFORMED;
+    CHECK(dmp_reliability_submit_data(&side_a.engine, 1U, span(PING, sizeof PING),
+                                      1000U, &handle) == DMP_MALFORMED);
+    CHECK(side_a.notes.count == 0);
+    CHECK(side_a.table.none_next_seq == 0U);
+    CHECK(side_a.senders[0].live == 0U);
+    return 0;
+}
+
+static int test_data_fenced_ack(void)
+{
+    static const uint8_t payload[16] = {0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U,
+                                        8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U};
+    uint8_t frame[WIDE_MTU];
+    dmp_buffer out = {frame, sizeof frame};
+    dmp_frame_view view;
+    dmp_frame_view first_ack;
+    dmp_frame_view second_ack;
+    dmp_reliability_input input = {0};
+    dmp_reliability_logical logical = {0};
+    dmp_bytes first_reply;
+    dmp_bytes second_reply;
+    enc_ctx craft;
+    size_t written = 0U;
+
+    CHECK(boot(&side_a, 0, 1) == 0);
+    CHECK(prepare(&side_b, 1, 1) == 0);
+    side_b.profile.history_slots = 1U;
+    side_b.profile.receipt_repeat_gap_ms = 10U;
+    bind_node(&side_b);
+    CHECK(dmp_reliability_init(&side_b.engine, &side_b.storage) == DMP_OK);
+    craft = side_a.enc;
+    logical.type = DMP_TYPE_DATA;
+    logical.ack_req = true;
+    logical.service_id = 1U;
+    logical.own = origin_key(10U, 7U, 8U);
+    logical.total_size = sizeof payload;
+    logical.chunk_size = 8U;
+    logical.payload = span(payload, 8U);
+    CHECK(encode_frame(&craft, &logical, out, &written) == DMP_OK);
+    CHECK(dmp_core_parse(span(frame, written), &craft.limits, &view).status == DMP_OK);
+    input.frame = &view;
+    input.service_id = 1U;
+    input.plaintext = view.payload;
+    CHECK(dmp_reliability_data_can_accept(&side_b.engine, &input, 0U) == DMP_INCOMPLETE);
+    CHECK(dmp_reliability_repeat_data_receipt(&side_b.engine, &input, 0U) == DMP_OK);
+    CHECK(side_b.history[0].live == 0U && side_b.tx.n == 0);
+    input.plaintext = span(payload, sizeof payload);
+    CHECK(dmp_reliability_data_can_accept(&side_b.engine, &input, 0U) == DMP_OK);
+    CHECK(side_b.history[0].live == 0U);
+    CHECK(dmp_reliability_on_rx(&side_b.engine, &input, 0U) == DMP_OK);
+    CHECK(event_count(&side_b.notes, DMP_REL_EVENT_DATA_ACCEPTED) == 1);
+    CHECK(side_b.notes.items[0].payload.size == sizeof payload);
+    CHECK(memcmp(side_b.notes.items[0].payload.data, payload, sizeof payload) == 0);
+    CHECK(side_b.history[0].receipt.count == 1U);
+
+    logical.fragment_index = 1U;
+    logical.payload = span(payload + 8U, 8U);
+    CHECK(encode_frame(&craft, &logical, out, &written) == DMP_OK);
+    CHECK(dmp_core_parse(span(frame, written), &craft.limits, &view).status == DMP_OK);
+    input.plaintext = view.payload;
+    CHECK(dmp_reliability_own_is_retained(&side_b.engine, &input, NULL, 1U) == DMP_DUPLICATE);
+    CHECK(dmp_reliability_repeat_data_receipt(&side_b.engine, &input, 1U) == DMP_DUPLICATE);
+    CHECK(side_b.history[0].receipt.count == 1U);
+    finish_all(&side_b, DMP_TX_TRANSMITTED, 3U);
+    CHECK(dmp_reliability_repeat_data_receipt(&side_b.engine, &input, 12U) == DMP_DUPLICATE);
+    CHECK(side_b.history[0].receipt.count == 1U);
+    CHECK(dmp_reliability_repeat_data_receipt(&side_b.engine, &input, 13U) == DMP_DUPLICATE);
+    CHECK(side_b.history[0].receipt.count == 2U);
+    CHECK(parse_hold(&side_b, 0, &first_ack) == 0 && parse_hold(&side_b, 1, &second_ack) == 0);
+    CHECK(first_ack.fields.type == DMP_TYPE_ACK && second_ack.fields.type == DMP_TYPE_ACK);
+    CHECK(first_ack.fields.seq == second_ack.fields.seq);
+    CHECK(first_ack.fields.security.pn != second_ack.fields.security.pn);
+    CHECK(extension_value(&first_ack, 1U, &first_reply) == 0);
+    CHECK(extension_value(&second_ack, 1U, &second_reply) == 0);
+    CHECK(first_reply.size == second_reply.size);
+    CHECK(memcmp(first_reply.data, second_reply.data, first_reply.size) == 0);
+
+    logical.type = DMP_TYPE_REQ;
+    CHECK(encode_frame(&craft, &logical, out, &written) == DMP_OK);
+    CHECK(dmp_core_parse(span(frame, written), &craft.limits, &view).status == DMP_OK);
+    input.plaintext = span(payload, sizeof payload);
+    CHECK(dmp_reliability_own_is_retained(&side_b.engine, &input, NULL, 14U) == DMP_MALFORMED);
+    CHECK(dmp_reliability_reject_req(&side_b.engine, &input, 4U, 14U) == DMP_MALFORMED);
+    CHECK(dmp_reliability_on_rx(&side_b.engine, &input, 14U) == DMP_MALFORMED);
+    logical.type = DMP_TYPE_DATA;
+    logical.total_size = 0U;
+    logical.chunk_size = 0U;
+    CHECK(encode_frame(&craft, &logical, out, &written) == DMP_OK);
+    CHECK(dmp_core_parse(span(frame, written), &craft.limits, &view).status == DMP_OK);
+    input.plaintext = view.payload;
+    CHECK(dmp_reliability_own_is_retained(&side_b.engine, &input, NULL, 14U) == DMP_MALFORMED);
+    CHECK(dmp_reliability_on_rx(&side_b.engine, &input, 14U) == DMP_MALFORMED);
+
+    logical.own.seq++;
+    CHECK(encode_frame(&craft, &logical, out, &written) == DMP_OK);
+    CHECK(dmp_core_parse(span(frame, written), &craft.limits, &view).status == DMP_OK);
+    input.plaintext = view.payload;
+    CHECK(dmp_reliability_data_can_accept(&side_b.engine, &input, 14U) == DMP_QUOTA_EXHAUSTED);
+    CHECK(dmp_reliability_on_rx(&side_b.engine, &input, 14U) == DMP_QUOTA_EXHAUSTED);
+    CHECK(side_b.history[0].source.seq == 8U && side_b.history[0].deadline == DEDUP_MS);
+    CHECK(side_b.tx.n == 2 && side_b.notes.count == 1);
+    CHECK(dmp_reliability_repeat_data_receipt(&side_b.engine, &input, DEDUP_MS) == DMP_OK);
+    CHECK(side_b.history[0].source.seq == 8U);
+    CHECK(dmp_reliability_data_can_accept(&side_b.engine, &input, DEDUP_MS) == DMP_OK);
+    CHECK(dmp_reliability_on_rx(&side_b.engine, &input, DEDUP_MS) == DMP_OK);
+    CHECK(side_b.history[0].source.seq == 9U && side_b.notes.count == 2);
+
+    CHECK(boot(&side_b, 1, 1) == 0);
+    logical.type = DMP_TYPE_REQ;
+    CHECK(encode_frame(&craft, &logical, out, &written) == DMP_OK);
+    CHECK(dmp_core_parse(span(frame, written), &craft.limits, &view).status == DMP_OK);
+    input.plaintext = view.payload;
+    CHECK(dmp_reliability_on_rx(&side_b.engine, &input, 0U) == DMP_OK);
+    logical.type = DMP_TYPE_DATA;
+    logical.total_size = sizeof payload;
+    logical.chunk_size = 8U;
+    CHECK(encode_frame(&craft, &logical, out, &written) == DMP_OK);
+    CHECK(dmp_core_parse(span(frame, written), &craft.limits, &view).status == DMP_OK);
+    input.plaintext = span(payload, sizeof payload);
+    CHECK(dmp_reliability_data_can_accept(&side_b.engine, &input, 1U) == DMP_MALFORMED);
+    CHECK(dmp_reliability_repeat_data_receipt(&side_b.engine, &input, 1U) == DMP_MALFORMED);
+    CHECK(event_count(&side_b.notes, DMP_REL_EVENT_REQUEST_ACCEPTED) == 1);
+    CHECK(event_count(&side_b.notes, DMP_REL_EVENT_DATA_ACCEPTED) == 0);
+    CHECK(side_b.tx.n == 0);
+    return 0;
+}
+
+static int test_data_early_acceptance_release(void)
+{
+    const dmp_bytes empty = {NULL, 0U};
+    dmp_reliability_handle send;
+    dmp_reliability_handle next;
+    uint32_t adapter_slot;
+
+    CHECK(prepare(&side_a, 0, 0) == 0);
+    side_a.profile.tx_borrow = true;
+    bind_node(&side_a);
+    CHECK(dmp_reliability_init(&side_a.engine, &side_a.storage) == DMP_OK);
+    CHECK(boot(&side_b, 1, 0) == 0);
+    CHECK(dmp_reliability_submit_data(&side_a.engine, 1U, span(PING, sizeof PING), 0U, &send) ==
+          DMP_OK);
+    CHECK(dmp_reliability_poll(&side_a.engine, 0U) == DMP_OK);
+    adapter_slot = side_a.tx.hold[0].token.slot;
+    CHECK(deliver_index(&side_a, 0, &side_b, 1U, empty, empty, 1U, DMP_OK) == 0);
+    CHECK(deliver_index(&side_b, 0, &side_a, 1U, empty, empty, 1U, DMP_OK) == 0);
+    CHECK(event_count(&side_a.notes, DMP_REL_EVENT_DATA_DELIVERED) == 1);
+    CHECK(event_count(&side_a.notes, DMP_REL_EVENT_DATA_RELEASED) == 0);
+    CHECK(side_a.senders[send.slot].live != 0U && side_a.adapters[adapter_slot].live != 0U);
+    CHECK(deliver_index(&side_b, 0, &side_a, 1U, empty, empty, 2U, DMP_OK) == 0);
+    CHECK(side_a.tx.cancels == 1);
+    CHECK(memcmp(side_a.tx.hold[0].borrowed, side_a.tx.hold[0].frame, side_a.tx.hold[0].len) == 0);
+    finish_all(&side_a, DMP_TX_TRANSMITTED, HORIZON_MS + 1U);
+    CHECK(dmp_reliability_poll(&side_a.engine, HORIZON_MS + 1U) == DMP_OK);
+    CHECK(side_a.senders[send.slot].live == 0U && side_a.adapters[adapter_slot].live == 0U);
+    CHECK(side_a.notes.count == 2);
+    CHECK(side_a.notes.items[1].event == DMP_REL_EVENT_DATA_RELEASED);
+    CHECK(side_a.notes.items[1].handle.generation == send.generation);
+    CHECK(side_a.notes.items[1].data_local_outcome == DMP_REL_DATA_LOCAL_COMPLETE);
+    CHECK(dmp_reliability_submit_data(&side_a.engine, 1U, span(PONG, sizeof PONG),
+                                      HORIZON_MS + 1U, &next) == DMP_OK);
+    CHECK(next.slot == send.slot && next.generation != send.generation);
+    CHECK(dmp_reliability_poll(&side_a.engine, HORIZON_MS + 1U) == DMP_OK);
+    CHECK(side_a.tx.hold[1].token.slot == adapter_slot);
+    side_a.tx.hold[0].complete(side_a.tx.hold[0].owner, side_a.tx.hold[0].token,
+                              DMP_TX_FAILED_UNSENT, HORIZON_MS + 2U);
+    CHECK(dmp_reliability_poll(&side_a.engine, HORIZON_MS + 2U) == DMP_OK);
+    CHECK(side_a.senders[next.slot].tx_live && side_a.adapters[adapter_slot].live != 0U);
+    CHECK(event_count(&side_a.notes, DMP_REL_EVENT_DATA_RELEASED) == 1);
+    return 0;
+}
+
+static int test_ack_waits_for_return_slot(void)
+{
+    const dmp_bytes empty = {NULL, 0U};
+    const dmp_time_ms arrival = 21U;
+    const dmp_time_ms return_slot = 750U;
+    const dmp_time_ms receipt_delay = 1500U;
+    const dmp_time_ms not_after = arrival + receipt_delay;
+    dmp_reliability_handle handle;
+    dmp_frame_view ack;
+    uint32_t receipt_seq;
+    bool accepted;
+    int attempts;
+
+    CHECK(boot(&side_a, 0, 1) == 0);
+    CHECK(boot(&side_b, 1, 1) == 0);
+    side_b.engine.profile.receipt_delay_ms = (uint32_t)receipt_delay;
+    side_b.tx.fail_status = DMP_BUSY;
+    CHECK(dmp_reliability_submit_data(&side_a.engine, 1U, span(PING, sizeof PING), 0U, &handle) ==
+          DMP_OK);
+    CHECK(dmp_reliability_poll(&side_a.engine, 0U) == DMP_OK);
+    CHECK(deliver_index(&side_a, 0, &side_b, 1U, empty, empty, arrival, DMP_OK) == 0);
+    CHECK(side_b.history[0].receipt.scheduled != 0U && side_b.tx.n == 0);
+    CHECK(side_b.history[0].receipt.next_time == not_after);
+    receipt_seq = side_b.history[0].receipt.seq;
+    attempts = side_b.enc.calls;
+    CHECK(dmp_reliability_poll(&side_b.engine, return_slot - 1U) == DMP_OK);
+    CHECK(side_b.enc.calls == attempts + 1 && side_b.tx.n == 0);
+    side_b.tx.fail_status = DMP_OK;
+    CHECK(dmp_reliability_poll_peer(&side_b.engine, return_slot, side_b.engine.selected_peer,
+                                     &accepted) == DMP_OK && accepted);
+    CHECK(side_b.tx.hold[0].not_after == not_after);
+    CHECK(parse_hold(&side_b, 0, &ack) == 0);
+    CHECK(ack.fields.type == DMP_TYPE_ACK && ack.fields.seq == receipt_seq);
+    CHECK(ack.fields.security.pn > 1U);
+    CHECK(side_b.history[0].receipt.count == 1U && side_b.history[0].receipt.scheduled == 0U);
+    CHECK(event_count(&side_b.notes, DMP_REL_EVENT_DATA_ACCEPTED) == 1);
+
+    CHECK(boot(&side_b, 1, 1) == 0);
+    side_b.engine.profile.receipt_delay_ms = (uint32_t)receipt_delay;
+    side_b.tx.fail_status = DMP_BUSY;
+    CHECK(deliver_index(&side_a, 0, &side_b, 1U, empty, empty, arrival, DMP_OK) == 0);
+    attempts = side_b.enc.calls;
+    CHECK(deliver_index(&side_a, 0, &side_b, 1U, empty, empty, return_slot, DMP_OK) == 0);
+    CHECK(side_b.history[0].receipt.next_time == not_after && side_b.enc.calls == attempts);
+    side_b.tx.fail_status = DMP_OK;
+    CHECK(dmp_reliability_poll(&side_b.engine, not_after) == DMP_OK);
+    CHECK(side_b.history[0].receipt.scheduled == 0U && side_b.history[0].receipt.count == 0U);
+    CHECK(side_b.tx.n == 0 && side_b.enc.calls == attempts);
+    CHECK(event_count(&side_b.notes, DMP_REL_EVENT_DATA_ACCEPTED) == 1);
+
+    /* An eligible duplicate can enter before maintenance at the old cutoff.
+     * It offers a new window, clipped to the draining context's deadline. */
+    CHECK(boot(&side_b, 1, 1) == 0);
+    side_b.engine.profile.receipt_delay_ms = (uint32_t)receipt_delay;
+    side_b.tx.fail_status = DMP_BUSY;
+    CHECK(deliver_index(&side_a, 0, &side_b, 1U, empty, empty, arrival, DMP_OK) == 0);
+    receipt_seq = side_b.history[0].receipt.seq;
+    CHECK(dmp_identity_context_begin_drain(&side_b.table, side_b.handle, not_after + 100U) == DMP_OK);
+    side_b.tx.fail_status = DMP_OK;
+    CHECK(deliver_index(&side_a, 0, &side_b, 1U, empty, empty, not_after, DMP_OK) == 0);
+    CHECK(side_b.tx.n == 1 && side_b.tx.hold[0].not_after == not_after + 100U);
+    CHECK(parse_hold(&side_b, 0, &ack) == 0 && ack.fields.seq == receipt_seq);
+    CHECK(event_count(&side_b.notes, DMP_REL_EVENT_DATA_ACCEPTED) == 1);
+    return 0;
+}
+
+static int test_result_ack_waits_for_return_slot(void)
+{
+    const dmp_bytes empty = {NULL, 0U};
+    dmp_reliability_handle request;
+    CHECK(boot(&side_a, 0, 0) == 0);
+    CHECK(boot(&side_b, 1, 0) == 0);
+    side_a.engine.profile.receipt_delay_ms = 1500U;
+    CHECK(submit_and_air(&side_a, 1U, span(PING, sizeof PING), 0U, &request) == 0);
+    CHECK(deliver_index(&side_a, 0, &side_b, 1U, empty, empty, 0U, DMP_OK) == 0);
+    CHECK(dmp_reliability_complete(&side_b.engine, side_b.notes.items[0].handle,
+                                   false, 0U, span(PONG, sizeof PONG), 1U) == DMP_OK);
+    CHECK(dmp_reliability_poll(&side_b.engine, 1U) == DMP_OK);
+    CHECK(count_type(&side_b, DMP_TYPE_RSP) == 1 && count_type(&side_b, DMP_TYPE_ACK) == 0);
+    side_a.tx.fail_status = DMP_BUSY;
+    CHECK(deliver_index(&side_b, 0, &side_a, 1U, empty, empty, 21U, DMP_OK) == 0);
+    CHECK(event_count(&side_a.notes, DMP_REL_EVENT_RESULT) == 1);
+    CHECK(side_a.correlations[0].receipt.scheduled != 0U && side_a.tx.n == 1);
+    side_a.tx.fail_status = DMP_OK;
+    CHECK(dmp_reliability_poll(&side_a.engine, 750U) == DMP_OK);
+    CHECK(count_type(&side_a, DMP_TYPE_ACK) == 1 && side_a.tx.hold[1].not_after == 1521U);
+    CHECK(side_a.correlations[0].receipt.scheduled == 0U);
+    finish_all(&side_a, DMP_TX_TRANSMITTED, 750U);
+    side_a.tx.fail_status = DMP_BUSY;
+    CHECK(deliver_index(&side_b, 0, &side_a, 1U, empty, empty, 751U, DMP_OK) == 0);
+    CHECK(side_a.correlations[0].receipt.next_time == 2251U);
+    side_a.tx.fail_status = DMP_OK;
+    CHECK(deliver_index(&side_b, 0, &side_a, 1U, empty, empty, 2251U, DMP_OK) == 0);
+    CHECK(count_type(&side_a, DMP_TYPE_ACK) == 2 && side_a.tx.hold[2].not_after == 3751U);
+    CHECK(event_count(&side_a.notes, DMP_REL_EVENT_RESULT) == 1);
     return 0;
 }
 
@@ -2389,6 +2673,10 @@ int main(void)
     failed |= test_selective_and_retry_all();
     failed |= test_large_result_slices();
     failed |= test_probe_rejection();
+    failed |= test_data_fenced_ack();
+    failed |= test_data_early_acceptance_release();
+    failed |= test_ack_waits_for_return_slot();
+    failed |= test_result_ack_waits_for_return_slot();
     failed |= test_shared_engine_peer_routes();
     failed |= test_shared_poll_peer_fairness();
     if (failed != 0) {

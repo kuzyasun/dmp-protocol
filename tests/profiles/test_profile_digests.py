@@ -21,7 +21,8 @@ class ProfileDigestGeneratorTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.deployments = self.root / "profiles" / "deployments"
         self.deployments.mkdir(parents=True)
-        (self.deployments / "alpha.json").write_bytes(b'{"id":"alpha"}\n')
+        fixture = ROOT / "tests" / "profiles" / "fixtures" / "direct.json"
+        (self.deployments / "alpha.json").write_bytes(fixture.read_bytes() + b" \r\n")
         (self.deployments / "resource-inputs.json").write_text("{}\n", encoding="utf-8")
         self.index = self.deployments / "digests.json"
         self.valid = {
@@ -83,6 +84,15 @@ class ProfileDigestGeneratorTests(unittest.TestCase):
         result = self.invoke()
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertEqual(self.valid, json.loads(self.index.read_text(encoding="utf-8")))
+
+    def test_regeneration_refuses_to_pin_invalid_original_bytes(self):
+        manifest = self.deployments / "alpha.json"
+        manifest.write_bytes(manifest.read_bytes().replace(b"DMP-test-manifest/1.2", b"DMP-test-manifest/1.1"))
+        before = self.index.read_bytes()
+        result = self.invoke()
+        self.assertEqual(1, result.returncode)
+        self.assertIn("alpha.json: schema $.contract", result.stderr)
+        self.assertEqual(before, self.index.read_bytes())
 
     def test_unknown_argument_is_rejected_without_writing(self):
         before = self.index.read_bytes()

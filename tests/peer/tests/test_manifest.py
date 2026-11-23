@@ -52,7 +52,7 @@ class ManifestTests(unittest.TestCase):
         path = (Path(__file__).parents[3] / "profiles" / "deployments"
                 / "test-direct-multi-peer-nnpsk0.json")
         manifest = load_manifest("test-direct-multi-peer-nnpsk0.json")
-        self.assertEqual(manifest.values["contract"], "DMP-test-manifest/1.1")
+        self.assertEqual(manifest.values["contract"], "DMP-test-manifest/1.2")
         multi = manifest.values["multi_peer"]
         self.assertEqual(multi["endpoint_node"], 20)
         self.assertEqual(multi["peer_nodes"], [10, 35, 34, 36])
@@ -330,6 +330,7 @@ class ManifestTests(unittest.TestCase):
         radio["limits"]["message_bytes"] = 17
         radio["limits"]["chunk_bytes"] = 8
         radio["services"][1]["request_bytes"] = 17
+        radio["services"][1]["data"]["max_bytes"] = 17
         radio["services"][1]["result_bytes"] = 17
         endpoint = next(resource for resource in radio["resources"]
                         if resource["role"] == "endpoint")
@@ -381,6 +382,7 @@ class ManifestTests(unittest.TestCase):
         value = json.loads(path.read_bytes())
         value["relays"] = []
         value["binding"]["ttl"] = 0
+        value["timing"]["receipt_repeat_gap_ms"] = 0
         value["resources"] = [resource for resource in value["resources"]
                                if resource["role"] != "relay"]
         parse_manifest(json.dumps(value).encode())

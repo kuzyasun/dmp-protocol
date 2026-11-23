@@ -203,15 +203,15 @@ class P21DSelectiveIntegrationTests(unittest.TestCase):
     def test_selective_protected_frames_fit_at_maximum_packet_number(self) -> None:
         initiator, responder = self.pair()
         self.grant_service2_freshness(initiator, responder)
-        initiator.association.next_send_pn = MAX_PN - 1
+        initiator.association.next_send_pn = MAX_PN - 7
         outgoing: list[Any] = []
         sequence = initiator._queue_data_transfer(
-            2, bytes(range(64)), ack_req=True, out=outgoing
+            2, bytes(range(256)), ack_req=True, out=outgoing
         )
         initial = extract_and_settle(initiator, outgoing, at_ms=201)
         self.assertEqual(
             [parse_frame(wire).security.packet_number for wire in initial],
-            [MAX_PN - 1, MAX_PN],
+            list(range(MAX_PN - 7, MAX_PN + 1)),
         )
         self.assertTrue(all(len(wire) <= initiator.forward_mtu for wire in initial))
 
@@ -396,11 +396,11 @@ class P21DSelectiveIntegrationTests(unittest.TestCase):
     def test_fragmented_data_repairs_and_ack_clears_transfer(self) -> None:
         initiator, responder = self.pair()
         self.grant_service2_freshness(initiator, responder)
-        payload = bytes((index * 7) % 256 for index in range(160))
+        payload = bytes((index * 7) % 256 for index in range(256))
         outgoing: list[Any] = []
         sequence = initiator._queue_data_transfer(2, payload, ack_req=True, out=outgoing)
         data_wires = extract_and_settle(initiator, outgoing, at_ms=201)
-        self.assertEqual(len(data_wires), 5)
+        self.assertEqual(len(data_wires), 8)
         transfer = initiator.outgoing_data[(initiator.association.h, sequence)]
         self.assertEqual(transfer.selective_state.frames_remaining, 0)
 
@@ -427,7 +427,7 @@ class P21DSelectiveIntegrationTests(unittest.TestCase):
         data_events, ack_wires = send_receive(responder, repairs, start_ms=repair_at + 10)
         self.assertTrue(any(
             isinstance(event, ApplicationEvent)
-            and event.kind == "request_accepted"
+            and event.kind == "data_received"
             and event.payload == payload
             for event in data_events
         ))
@@ -440,13 +440,13 @@ class P21DSelectiveIntegrationTests(unittest.TestCase):
         for endpoint in (initiator, responder):
             endpoint.manifest.values["security"]["episode_attempts"] = 2
         self.grant_service2_freshness(initiator, responder)
-        payload = bytes((index * 19) & 0xFF for index in range(160))
+        payload = bytes((index * 19) & 0xFF for index in range(256))
         outgoing: list[Any] = []
         sequence = initiator._queue_data_transfer(
             2, payload, ack_req=True, out=outgoing
         )
         data_wires = extract_and_settle(initiator, outgoing, at_ms=201)
-        self.assertEqual(len(data_wires), 5)
+        self.assertEqual(len(data_wires), 8)
         partial = [wire for wire in data_wires
                    if parse_frame(wire).fragment.index not in (1, 4)]
         receive_events, _ = send_receive(responder, partial, start_ms=300)
@@ -499,7 +499,7 @@ class P21DSelectiveIntegrationTests(unittest.TestCase):
             endpoint.manifest.values["security"]["episode_attempts"] = 2
         self.grant_service2_freshness(initiator, responder)
 
-        payload = bytes((index * 23) & 0xFF for index in range(160))
+        payload = bytes((index * 23) & 0xFF for index in range(256))
         old_events: list[Any] = []
         old_sequence = initiator._queue_data_transfer(
             2, payload, ack_req=True, out=old_events
@@ -579,12 +579,12 @@ class P21DSelectiveIntegrationTests(unittest.TestCase):
         initiator, responder = self.pair()
         self.grant_service2_freshness(initiator, responder)
         initiator.handle(Advance(now_ms=200))
-        payload = bytes(range(64))
+        payload = bytes(range(256))
         outgoing: list[Any] = []
         sequence = initiator._queue_data_transfer(2, payload, ack_req=True, out=outgoing)
         initial = extract_and_settle(initiator, outgoing, at_ms=201)
         state = initiator.outgoing_data[(initiator.association.h, sequence)].selective_state
-        self.assertEqual(len(initial), 2)
+        self.assertEqual(len(initial), 8)
 
         probe_at = state.started_at_ms + 4352
         probes = extract_and_settle(
@@ -593,15 +593,15 @@ class P21DSelectiveIntegrationTests(unittest.TestCase):
             at_ms=probe_at + 1,
         )
         self.assertEqual(len(probes), 1)
-        self.assertEqual(parse_frame(probes[0]).fragment.index, 1)
+        self.assertEqual(parse_frame(probes[0]).fragment.index, 7)
         self.assertGreater(
             parse_frame(probes[0]).security.packet_number,
-            parse_frame(initial[1]).security.packet_number,
+            parse_frame(initial[-1]).security.packet_number,
         )
         key = (1, 20, initiator.association.local_epoch, sequence)
         probe_events, _ = send_receive(responder, probes, start_ms=probe_at + 10)
         self.assertFalse(any(isinstance(event, ApplicationEvent) for event in probe_events))
-        self.assertEqual(responder.reassembly.active[key].received_indices, {1})
+        self.assertEqual(responder.reassembly.active[key].received_indices, {7})
 
         status_at = probe_at + 10 + 2072
         status = extract_and_settle(
@@ -612,7 +612,7 @@ class P21DSelectiveIntegrationTests(unittest.TestCase):
         status = [wire for wire in status if parse_frame(wire).message_type == 8]
         self.assertEqual(len(status), 1)
         initiator.handle(Receive(link=0, bytes=status[0], at_ms=status_at + 2))
-        self.assertEqual(state.pending_mask, 0x01)
+        self.assertEqual(state.pending_mask, 0x7F)
 
         repair_at = state.started_at_ms + 8704
         repairs = extract_and_settle(
@@ -620,11 +620,11 @@ class P21DSelectiveIntegrationTests(unittest.TestCase):
             initiator.handle(Advance(now_ms=repair_at)),
             at_ms=repair_at + 1,
         )
-        self.assertEqual([parse_frame(wire).fragment.index for wire in repairs], [0])
+        self.assertEqual([parse_frame(wire).fragment.index for wire in repairs], list(range(7)))
         accepted, acknowledgements = send_receive(responder, repairs, start_ms=repair_at + 10)
         self.assertTrue(any(
             isinstance(event, ApplicationEvent)
-            and event.kind == "request_accepted"
+            and event.kind == "data_received"
             and event.payload == payload
             for event in accepted
         ))
@@ -636,12 +636,12 @@ class P21DSelectiveIntegrationTests(unittest.TestCase):
         initiator, responder = self.pair()
         self.grant_service2_freshness(initiator, responder)
         initiator.handle(Advance(now_ms=200))
-        payload = bytes(range(64))
+        payload = bytes(range(256))
         outgoing: list[Any] = []
         sequence = initiator._queue_data_transfer(2, payload, ack_req=True, out=outgoing)
         initial = extract_and_settle(initiator, outgoing, at_ms=201)
-        first_slice = [wire for wire in initial if parse_frame(wire).fragment.index == 0]
-        second_slice = next(wire for wire in initial if parse_frame(wire).fragment.index == 1)
+        first_slice = [wire for wire in initial if parse_frame(wire).fragment.index < 7]
+        second_slice = next(wire for wire in initial if parse_frame(wire).fragment.index == 7)
         send_receive(responder, first_slice, start_ms=300)
 
         # Build an authenticated status, but let the remaining original slice and
@@ -656,7 +656,7 @@ class P21DSelectiveIntegrationTests(unittest.TestCase):
         accepted, acknowledgements = send_receive(responder, [second_slice], start_ms=2400)
         self.assertTrue(any(
             isinstance(event, ApplicationEvent)
-            and event.kind == "request_accepted"
+            and event.kind == "data_received"
             and event.payload == payload
             for event in accepted
         ))
@@ -676,12 +676,12 @@ class P21DSelectiveIntegrationTests(unittest.TestCase):
         initiator, responder = self.pair()
         self.grant_service2_freshness(initiator, responder)
         initiator.handle(Advance(now_ms=200))
-        payload = bytes(range(64))
+        payload = bytes(range(256))
         outgoing: list[Any] = []
         sequence = initiator._queue_data_transfer(2, payload, ack_req=True, out=outgoing)
         initial = extract_and_settle(initiator, outgoing, at_ms=201)
         state = initiator.outgoing_data[(initiator.association.h, sequence)].selective_state
-        last_slice = next(wire for wire in initial if parse_frame(wire).fragment.index == 1)
+        last_slice = next(wire for wire in initial if parse_frame(wire).fragment.index == 7)
         send_receive(responder, [last_slice], start_ms=300)
 
         lost_status = extract_and_settle(
@@ -701,7 +701,7 @@ class P21DSelectiveIntegrationTests(unittest.TestCase):
             at_ms=probe_at + 1,
         )
         self.assertEqual(len(probes), 1)
-        self.assertEqual(parse_frame(probes[0]).fragment.index, 1)
+        self.assertEqual(parse_frame(probes[0]).fragment.index, 7)
         send_receive(responder, probes, start_ms=probe_at + 10)
 
         new_status_at = probe_at + 10 + 2072
@@ -712,18 +712,18 @@ class P21DSelectiveIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(len(new_status), 1)
         initiator.handle(Receive(link=0, bytes=new_status[0], at_ms=new_status_at + 2))
-        self.assertEqual(state.pending_mask, 0x01)
+        self.assertEqual(state.pending_mask, 0x7F)
         repair_at = state.started_at_ms + 8704
         repairs = extract_and_settle(
             initiator,
             initiator.handle(Advance(now_ms=repair_at)),
             at_ms=repair_at + 1,
         )
-        self.assertEqual([parse_frame(wire).fragment.index for wire in repairs], [0])
+        self.assertEqual([parse_frame(wire).fragment.index for wire in repairs], list(range(7)))
         accepted, acknowledgements = send_receive(responder, repairs, start_ms=repair_at + 10)
         self.assertTrue(any(
             isinstance(event, ApplicationEvent)
-            and event.kind == "request_accepted"
+            and event.kind == "data_received"
             and event.payload == payload
             for event in accepted
         ))
@@ -735,12 +735,12 @@ class P21DSelectiveIntegrationTests(unittest.TestCase):
         initiator, responder = self.pair()
         self.grant_service2_freshness(initiator, responder)
         initiator.handle(Advance(now_ms=200))
-        payload = bytes(range(96))
+        payload = bytes(range(256))
         outgoing: list[Any] = []
         sequence = initiator._queue_data_transfer(2, payload, ack_req=True, out=outgoing)
         initial = extract_and_settle(initiator, outgoing, at_ms=201)
         state = initiator.outgoing_data[(initiator.association.h, sequence)].selective_state
-        self.assertEqual([parse_frame(wire).fragment.index for wire in initial], [0, 1, 2])
+        self.assertEqual([parse_frame(wire).fragment.index for wire in initial], list(range(8)))
 
         _, _ = send_receive(
             responder,
@@ -762,7 +762,7 @@ class P21DSelectiveIntegrationTests(unittest.TestCase):
             at_ms=repair_at + 1,
         )
         self.assertEqual([parse_frame(wire).fragment.index for wire in dropped_repair], [1])
-        self.assertEqual(responder.reassembly.active[(1, 20, initiator.association.local_epoch, sequence)].received_indices, {0, 2})
+        self.assertEqual(responder.reassembly.active[(1, 20, initiator.association.local_epoch, sequence)].received_indices, set(range(8)) - {1})
 
         probe_at = state.started_at_ms + 8704
         probe = extract_and_settle(
@@ -770,7 +770,7 @@ class P21DSelectiveIntegrationTests(unittest.TestCase):
             initiator.handle(Advance(now_ms=probe_at)),
             at_ms=probe_at + 1,
         )
-        self.assertEqual([parse_frame(wire).fragment.index for wire in probe], [2])
+        self.assertEqual([parse_frame(wire).fragment.index for wire in probe], [7])
         send_receive(responder, probe, start_ms=probe_at + 10)
         next_status_at = probe_at + 10 + 2072
         next_status = extract_and_settle(
@@ -799,7 +799,7 @@ class P21DSelectiveIntegrationTests(unittest.TestCase):
         initiator, responder = self.pair()
         self.grant_service2_freshness(initiator, responder)
         initiator.handle(Advance(now_ms=200))
-        payload = bytes(range(64))
+        payload = bytes(range(256))
         outgoing: list[Any] = []
         sequence = initiator._queue_data_transfer(2, payload, ack_req=True, out=outgoing)
         initial = extract_and_settle(initiator, outgoing, at_ms=201)
@@ -807,7 +807,7 @@ class P21DSelectiveIntegrationTests(unittest.TestCase):
 
         accepted, lost_ack = send_receive(responder, initial, start_ms=300)
         self.assertEqual(sum(
-            isinstance(event, ApplicationEvent) and event.kind == "request_accepted"
+            isinstance(event, ApplicationEvent) and event.kind == "data_received"
             for event in accepted
         ), 1)
         self.assertEqual(len(lost_ack), 1)
@@ -820,7 +820,7 @@ class P21DSelectiveIntegrationTests(unittest.TestCase):
             initiator.handle(Advance(now_ms=probe_at)),
             at_ms=probe_at + 1,
         )
-        self.assertEqual([parse_frame(wire).fragment.index for wire in probe], [1])
+        self.assertEqual([parse_frame(wire).fragment.index for wire in probe], [7])
         self.assertGreater(
             parse_frame(probe[0]).security.packet_number,
             max(parse_frame(wire).security.packet_number for wire in initial),
@@ -829,7 +829,7 @@ class P21DSelectiveIntegrationTests(unittest.TestCase):
             responder, probe, start_ms=probe_at + 10
         )
         self.assertFalse(any(
-            isinstance(event, ApplicationEvent) and event.kind == "request_accepted"
+            isinstance(event, ApplicationEvent) and event.kind == "data_received"
             for event in duplicate_events
         ))
         self.assertEqual(len(retry_acks), 1)
@@ -888,9 +888,9 @@ class P21DSelectiveIntegrationTests(unittest.TestCase):
         self.grant_service2_freshness(initiator, responder)
         initiator.handle(Advance(now_ms=200))
         outgoing: list[Any] = []
-        sequence = initiator._queue_data_transfer(2, bytes(range(64)), ack_req=True, out=outgoing)
+        sequence = initiator._queue_data_transfer(2, bytes(range(256)), ack_req=True, out=outgoing)
         initial = extract_and_settle(initiator, outgoing, at_ms=201)
-        self.assertEqual(len(initial), 2)
+        self.assertEqual(len(initial), 8)
         state = initiator.outgoing_data[(initiator.association.h, sequence)].selective_state
 
         events = initiator.handle(Advance(now_ms=state.horizon_at_ms))

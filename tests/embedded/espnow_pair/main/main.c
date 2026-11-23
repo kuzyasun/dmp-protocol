@@ -190,8 +190,8 @@ static void log_ready(void)
            ESP_NOW_MAX_DATA_LEN, PAIR_MAX_PEERS);
 }
 
-static int build_telem(uint32_t sequence, size_t payload_length,
-                       uint8_t output[PAIR_CORE_MTU_BYTES], size_t *written)
+static int build_data_probe(uint32_t sequence, size_t payload_length,
+                            uint8_t output[PAIR_CORE_MTU_BYTES], size_t *written)
 {
     uint8_t payload[PAIR_MAX_PAYLOAD_BYTES];
     dmp_frame_spec frame;
@@ -204,7 +204,7 @@ static int build_telem(uint32_t sequence, size_t payload_length,
         payload[i] = (uint8_t)((sequence * 31U + (uint32_t)i * 17U) & 0xffU);
     }
     memset(&frame, 0, sizeof frame);
-    frame.fields.type = DMP_TYPE_TELEM;
+    frame.fields.type = DMP_TYPE_DATA;
     frame.fields.options = DMP_OPT_SEQ;
     frame.fields.seq = sequence;
     frame.payload.data = payload;
@@ -219,7 +219,7 @@ static int validate_core(const uint8_t *bytes, size_t length, uint32_t *sequence
     dmp_frame_view view;
     dmp_parse_result parsed = dmp_core_parse((dmp_bytes){bytes, length},
                                               &g_core_limits, &view);
-    if (parsed.status != DMP_OK || view.fields.type != DMP_TYPE_TELEM ||
+    if (parsed.status != DMP_OK || view.fields.type != DMP_TYPE_DATA ||
         (view.fields.options & DMP_OPT_SEQ) == 0U || sequence == NULL) {
         return 0;
     }
@@ -384,7 +384,7 @@ static int start_probe(uint32_t sequence, size_t payload_length)
     size_t length = 0U;
     char peer[18];
     char session[PAIR_SESSION_BYTES * 2U + 1U];
-    if (!build_telem(sequence, payload_length, g_state.expected, &length) ||
+    if (!build_data_probe(sequence, payload_length, g_state.expected, &length) ||
         length > sizeof g_state.expected || length > ESP_NOW_MAX_DATA_LEN) {
         log_command_error("core-frame-exceeds-packet-limit");
         return 0;
@@ -617,7 +617,7 @@ static void handle_rx(const wifi_event *event)
         return;
     }
     if (!validate_core(event->bytes, event->length, &sequence)) {
-        printf("{\"event\":\"rx_rejected\",\"reason\":\"invalid-core-telemetry\","
+        printf("{\"event\":\"rx_rejected\",\"reason\":\"invalid-core-data\","
                "\"core_frame_bytes\":%u}\n", (unsigned)event->length);
         return;
     }

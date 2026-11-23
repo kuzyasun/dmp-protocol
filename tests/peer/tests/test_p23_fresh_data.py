@@ -51,7 +51,7 @@ class TestP23FreshData(unittest.TestCase):
 
     def _assert_not_dispatched(self, receiver, events: list[Any]) -> None:
         self.assertFalse(any(
-            isinstance(event, ApplicationEvent) and event.kind == "request_accepted"
+            isinstance(event, ApplicationEvent) and event.kind == "data_received"
             for event in events
         ))
         self.assertEqual(receiver.reassembly.active, {})
@@ -62,25 +62,25 @@ class TestP23FreshData(unittest.TestCase):
 
     def test_freshness_token_is_bound_to_one_fragmented_data_message(self) -> None:
         _, sender, receiver, token = self._pair_and_grant()
-        payload = bytes((index * 13 + 5) & 0xFF for index in range(65))
+        payload = bytes((index * 13 + 5) & 0xFF for index in range(257))
         outgoing: list[Any] = []
         seq = sender._queue_data_transfer(2, payload, ack_req=True, out=outgoing)
         self.assertIsNone(sender.active_freshness_token)
         wires = helpers.extract_and_settle(sender, outgoing, at_ms=230)
-        self.assertEqual(len(wires), 3)
+        self.assertEqual(len(wires), 9)
         parsed = [parse_frame(wire) for wire in wires]
         self.assertTrue(all(frame.sequence == seq for frame in parsed))
         self.assertTrue(all(frame.fragment is not None for frame in parsed))
         self.assertEqual(
             [next(ext.value for ext in frame.extensions if ext.extension_id == 6)
              for frame in parsed],
-            [token, token, token],
+            [token] * len(wires),
         )
 
         events, _ = self._receive_data(receiver, wires, start_ms=300)
         accepted = [
             event for event in events
-            if isinstance(event, ApplicationEvent) and event.kind == "request_accepted"
+            if isinstance(event, ApplicationEvent) and event.kind == "data_received"
         ]
         self.assertEqual(len(accepted), 1)
         self.assertEqual((accepted[0].service_id, accepted[0].payload), (2, payload))
@@ -123,10 +123,10 @@ class TestP23FreshData(unittest.TestCase):
                     receiver, frames, start_ms=receive_at
                 )
                 self._assert_not_dispatched(receiver, events)
-                self.assertTrue(replies, "rejected DATA must produce a terminal protocol response")
+                self.assertEqual(replies, [], "rejected DATA must not receive an acceptance ACK")
                 self.assertFalse(any(
                     isinstance(event, ApplicationEvent)
-                    and event.kind == "request_accepted"
+                    and event.kind == "data_received"
                     for event in events
                 ))
 
@@ -156,7 +156,7 @@ class TestP23FreshData(unittest.TestCase):
         events, _ = self._receive_data(receiver, wires, start_ms=200)
         self.assertTrue(any(
             isinstance(event, ApplicationEvent)
-            and event.kind == "request_accepted"
+            and event.kind == "data_received"
             and event.service_id == 2
             and event.payload == payload
             for event in events

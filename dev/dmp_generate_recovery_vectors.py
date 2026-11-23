@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SECURITY = ROOT / "docs" / "DMP_v2_Security_Test_Vectors.json"
 OUTPUT = ROOT / "docs" / "DMP_v2_Recovery_Test_Vectors.json"
 PROTOCOL = "Noise_NNpsk0_25519_ChaChaPoly_SHA256"
-PINNED_HASH = "a786c7e69cf80b08aafd8d20bcc5efc4fa30968643fa49ae1ad8452cf99844cf"
+PINNED_HASH = "7956e5afb9206ca64f5e33035d313060760397867ae0ee5311f35794320f717a"
 AAD_LABEL = b"DMP2-SEC1-DATA"
 ILLUSTRATIVE = "480ac109010107050105"
 
@@ -346,7 +346,7 @@ def main():
             "library_parse": "ok", "library_role": "ok",
         })
     document = {
-        "specification": "DMP v2 revision 10 / SEC-1 revision 5 / SELECTIVE-32 revision 1",
+        "specification": "DMP v2 revision 12 / SEC-1 revision 6 / SELECTIVE-32 revision 2",
         "warning": "PUBLIC TEST KEYS ONLY. These fixtures are not a live association, an endpoint, or physical transport.",
         "provenance": {
             "generator": "dev/dmp_generate_recovery_vectors.py",

@@ -6,7 +6,6 @@ driver does not parse JSON. Invalid manifests stay in tests/profiles.
 """
 
 import hashlib
-import json
 import subprocess
 import sys
 from pathlib import Path
@@ -24,8 +23,32 @@ DEPLOYMENTS = (
     "radio-xx.json",
     "test-radio-retry-all-nnpsk0.json",
     "test-radio-retry-all-xx.json",
+    "test-direct-data-both-none.json",
+    "test-direct-data-both-nnpsk0.json",
 )
 RECOVERY = {"retry-all": 0, "selective-32": 1}
+DATA_MODE = {"best-effort": 1, "acknowledged": 2}
+DATA_LIMITS = ("data_local_attempts", "data_completions_per_peer")
+DATA_TIMERS = ("data_local_lifetime_ms", "data_completion_ms", "data_settle_ms",
+               "receipt_repeat_gap_ms")
+FRESHNESS_FIELDS = ("lease_ms", "grant_delivery_age_ms", "tokens_per_association",
+                    "tokens_per_principal", "grant_requests_per_pair", "token_record_ms",
+                    "grant_result_ms")
+SERVICE_POLICY_FIELDS = ("max_bytes", "processing_ms", "modes", "best_effort_fragmentation",
+                         "validate")
+
+
+def c_grants(document, symbol):
+    permits = {"data": "DATA", "result": "RESULT", "read": "REQ", "status": "REQ", "req": "REQ"}
+    lines = [f"static const dmp_endpoint_grant {symbol}[] = {{"]
+    for service in document["services"]:
+        for grant in service["acl"]:
+            mask = " | ".join(f"DMP_ENDPOINT_PERMIT_{key}" for key in
+                              sorted({permits[action] for action in grant["actions"]}))
+            lines.append(f"    {{ {grant['node']}U, {service['id']}U, {mask} }},")
+    for node in document["freshness"]["grant_nodes"]:
+        lines.append(f"    {{ {node}U, 0U, DMP_ENDPOINT_PERMIT_CONTROL }},")
+    return [*lines, "};"]
 FIELDS = (
     "sha256",
     "namespace_id",
@@ -83,6 +106,13 @@ FIELDS = (
     "synchronous_completion",
     "origin_route",
     "origin_ttl",
+    "security_mode",
+    "frame_tx_ms",
+    "freshness_required_mask",
+    *(f"freshness_{name}" for name in FRESHNESS_FIELDS),
+    *DATA_LIMITS,
+    *DATA_TIMERS,
+    *(f"data{index}_{name}" for index in range(2) for name in SERVICE_POLICY_FIELDS),
 )
 
 
@@ -106,6 +136,17 @@ def typed_fields(raw, document):
     if len(identity["nodes"]) != 2 or len(services) != 2:
         raise AssertionError("deployment is not the fixed node/service pair")
     digest = hashlib.sha256(raw).hexdigest()
+    data_fields = {}
+    for index, service in enumerate(services):
+        data = service["data"]
+        policy = {
+            "max_bytes": data["max_bytes"],
+            "processing_ms": service["processing_ms"],
+            "modes": sum(DATA_MODE[mode] for mode in data["modes"]),
+            "best_effort_fragmentation": int(data["best_effort_fragmentation"]),
+            "validate": int(service["schema"] == "DMP-reference/SAMPLE-1/4"),
+        }
+        data_fields.update({f"data{index}_{key}": value for key, value in policy.items()})
     return {
         "sha256": digest,
         "namespace_id": int(identity["namespace"]),
@@ -163,6 +204,14 @@ def typed_fields(raw, document):
         "synchronous_completion": 1 if binding["synchronous_completion"] else 0,
         "origin_route": validator.origin_route_of(document),
         "origin_ttl": validator.origin_ttl_of(document),
+        "security_mode": int(document["security"]["mode"] == "SEC-1"),
+        "frame_tx_ms": binding["frame_tx_ms"],
+        "freshness_required_mask": sum(1 << index for index, service in enumerate(services)
+                                       if service["freshness"]),
+        **{f"freshness_{key}": document["freshness"][key] for key in FRESHNESS_FIELDS},
+        **{key: limits[key] for key in DATA_LIMITS},
+        **{key: timing[key] for key in DATA_TIMERS},
+        **data_fields,
     }
 
 
@@ -188,10 +237,9 @@ def expect_deployment(executable, name):
     path = ROOT / "profiles" / "deployments" / name
     raw = path.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
-    python_result = validator.validate_bytes(raw)
+    document, python_result = validator.validate_manifest_bytes(raw)
     if python_result["sha256"] != digest:
         raise AssertionError(f"{name}: validator digest is not hashlib of the file bytes")
-    document = json.loads(raw.decode("utf-8"))
     fields = typed_fields(raw, document)
     if fields["sha256"] != digest:
         raise AssertionError(f"{name}: typed digest was not the original-byte hash")

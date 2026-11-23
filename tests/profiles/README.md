@@ -25,9 +25,10 @@ Stream R encodes the direct 256-byte path to `256 + 4 + floor(260/254) + 2 = 263
 
 The retry-all response floor is `F + receipt + R = 20 + 110 + 20 = 150 ms`.
 Selective recovery raises it to `max(150, 2F + burst + guard + feedback + R,
-2R + burst + guard + feedback + F) = 430 ms`. Freshness must last through
-grant delivery age, queue, send horizon and worst directional delay:
-`100 + 64 + 960 + 20 = 1144 ms` for routed manifests and 1044 ms for direct.
+2R + burst + guard + feedback + F) = 430 ms`. Routed freshness grants must last
+past `100 + 64 + 960 + 20 + 10 = 1154 ms`, covering grant delivery, queueing,
+send horizon, maximum directional delay and final pre-acceptance processing.
+The direct fixture disables freshness.
 The serialized transfer reserves `bursts * (application fragments + bootstrap
 fragments) + statuses + receipts`: 14 frames for retry-all, 16 selective.
 
@@ -45,6 +46,11 @@ records (54 for retry-all). The 32-byte records use 1792 bytes (1728 for
 retry-all); 13 one-byte component reservations add 13 bytes, and control plus
 adapter buffers add `2 * 256 = 512` bytes, for 2317 bytes total (2253 for
 retry-all). The checked-in totals are in `expected.json`.
+
+The deployment tests exercise the manifest 1.2 DATA mode and ACL split, the
+directional one-frame MTU boundary, the best-effort completion subquota and
+physical row storage charge in both positive profiles, and the repeat ACK gap,
+forwarding count, and expiry at relay hops.
 
 The suite checks only the offline validator contract. It does not simulate a
 protocol, prove a physical link's delay promises, or establish embedded RAM

@@ -108,14 +108,6 @@ typedef struct {
                                                  uint32_t wire_status,
                                                  const uint8_t *payload,
                                                  size_t payload_len);
-
-    /* Admit one best-effort SAMPLE-1 telemetry item. ACCEPTED means the
-     * endpoint has taken ownership under its bounded queue policy. */
-    dmp_sample1_port_result (*publish_telem)(void *user,
-                                             dmp_sample1_principal principal,
-                                             uint64_t sample_epoch,
-                                             uint32_t sample_index,
-                                             const uint8_t payload[DMP_SAMPLE1_TELEM_BYTES]);
 } dmp_sample1_epoch_owner_ports;
 
 typedef struct {
@@ -158,11 +150,15 @@ dmp_sample1_owner_result dmp_sample1_epoch_owner_accept_read(
     dmp_reliability_handle request_handle, dmp_message_key request,
     dmp_time_ms now);
 
-/* Publish one value under the active epoch. Index exhaustion automatically
- * reserves/fences/activates a fresh epoch before publishing index 1. Any
- * non-accepted lifecycle or publication result permanently stops this owner. */
+/* Commit one value under the active epoch. Index exhaustion automatically
+ * reserves/fences/activates a fresh epoch before committing index 1. Publication
+ * admission is owned by the application scheduler after the commit. */
 dmp_sample1_owner_result dmp_sample1_epoch_owner_publish(
     dmp_sample1_epoch_owner *owner, uint32_t value, dmp_time_ms now);
+
+/* Encode the SAMPLE-1 sample bytes also carried after the READ result opcode. */
+void dmp_sample1_encode_sample(uint8_t payload[DMP_SAMPLE1_TELEM_BYTES],
+                               uint64_t epoch, uint32_t index, uint32_t value);
 
 #ifdef __cplusplus
 }

@@ -25,7 +25,7 @@ class Manifest:
 _DEPLOYMENTS = Path(__file__).resolve().parents[3] / "profiles" / "deployments"
 _FROZEN = json.loads((_DEPLOYMENTS / "digests.json").read_text(encoding="utf-8"))["manifests"]
 _R7_TOMBSTONE_PRESSURE_SHA256 = (
-    "0ab102c8b13b99b506539a78a87bf5f0c4f54d9c3e7c04dfd59235a177957ae3"
+    "0366bf0c1de813b9cad3bedff5b2d074d16ba62c897b3e481dd1fdaf3abaa698"
 )
 
 
@@ -229,14 +229,16 @@ def _check_contract_feasibility(value: dict[str, Any]) -> None:
 
     profile_key = (profile["owner"], profile["id"], profile["revision"])
     direct_profiles = {
-        ("DMP-reference", "DIRECT-1", 5),
+        ("DMP-reference", "DIRECT-1", 6),
+        ("DMP-test", "TEST-DIRECT-DATA-BOTH-NONE", 1),
+        ("DMP-test", "TEST-DIRECT-DATA-BOTH-NNPSK0", 1),
         ("DMP-test", "TEST-DIRECT-ASYNC", 1),
         ("DMP-test", "TEST-DIRECT-MINIMAL-128", 1),
         ("DMP-test", "TEST-DIRECT-MINIMAL-256", 1),
         ("DMP-test", "TEST-DIRECT-SAMPLE-RETRY-2", 1),
     }
     radio_profiles = {
-        ("DMP-reference", "RADIO-1", 5),
+        ("DMP-reference", "RADIO-1", 6),
         ("DMP-test", "TEST-RADIO-N2", 1),
         ("DMP-test", "TEST-RADIO-RETRY-ALL", 1),
     }
@@ -310,7 +312,7 @@ def _check_contract_feasibility(value: dict[str, Any]) -> None:
     require((sample_service["schema"], sample_service["service_encoding"],
              sample_service["freshness"], sample_service["request_bytes"],
              sample_service["result_bytes"]) ==
-            ("DMP-reference/SAMPLE-1/3", "omitted", False, 1, 17),
+            ("DMP-reference/SAMPLE-1/4", "omitted", False, 1, 17),
             "service", "$.services[0]", "service 1 must retain the SAMPLE-1 contract")
     require((opaque_service["schema"], opaque_service["service_encoding"],
              opaque_service["idempotent"]) ==
@@ -325,14 +327,32 @@ def _check_contract_feasibility(value: dict[str, Any]) -> None:
     sample_acl = {entry["node"]: entry["actions"] for entry in sample_service["acl"]}
     producer = identity["sample_producer"]
     consumers = set(identity["nodes"]) - {producer}
-    expected_sample_acl = ({producer: ["produce", "result"]}
+    expected_sample_acl = ({producer: ["data", "result"]}
                            | {node: ["read", "status"] for node in consumers})
     require(sample_acl == expected_sample_acl,
             "service", "$.services[0].acl", "SAMPLE-1 producer/consumer ACL is inconsistent")
     opaque_acl = {entry["node"]: entry["actions"] for entry in opaque_service["acl"]}
-    require(opaque_acl == {node: ["data", "result"] for node in identity["nodes"]},
-            "service", "$.services[1].acl", "opaque test service requires its fixed two-node ACL")
-    require(value["sample"]["telemetry_bytes"] == 16
+    opaque_actions = (["req", "data", "result"], ["data", "result"])
+    require(all(actions == opaque_actions[0]
+                or (not none and opaque_service["freshness"] and actions == opaque_actions[1])
+                for actions in opaque_acl.values()),
+            "service", "$.services[1].acl", "opaque test service has an unsupported source grant")
+    dual_data = profile_id in {"TEST-DIRECT-DATA-BOTH-NONE", "TEST-DIRECT-DATA-BOTH-NNPSK0"}
+    require(sample_service["data"] == {
+                "modes": ["best-effort"], "max_bytes": 16, "best_effort_fragmentation": False,
+            },
+            "service", "$.services[0].data", "SAMPLE-1 DATA is best effort and one frame")
+    require(opaque_service["data"] == {
+                "modes": ["best-effort", "acknowledged"] if dual_data else ["acknowledged"],
+                "max_bytes": opaque_service["request_bytes"],
+                "best_effort_fragmentation": dual_data,
+            },
+            "service", "$.services[1].data", "DATA policy disagrees with the admitted family")
+    if dual_data:
+        require(none == profile_id.endswith("-NONE") and not opaque_service["freshness"]
+                and (none or security.get("noise_mode") == "NNpsk0"),
+                "profile", "$.security", "dual DATA profile security or S7 policy is inconsistent")
+    require(value["sample"]["data_bytes"] == 16
             and value["sample"]["read_request_bytes"] == 1
             and value["sample"]["read_result_bytes"] == 17
             and value["sample"]["status_request_bytes"] == 1
@@ -498,6 +518,23 @@ def _check_contract_feasibility(value: dict[str, Any]) -> None:
                 "schedule", "$.timing.max_status", "selective status quota must cover each burst opportunity")
     require(timing["receipt_limit"] >= timing["max_bursts"],
             "schedule", "$.timing.receipt_limit", "receipt quota must cover each admitted burst")
+    require(timing["data_local_lifetime_ms"] == queue + burst
+            and timing["data_settle_ms"] == queue + binding["frame_tx_ms"] + longest + margin
+            and limits["data_local_attempts"] == 2,
+            "timing", "$.timing", "DATA local submission or settlement bounds are inconsistent")
+    completion_ms = timing["data_completion_ms"]
+    completion_slots = limits["data_completions_per_peer"]
+    if dual_data:
+        minimum_span = 2 * period
+        require(completion_ms >= timing["data_local_lifetime_ms"] + longest + margin
+                and 2 + (completion_ms - 1) // minimum_span
+                <= completion_slots <= limits["assembly_tombstones_per_peer"],
+                "timing", "$.timing.data_completion_ms", "DATA completion horizon and capacity disagree")
+    else:
+        require(completion_ms == completion_slots == 0,
+                "timing", "$.timing.data_completion_ms", "one-frame best effort uses no completion fence")
+    require(timing["receipt_repeat_gap_ms"] == (timing["receipt_delay_ms"] if value["relays"] else 0),
+            "timing", "$.timing.receipt_repeat_gap_ms", "receipt repeat gap disagrees with the relay path")
     require(timing["collect_ms"] >= horizon + longest
             and timing["assembly_ms"] >= max(horizon + longest, timing["collect_ms"]) + margin
             and timing["inactivity_ms"] == 0,
@@ -525,8 +562,9 @@ def _check_contract_feasibility(value: dict[str, Any]) -> None:
 
     freshness_enabled = freshness["lease_ms"] > 0
     require((freshness["lease_ms"] <= 60000
-             and freshness["grant_delivery_age_ms"] + queue + horizon + longest
-             <= freshness["lease_ms"])
+             and all(freshness["grant_delivery_age_ms"] + queue + horizon + longest
+                     + service["processing_ms"] < freshness["lease_ms"]
+                     for service in services if service["freshness"]))
             if freshness_enabled else
             freshness["grant_delivery_age_ms"] == 0
             and freshness["grant_nodes"] == []
@@ -632,11 +670,16 @@ def _check_contract_feasibility(value: dict[str, Any]) -> None:
                             burst + maximum + copy_tail + cooldown
                             for earlier, later in zip(starts, starts[1:])),
                         "relay", "$.relays", f"{direction} relay cooldown conflicts with source reservations")
+                require(timing["receipt_repeat_gap_ms"] >= maximum - minimum + copy_tail + cooldown,
+                        "relay", "$.timing.receipt_repeat_gap_ms",
+                        "receipt repeats cannot fit the relay arrival and cooldown bounds")
                 require(relay["max_forwards_per_key"] >=
-                        timing["max_bursts"] * (1 + relay["lower_duplicates"]),
+                        max(timing["max_bursts"], timing["receipt_limit"])
+                        * (1 + relay["lower_duplicates"]),
                         "relay", "$.relays.max_forwards_per_key",
                         "relay key limit cannot cover admitted bursts and lower duplicates")
-                app_expiry = (horizon + maximum + copy_tail + margin)
+                app_expiry = (queue + horizon + longest + timing["receipt_delay_ms"]
+                              + maximum + copy_tail + margin)
                 establishment_expiry = (establishment_duration + maximum + copy_tail + margin)
                 require(relay["expiry_ms"] >= max(app_expiry, establishment_expiry),
                         "relay", "$.relays.expiry_ms", "relay expiry is shorter than the admitted transfer envelope")
@@ -672,6 +715,8 @@ def _check_contract_feasibility(value: dict[str, Any]) -> None:
         "assembly", "assembly_tombstone", "result", "history", "correlation", "control",
         "application_queue", "adapter", "stacks", "relay_cache", "freshness_tokens",
     }
+    if dual_data:
+        components.add("assembly_completion")
     if multi_peer_profile:
         components |= {"endpoint_metadata", "peer_state", "identity_context",
                        "stream_decoder", "admission_owner"}
@@ -704,6 +749,9 @@ def _check_contract_feasibility(value: dict[str, Any]) -> None:
                 "resources", "$.resources.charges", "component total exceeds a RAM region limit")
         charge = by_component
         if role == "endpoint":
+            if dual_data:
+                require(charge["assembly_completion"]["count"] >= limits["peers"] * completion_slots,
+                        "resources", "$.resources.charges", "DATA completion record reserve is too small")
             # The contract's simultaneous sender/result/history minima are enforced here.
             service_concurrency = (value["multi_peer"]["shared_endpoint"]["application_operations"]
                                    if multi_peer_profile else

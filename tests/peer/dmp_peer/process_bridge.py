@@ -14,7 +14,7 @@ from typing import Any, TextIO
 
 from .endpoint import PeerEndpoint
 from .events import (
-    Advance, ApplicationEvent, ApplicationRequest, Cancel, Disconnect, Open,
+    Advance, ApplicationData, ApplicationEvent, ApplicationRequest, Cancel, Disconnect, Open,
     PublishSample, Receive, Restart, TxAdmit, TxSubmit, TxTerminal,
 )
 
@@ -111,6 +111,13 @@ def _input_event(value: Any):
             exchange_id=item.get("exchange_id", 0), ack_req=item.get("ack_req", True),
             not_after_ms=item.get("not_after_ms"),
         )
+    if op == "application_data":
+        item = _exact(value, {"op", "service_id", "payload_b64", "ack_req", "at_ms"},
+                      {"freshness_token_b64"})
+        token = (_bytes(item["freshness_token_b64"], 16)
+                 if "freshness_token_b64" in item else None)
+        return ApplicationData(item["service_id"], _bytes(item["payload_b64"], MAX_INPUT_BYTES),
+                               item["ack_req"], item["at_ms"], token)
     if op == "publish_sample":
         item = _exact(value, {"op", "value", "at_ms"})
         return PublishSample(item["value"], item["at_ms"])
@@ -129,7 +136,8 @@ def _event_record(event: Any) -> dict[str, Any]:
         return {"type": "cancel", "handle": event.handle, "generation": event.generation,
                 "at_ms": event.at_ms}
     if isinstance(event, ApplicationEvent):
-        return {"type": "application_event", "kind": event.kind,
+        source = {"source": event.source} if event.source is not None else {}
+        return {"type": "application_event", "kind": event.kind, **source,
                 "service_id": event.service_id, "exchange_id": event.exchange_id,
                 "status": event.status, "payload_b64": base64.b64encode(event.payload).decode("ascii"),
                 "at_ms": event.at_ms}

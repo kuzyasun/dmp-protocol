@@ -13,13 +13,13 @@ const suite = security.vectors.find(item => item.protocol_name === 'Noise_NNpsk0
 const label = Buffer.from('DMP2-SEC1-DATA');
 const illustrative = '480ac109010107050105';
 
-assert.equal(recovery.specification, 'DMP v2 revision 11 / SEC-1 revision 5 / SELECTIVE-32 revision 2');
+assert.equal(recovery.specification, 'DMP v2 revision 12 / SEC-1 revision 6 / SELECTIVE-32 revision 2');
 assert.equal(recovery.supported_suite.cipher, 1);
 assert.equal(recovery.supported_suite.protocol_name, suite.protocol_name);
 assert.match(recovery.supported_suite.excluded, /Cipher 2/);
 assert.equal(recovery.provenance.not_produced_by, 'src/reliability and dmp_core_encode');
 assert.equal(recovery.association.handshake_hash, suite.handshake_hash);
-assert.equal(recovery.association.handshake_hash, 'a786c7e69cf80b08aafd8d20bcc5efc4fa30968643fa49ae1ad8452cf99844cf');
+assert.equal(recovery.association.handshake_hash, '7956e5afb9206ca64f5e33035d313060760397867ae0ee5311f35794320f717a');
 assert.equal(recovery.association.key, suite.r_to_i_key);
 assert.equal(recovery.association.responder_epoch, suite.origin_epochs[1]);
 assert.equal(recovery.illustrative_header.header, illustrative);

@@ -109,7 +109,7 @@ class TestP23S10MutationInterop(unittest.TestCase):
     def test_fresh_pn_changed_payload_duplicate_cannot_replace_data_slice(self) -> None:
         c_endpoint, peer, clock = self.open_pair(b"\x3c" * 32, 0x6D)
         chunk_bytes = c_endpoint.last_state.effective_config["chunk_bytes"]
-        original = bytes((index * 19 + 7) & 0xFF for index in range(chunk_bytes + 23))
+        original = bytes((index * 19 + 7) & 0xFF for index in range(256))
         changed = bytes((original[0] ^ 0x80,)) + original[1:]
         sequence = peer._alloc_seq()
 
@@ -119,8 +119,8 @@ class TestP23S10MutationInterop(unittest.TestCase):
         changed_frames = peer._build_data_frames(
             service_id=2, seq=sequence, payload=changed, ack_req=True
         )
-        self.assertEqual(len(original_frames), 2)
-        self.assertEqual(len(changed_frames), 2)
+        self.assertEqual(len(original_frames), 4)
+        self.assertEqual(len(changed_frames), 4)
 
         original_first = parse_frame(original_frames[0])
         altered_first = parse_frame(changed_frames[0])
@@ -151,7 +151,9 @@ class TestP23S10MutationInterop(unittest.TestCase):
         self.assertEqual(conflict.assembled, 0)
         self.assertEqual(conflict.body, b"")
 
-        completed = self.deliver(c_endpoint, peer, _wire(original_frames[1]), clock)
+        for wire in original_frames[1:-1]:
+            self.assertEqual(self.deliver(c_endpoint, peer, _wire(wire), clock).assembled, 0)
+        completed = self.deliver(c_endpoint, peer, _wire(original_frames[-1]), clock)
         self.assertEqual(completed.assembled, 1)
         self.assertEqual(completed.body, original)
 

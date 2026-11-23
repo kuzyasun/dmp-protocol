@@ -369,6 +369,10 @@ uint32_t dmp_hs_failed_aead(const dmp_hs *hs, uint32_t attempt_index);
 uint64_t dmp_hs_next_pn(const dmp_hs *hs, uint32_t attempt_index);
 int dmp_hs_copy_attempt_id(const dmp_hs *hs, uint32_t attempt_index, uint8_t id[16]);
 int dmp_hs_copy_hash(const dmp_hs *hs, uint32_t attempt_index, uint8_t hash[32]);
+bool dmp_hs_profile_matches(const dmp_hs *hs, uint32_t attempt_index, const uint8_t digest[32]);
+bool dmp_hs_awaiting_ready(const dmp_hs *hs, uint32_t attempt_index);
+/* Only the endpoint calls this after open_logical and profile preflight. */
+dmp_hs_status dmp_hs_accept_implicit_ready(dmp_hs *hs, uint32_t attempt_index);
 int dmp_hs_epochs(const dmp_hs *hs, uint32_t attempt_index, uint64_t *initiator_epoch,
                   uint64_t *responder_epoch);
 uint64_t dmp_hs_boot_epoch(const dmp_hs *hs, uint32_t attempt_index);

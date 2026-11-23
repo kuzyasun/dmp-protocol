@@ -42,13 +42,13 @@ static dmp_bytes stream_round_trip(dmp_bytes core)
 
 static int run_probe(void)
 {
-    /* Fixed CRC-protected telemetry vector also used by core.pipeline. */
+    /* Fixed CRC-protected DATA vector also used by core.pipeline. */
     static const uint8_t expected[] = {
-        0x45U, 0x04U, 0x10U, 0x01U, 0xaaU, 0xbbU, 0xa3U, 0xd5U, 0x0eU, 0xbdU
+        0x47U, 0x04U, 0x10U, 0x01U, 0xaaU, 0xbbU, 0x60U, 0x75U, 0x82U, 0x66U
     };
     const dmp_core_limits limits = { 256U, 1024U, 32U };
     const dmp_frame_spec spec = {
-        .fields = { .type = DMP_TYPE_TELEM, .options = DMP_OPT_INTEGRITY, .integrity = 1U },
+        .fields = { .type = DMP_TYPE_DATA, .options = DMP_OPT_INTEGRITY, .integrity = 1U },
         .payload = { expected + 4U, 2U },
         .trailer = { expected + 6U, 4U },
     };
@@ -71,12 +71,12 @@ static int run_probe(void)
     }
     dmp_parse_result result = dmp_core_parse(input, &limits, &frame);
     if (result.status != DMP_OK || result.offset != input.size ||
-        frame.fields.type != DMP_TYPE_TELEM || frame.fields.integrity != 1U ||
+        frame.fields.type != DMP_TYPE_DATA || frame.fields.integrity != 1U ||
         frame.payload.size != spec.payload.size || frame.trailer.size != spec.trailer.size) {
         return 3;
     }
     if (dmp_crc32c((dmp_bytes){ input.data, input.size - frame.trailer.size },
-                   &crc) != DMP_OK || crc != UINT32_C(0xbd0ed5a3)) {
+                   &crc) != DMP_OK || crc != UINT32_C(0x66827560)) {
         return 4;
     }
     return 0;

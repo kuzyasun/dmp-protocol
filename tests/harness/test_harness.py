@@ -86,8 +86,8 @@ class HarnessSubprocessTests(unittest.TestCase):
         for service in profile["services"]:
             service["acl"] = [
                 {"node": node, "actions":
-                 ((["produce", "result"] if node == 10 else ["read", "status"])
-                  if service["id"] == 1 else ["data", "result"])}
+                 ((["data", "result"] if node == 10 else ["read", "status"])
+                  if service["id"] == 1 else ["req", "data", "result"])}
                 for node in nodes
             ]
         for resource in profile["resources"]:

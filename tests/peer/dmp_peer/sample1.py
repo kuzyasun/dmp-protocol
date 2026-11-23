@@ -308,7 +308,7 @@ class SampleConsumer:
             self.designated_request_seq = None
 
     def handle_telemetry(self, payload: bytes) -> Optional[Sample]:
-        """Process incoming TELEM payload. Returns updated sample or None if discarded."""
+        """Process the SAMPLE-1 payload carried by DATA. Returns updated sample or None if discarded."""
         if not self.is_live or self.state != "synchronized":
             # Discard while unsynchronized; no pre-sync buffer
             return None

@@ -30,7 +30,6 @@ struct dmp_hs_admission;
 typedef enum {
     DMP_ENDPOINT_REQUEST = 1,
     DMP_ENDPOINT_RESULT = 2,
-    DMP_ENDPOINT_TELEMETRY = 3,
     DMP_ENDPOINT_ASSEMBLED = 4,
     /* Local reliable REQ ended without a result. possibly-sent is unknown. */
     DMP_ENDPOINT_UNKNOWN = 5,
@@ -38,12 +37,21 @@ typedef enum {
      * reached the peer. Empty body. Carries that request's own key. Makes
      * no claim about remote cancellation. */
     DMP_ENDPOINT_LOCAL_UNSENT = 6,
-    /* Reliable DATA was accepted by the remote endpoint / acknowledged locally. */
+    /* Locally accepted complete DATA, regardless of geometry or ACK mode. */
     DMP_ENDPOINT_DATA = 7,
+    /* Peer receipt for locally submitted acknowledged DATA. */
     DMP_ENDPOINT_DATA_DELIVERED = 8,
     DMP_ENDPOINT_DATA_UNKNOWN = 9,
-    DMP_ENDPOINT_DATA_LOCAL_UNSENT = 10
+    DMP_ENDPOINT_DATA_LOCAL_UNSENT = 10,
+    DMP_ENDPOINT_DATA_RELEASED = 11,
+    DMP_ENDPOINT_DATA_CREDIT = 12
 } dmp_endpoint_event;
+
+typedef enum {
+    DMP_DATA_LOCAL_COMPLETE = 0,
+    DMP_DATA_LOCAL_UNSENT,
+    DMP_DATA_LOCAL_UNCERTAIN
+} dmp_data_local_outcome;
 
 typedef struct {
     dmp_endpoint_event event;
@@ -52,7 +60,8 @@ typedef struct {
     dmp_reliability_handle request;
     uint32_t service_id;
     uint32_t wire_status;
-    /* Peer source for REQUEST, RESULT and TELEMETRY. Own request key for UNKNOWN.
+    dmp_data_local_outcome data_local_outcome;
+    /* Peer source for REQUEST, RESULT and DATA. Own request key for UNKNOWN.
      * Association identity is this origin, not a CID. */
     dmp_message_key source;
     /* Borrows engine or decoder storage until this callback returns. */
@@ -84,6 +93,12 @@ typedef uint32_t (*dmp_endpoint_request_validate_fn)(void *user,
 typedef int (*dmp_endpoint_result_validate_fn)(void *user, const dmp_frame_view *frame,
                                                uint32_t service_id, dmp_bytes plaintext);
 
+/* Serialized pre-acceptance DATA validation. Return true for the complete
+ * payload. It borrows the bytes for this call and must not reenter. */
+typedef bool (*dmp_endpoint_data_validate_fn)(void *user, uint32_t service_id,
+                                              dmp_message_key source, dmp_bytes plaintext);
+typedef dmp_time_ms (*dmp_endpoint_now_fn)(void *user);
+
 typedef enum {
     /* Zero preserves existing callers and the Stream R byte-stream binding. */
     DMP_ENDPOINT_FRAMING_STREAM_R = 0,
@@ -95,15 +110,18 @@ typedef enum {
  * lifetime. peer_state_capacity must cover profile.peers; the endpoint
  * revalidates the profile before initializing those slots. Other slot counts
  * must be at least the admitted profile. Extra bytes do not raise quotas.
- * fragment_message, telemetry_payload, and telemetry_next each hold one
- * message_bytes region per admitted peer. fragment_frame/telemetry_frame hold
- * decoded Core frames (the larger directional MTU). In Stream R mode, stream_tx
+ * fragment_message holds one maximum admitted best-effort DATA payload per
+ * peer. fragment_frame holds one decoded Core frame whenever any service
+ * admits best-effort DATA or uses SELECTIVE-32. In Stream R mode, stream_tx
  * holds one encoded frame (encoded_mtu), stream_rx holds one encoded candidate
  * per peer, and the one-byte open delimiter is submitted once per peer before
  * its first DMP frame. Packet mode sends decoded Core frames directly and does
  * not require either stream buffer. */
 typedef struct {
     const dmp_admitted_profile *profile;
+    /* Immutable generated authority for a separately supplied typed input.
+     * Omit when profile itself points to the validated generated input. */
+    const dmp_config *profile_authority;
     dmp_endpoint_framing_mode framing_mode;
     struct dmp_endpoint_peer_state *peer_states;
     size_t peer_state_capacity;
@@ -116,6 +134,15 @@ typedef struct {
     dmp_endpoint_request_validate_fn validate_request;
     void *validate_request_user;
     dmp_endpoint_result_validate_fn validate_result;
+    dmp_endpoint_data_validate_fn validate_data;
+    void *validate_data_user;
+    dmp_endpoint_now_fn read_time;
+    void *read_time_user;
+    /* Immutable role-specific deployment maximum, valid for the endpoint
+     * lifetime. SEC-1 live grants are checked against this table. NONE uses
+     * the table directly for its configured peers. */
+    const struct dmp_endpoint_grant *maximum_grants;
+    size_t maximum_grant_count;
     /* Required for secured multi-peer endpoints. The endpoint initializes
      * this caller-owned admission arena and every peer handshake must use the
      * returned shared owner. Limits are shared across all peer handshakes. */
@@ -151,6 +178,8 @@ typedef struct {
     size_t assembly_capacity;
     dmp_reassembly_tombstone *tombstones;
     size_t tombstone_capacity;
+    dmp_reassembly_completion *data_completions;
+    size_t data_completion_capacity;
     struct dmp_endpoint_freshness_slot *freshness_slots;
     size_t freshness_capacity;
     uint8_t *assembly_payload;
@@ -161,12 +190,6 @@ typedef struct {
     size_t fragment_message_capacity;
     uint8_t *fragment_frame;
     size_t fragment_frame_capacity;
-    uint8_t *telemetry_payload;
-    size_t telemetry_payload_capacity;
-    uint8_t *telemetry_next;
-    size_t telemetry_next_capacity;
-    uint8_t *telemetry_frame;
-    size_t telemetry_frame_capacity;
     uint8_t *stream_tx;
     size_t stream_tx_capacity;
     uint8_t *stream_rx;
@@ -179,14 +202,15 @@ enum {
     /* Agreed service actions. A control bit on service 0 does not imply these. */
     DMP_ENDPOINT_PERMIT_REQ = 1u,
     DMP_ENDPOINT_PERMIT_RESULT = 2u,
-    DMP_ENDPOINT_PERMIT_TELEM = 4u,
+    DMP_ENDPOINT_PERMIT_DATA = 4u,
     DMP_ENDPOINT_PERMIT_CONTROL = 8u
 };
 
-/* principal is the authenticated node id. permit is the action mask above.
+/* principal is the configured node id, authenticated when using SEC-1.
+ * permit is the action mask above.
  * The same table is the send policy for the local id and the receive policy
  * for the peer id. Payload bytes are not inspected. */
-typedef struct {
+typedef struct dmp_endpoint_grant {
     uint32_t principal;
     uint32_t service_id;
     uint32_t permit;
@@ -211,6 +235,23 @@ typedef struct dmp_endpoint_freshness_slot {
     uint8_t grant_request_live;
 } dmp_endpoint_freshness_slot;
 
+typedef struct {
+    dmp_message_key source;
+    dmp_identity_handle context;
+    uint64_t generation;
+    dmp_time_ms deadline;
+    dmp_time_ms retry_at;
+    uint32_t service;
+    uint32_t length;
+    uint32_t count;
+    uint32_t index;
+    uint32_t attempts;
+    bool live;
+    bool tx_live;
+    bool stop;
+    bool possibly_sent;
+} dmp_endpoint_unack_data;
+
 enum {
     DMP_ENDPOINT_FRESHNESS_EMPTY = 0,
     DMP_ENDPOINT_FRESHNESS_RESERVED = 1,
@@ -228,28 +269,15 @@ typedef struct dmp_endpoint_peer_state {
     dmp_stream_decoder decoder;
     dmp_reliability_handle pending_grant_request;
     dmp_message_key prepared_grant_key;
+    dmp_endpoint_unack_data data;
+    dmp_message_origin retired_none_peer;
     dmp_identity_handle drain_context;
-    dmp_identity_handle frag_context;
-    dmp_identity_handle telem_context;
-    dmp_identity_handle telem_next_context;
     uint64_t drain_not_after;
     uint64_t drain_local_epoch;
     uint64_t drain_peer_epoch;
     uint32_t association_attempt;
     uint32_t drain_attempt;
     uint32_t drain_ms;
-    uint32_t frag_attempt;
-    uint32_t frag_index;
-    uint32_t frag_count;
-    uint32_t frag_total;
-    uint32_t frag_seq;
-    uint32_t frag_service;
-    uint32_t telem_attempt;
-    uint32_t telem_next_attempt;
-    uint32_t telem_len;
-    uint32_t telem_next_len;
-    uint32_t telem_service;
-    uint32_t telem_seq;
     uint32_t pending_grant_slot;
     uint32_t association_reservation_slots[3];
     uint64_t association_reservation_generations[3];
@@ -263,15 +291,6 @@ typedef struct dmp_endpoint_peer_state {
     uint8_t grant_count;
     uint8_t revoked;
     uint8_t drain_live;
-    uint8_t frag_live;
-    uint8_t frag_tx;
-    uint8_t telem_pending;
-    uint8_t telem_hold;
-    uint8_t telem_tx;
-    uint8_t telem_seq_set;
-    uint8_t frag_context_retained;
-    uint8_t telem_context_retained;
-    uint8_t telem_next_context_retained;
     uint8_t prepared_grant_live;
     uint8_t pending_grant_live;
     uint8_t sync_pending;
@@ -316,8 +335,10 @@ typedef struct {
     uint64_t tx_generation;
     uint64_t accepted_tx_generation;
     size_t stream_rx_stride;
+    size_t data_best_effort_stride;
     uint32_t poll_peer_cursor;
     uint8_t wire_busy;
+    bool data_credit_pending;
     uint8_t initialized;
     uint8_t ext_scratch[DMP_MAX_HEADER_BYTES];
 } dmp_endpoint;
@@ -422,16 +443,19 @@ dmp_status dmp_endpoint_submit_req_fresh_to(dmp_endpoint *endpoint, dmp_peer_han
                                             uint32_t service_id, dmp_bytes payload,
                                             dmp_bytes token, dmp_time_ms now,
                                             dmp_reliability_handle *out);
-/* Reliable DATA delivery. token is empty for an unprotected-freshness service
- * or exactly 16 bytes for a service requiring S7 freshness. */
+/* Unified DATA delivery. The whole payload is copied only on acceptance.
+ * A terminal DATA_RELEASED notice returns the transfer's credit. The token is
+ * empty unless the service requires S7 (16 bytes, acknowledged DATA only). */
 dmp_status dmp_endpoint_submit_data(dmp_endpoint *endpoint, uint32_t service_id,
-                                    dmp_bytes payload, dmp_bytes token,
+                                    bool acknowledged, dmp_bytes payload, dmp_bytes token,
                                     dmp_time_ms now,
                                     dmp_reliability_handle *out);
 dmp_status dmp_endpoint_submit_data_to(dmp_endpoint *endpoint, dmp_peer_handle peer,
-                                       uint32_t service_id, dmp_bytes payload,
+                                       uint32_t service_id, bool acknowledged, dmp_bytes payload,
                                        dmp_bytes token, dmp_time_ms now,
                                        dmp_reliability_handle *out);
+/* Read-only availability of this peer's best-effort DATA staging credit. */
+bool dmp_endpoint_best_effort_available(const dmp_endpoint *endpoint, dmp_peer_handle peer);
 dmp_status dmp_endpoint_submit_event(dmp_endpoint *endpoint, uint32_t service_id,
                                      dmp_bytes payload, dmp_bytes token,
                                      dmp_time_ms now,
@@ -452,39 +476,14 @@ dmp_status dmp_endpoint_abandon_request(dmp_endpoint *endpoint,
                                         dmp_reliability_handle request,
                                         dmp_time_ms now);
 
-/* Best-effort unfragmented TELEM. An unsent staged sample is replaced.
- * A sample that does not fit one frame returns DMP_LIMIT_EXHAUSTED. */
-dmp_status dmp_endpoint_submit_telem(dmp_endpoint *endpoint, uint32_t service_id,
-                                     dmp_bytes payload, dmp_time_ms now);
-dmp_status dmp_endpoint_submit_telem_to(dmp_endpoint *endpoint, dmp_peer_handle peer,
-                                         uint32_t service_id, dmp_bytes payload,
-                                         dmp_time_ms now);
-
-/* One caller-owned fragmented transfer of an opaque payload that does not fit
- * in one core frame. Fixed stride is the admitted chunk_bytes. The caller
- * buffer is copied before return. A live transfer returns DMP_QUOTA_EXHAUSTED
- * and does not change the peer. The peer reassembles through dmp_reassembly.
- * The completed assembly is endpoint state until that engine's fence ends.
- * Delivery does not call dmp_reassembly_release: release clears the reserved
- * tombstone and would accept the same SEQ again. A replay is DMP_DUPLICATE,
- * or the engine's existing fence status, and does not raise another assembled
- * notice. Incomplete transfers expire only through dmp_reassembly_poll. This
- * path does not invent a second reassembly or retry machine; unfragmented
- * retries stay in dmp_reliability. */
-dmp_status dmp_endpoint_submit_fragmented(dmp_endpoint *endpoint, uint32_t service_id,
-                                          dmp_bytes payload, dmp_time_ms now);
-dmp_status dmp_endpoint_submit_fragmented_to(dmp_endpoint *endpoint, dmp_peer_handle peer,
-                                             uint32_t service_id, dmp_bytes payload,
-                                             dmp_time_ms now);
-
 dmp_status dmp_endpoint_poll(dmp_endpoint *endpoint, dmp_time_ms now);
 
 /* One direction of a Stream R byte stream. DMP_QUOTA_EXHAUSTED is the admitted
  * reassembly refusal and does not evict an existing assembly. DMP_DUPLICATE
  * means an identical fragment was ignored. DMP_INCOMPLETE means the transfer
- * is still short of its last slice. A completed assembly stays held in the
- * endpoint until the reassembly fence ends; the notice payload borrows that
- * storage only until the callback returns. */
+ * is still short of its last slice. The DATA notice borrows the completed
+ * payload only until the callback returns. Its terminal fence can outlive
+ * the payload slot. */
 dmp_status dmp_endpoint_rx(dmp_endpoint *endpoint, dmp_bytes input, dmp_time_ms now);
 dmp_status dmp_endpoint_rx_from(dmp_endpoint *endpoint, dmp_peer_handle peer,
                                  dmp_bytes input, dmp_time_ms now);

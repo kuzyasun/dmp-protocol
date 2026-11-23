@@ -108,10 +108,8 @@ typedef struct endpoint_bundle {
     uint8_t *assembly_payload;
     uint8_t *assembly_metadata;
     uint8_t *fragment_message;
+    dmp_endpoint_grant maximum_grants[6U];
     uint8_t *fragment_frame;
-    uint8_t *telemetry_payload;
-    uint8_t *telemetry_next;
-    uint8_t *telemetry_frame;
     uint8_t *stream_tx;
     uint8_t *stream_rx;
     size_t bundle_requested, payload_requested;
@@ -836,7 +834,7 @@ static int checked_size_product(size_t left, size_t right, size_t *out)
 }
 static int config_endpoint(side *s, size_t message, const uint8_t profile_digest[32])
 {
-    dmp_config c; dmp_endpoint_storage st; dmp_identity_context_config identity; dmp_endpoint_grant grants[6];
+    dmp_config c; dmp_endpoint_storage st; dmp_identity_context_config identity; dmp_endpoint_grant *grants;
     endpoint_bundle *b = (endpoint_bundle *)calloc(1U, sizeof *b);
     size_t assemblies, tombstones, identity_slots, peer_messages, mtu;
     size_t stream_capacity, stream_rx_capacity, stream_rx_bytes;
@@ -857,7 +855,7 @@ static int config_endpoint(side *s, size_t message, const uint8_t profile_digest
         !checked_size_product(active_profile.peers, active_profile.tombstones_per_peer,
                               &tombstones) ||
         !checked_size_product(active_profile.peers, 2U, &identity_slots) ||
-        !checked_size_product(active_profile.peers, message, &peer_messages) ||
+        !checked_size_product(active_profile.peers, 16U, &peer_messages) ||
         !checked_size_product(active_profile.sender_slots, message, &sender_payload_count) ||
         !checked_size_product(active_profile.result_slots, message, &result_payload_count) ||
         !checked_size_product(active_profile.history_slots, DMP_RELIABILITY_METADATA_BYTES,
@@ -917,14 +915,18 @@ static int config_endpoint(side *s, size_t message, const uint8_t profile_digest
     BUNDLE_ALLOC(assembly_metadata, assembly_metadata_count, uint8_t, 0);
     BUNDLE_ALLOC(fragment_message, peer_messages, uint8_t, 1);
     BUNDLE_ALLOC(fragment_frame, mtu, uint8_t, 0);
-    BUNDLE_ALLOC(telemetry_payload, peer_messages, uint8_t, 1);
-    BUNDLE_ALLOC(telemetry_next, peer_messages, uint8_t, 1);
-    BUNDLE_ALLOC(telemetry_frame, mtu, uint8_t, 0);
     if (!active_profile.packet_binding) {
         BUNDLE_ALLOC(stream_tx, stream_capacity, uint8_t, 0);
         BUNDLE_ALLOC(stream_rx, stream_rx_bytes, uint8_t, 0);
     }
     fill_config(&c, message, profile_digest);
+    c.data[0] = (dmp_data_policy){.max_bytes = 16U, .modes = DMP_DATA_BEST_EFFORT};
+    c.data[1] = (dmp_data_policy){.max_bytes = c.message_bytes, .processing_ms = 10U,
+                                 .modes = DMP_DATA_ACKNOWLEDGED};
+    c.data_local_attempts = 2U;
+    c.data_local_lifetime_ms = c.queue_ms + c.burst_span_ms;
+    c.data_settle_ms = c.queue_ms + c.frame_tx_ms + 25U;
+    c.receipt_repeat_gap_ms = c.origin_route ? c.receipt_delay_ms : 0U;
     { dmp_status status = dmp_config_admit(&c, &b->admitted);
       if (status != DMP_OK) { fprintf(stderr, "dmp_config_admit status=%d senders=%u results=%u history=%u corr=%u adapters=%u message=%u fragments=%u\n", (int)status, c.sender_slots, c.result_slots, c.history_slots, c.correlation_slots, c.adapter_slots, c.message_bytes, c.fragments); goto allocation_failed; } }
     memset(&identity, 0, sizeof identity);
@@ -949,17 +951,13 @@ static int config_endpoint(side *s, size_t message, const uint8_t profile_digest
     st.assembly_metadata = b->assembly_metadata; st.assembly_metadata_capacity = assembly_metadata_count;
     st.fragment_message = b->fragment_message; st.fragment_message_capacity = peer_messages;
     st.fragment_frame = b->fragment_frame; st.fragment_frame_capacity = mtu;
-    st.telemetry_payload = b->telemetry_payload; st.telemetry_payload_capacity = peer_messages;
-    st.telemetry_next = b->telemetry_next; st.telemetry_next_capacity = peer_messages;
-    st.telemetry_frame = b->telemetry_frame; st.telemetry_frame_capacity = mtu;
     st.stream_tx = b->stream_tx; st.stream_tx_capacity = active_profile.packet_binding ? 0U : stream_capacity; st.stream_rx = b->stream_rx; st.stream_rx_capacity = stream_rx_bytes;
-    { dmp_status status = dmp_endpoint_init(&b->endpoint, &st, s->now);
-      if (status != DMP_OK) { fprintf(stderr, "dmp_endpoint_init status=%d\n", (int)status); goto allocation_failed; } }
-    memset(grants, 0, sizeof grants);
-    grants[0].principal = (uint32_t)active_profile.node_ids[0]; grants[0].service_id = (uint32_t)active_profile.service_ids[0]; grants[0].permit = DMP_ENDPOINT_PERMIT_TELEM | DMP_ENDPOINT_PERMIT_RESULT;
+    grants = b->maximum_grants;
+    memset(grants, 0, sizeof b->maximum_grants);
+    grants[0].principal = (uint32_t)active_profile.node_ids[0]; grants[0].service_id = (uint32_t)active_profile.service_ids[0]; grants[0].permit = DMP_ENDPOINT_PERMIT_DATA | DMP_ENDPOINT_PERMIT_RESULT;
     grants[1].principal = (uint32_t)active_profile.node_ids[1]; grants[1].service_id = (uint32_t)active_profile.service_ids[0]; grants[1].permit = DMP_ENDPOINT_PERMIT_REQ;
-    grants[2].principal = (uint32_t)active_profile.node_ids[0]; grants[2].service_id = (uint32_t)active_profile.service_ids[1]; grants[2].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT;
-    grants[3].principal = (uint32_t)active_profile.node_ids[1]; grants[3].service_id = (uint32_t)active_profile.service_ids[1]; grants[3].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT;
+    grants[2].principal = (uint32_t)active_profile.node_ids[0]; grants[2].service_id = (uint32_t)active_profile.service_ids[1]; grants[2].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_DATA | DMP_ENDPOINT_PERMIT_RESULT;
+    grants[3].principal = (uint32_t)active_profile.node_ids[1]; grants[3].service_id = (uint32_t)active_profile.service_ids[1]; grants[3].permit = DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_DATA | DMP_ENDPOINT_PERMIT_RESULT;
     if (active_profile.freshness_required_mask != 0U) {
         grants[4].principal = (uint32_t)active_profile.node_ids[0];
         grants[4].service_id = 0U;
@@ -968,6 +966,10 @@ static int config_endpoint(side *s, size_t message, const uint8_t profile_digest
         grants[5].service_id = 0U;
         grants[5].permit = DMP_ENDPOINT_PERMIT_CONTROL;
     }
+    st.maximum_grants = grants;
+    st.maximum_grant_count = active_profile.freshness_required_mask != 0U ? 6U : 4U;
+    { dmp_status status = dmp_endpoint_init(&b->endpoint, &st, s->now);
+      if (status != DMP_OK) { fprintf(stderr, "dmp_endpoint_init status=%d\n", (int)status); goto allocation_failed; } }
     { dmp_status status = dmp_endpoint_set_grants(&b->endpoint, grants,
             active_profile.freshness_required_mask != 0U ? 6U : 4U);
       if (status != DMP_OK) { fprintf(stderr, "dmp_endpoint_set_grants status=%d\n", (int)status); goto allocation_failed; } }
@@ -977,7 +979,7 @@ allocation_failed:
     free(b->history); free(b->correlations); free(b->history_metadata); free(b->correlation_metadata);
     free(b->adapters); free(b->frames); free(b->receive_payload); free(b->assemblies); free(b->tombstones);
     free(b->freshness_slots); free(b->assembly_payload); free(b->assembly_metadata); free(b->fragment_message); free(b->fragment_frame);
-    free(b->telemetry_payload); free(b->telemetry_next); free(b->telemetry_frame); free(b->stream_tx); free(b->stream_rx); free(b);
+    free(b->stream_tx); free(b->stream_rx); free(b);
 #undef BUNDLE_ALLOC
     return 0;
 }
@@ -1044,7 +1046,7 @@ static void close_side(side *s)
         free(b->history); free(b->correlations); free(b->history_metadata); free(b->correlation_metadata);
         free(b->adapters); free(b->frames); free(b->receive_payload); free(b->assemblies); free(b->tombstones);
         free(b->freshness_slots); free(b->assembly_payload); free(b->assembly_metadata); free(b->fragment_message); free(b->fragment_frame);
-        free(b->telemetry_payload); free(b->telemetry_next); free(b->telemetry_frame); free(b->stream_tx); free(b->stream_rx); free(b);
+        free(b->stream_tx); free(b->stream_rx); free(b);
     }
     memset(s, 0, sizeof *s);
 }
@@ -1677,7 +1679,7 @@ static int parent_run(const char *exe, const char *manifest, size_t message, siz
             data_token.data = target.app.freshness_token;
             data_token.size = sizeof target.app.freshness_token;
         }
-        data_status = dmp_endpoint_submit_data(&target.bundle->endpoint, 2U,
+        data_status = dmp_endpoint_submit_data(&target.bundle->endpoint, 2U, true,
             (dmp_bytes){old_data_payload, sizeof old_data_payload}, data_token,
             target.now, &data_handle);
         memset(target.app.freshness_token, 0, sizeof target.app.freshness_token);

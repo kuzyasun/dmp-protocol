@@ -1,4 +1,4 @@
-#include "dmp/reliability.h"
+#include "fragment_plan.h"
 
 #include "../core/byte_span.h"
 #include "../core/extension_values.h"
@@ -23,6 +23,11 @@ enum {
     KIND_RESULT = 1,
     KIND_REJECT = 2,
     KIND_DATA = 3
+};
+
+enum {
+    RECEIPT_HISTORY = 1,
+    RECEIPT_CORRELATION = 2
 };
 
 static int ready(const dmp_reliability *engine)
@@ -98,52 +103,6 @@ static int plan_fragments(const dmp_admitted_profile *profile, size_t payload, u
     return 1;
 }
 
-/* *fits is 1 or 0 only when the return is DMP_OK. A NULL output buffer whose
- * capacity is encoded_mtu asks whether this exact logical frame fits, including
- * its fragment geometry when present. The encoder must return DMP_OK or
- * DMP_LIMIT_EXHAUSTED and must not seal or allocate a PN. Any other status is a
- * local failure. */
-static dmp_status probe_unfragmented(dmp_reliability *engine,
-                                     const dmp_reliability_sender_slot *sender, int *fits);
-static dmp_status probe_saved_fragment(dmp_reliability *engine,
-                                      const dmp_reliability_sender_slot *sender, int *fits);
-
-/* Empty and single-packet messages omit FRAG. For a multi-frame message, probe
- * its first full-size slice before admitting the fixed chunk geometry. */
-static dmp_status arm_saved_fragments(dmp_reliability *engine, dmp_reliability_sender_slot *sender,
-                                      size_t payload)
-{
-    uint32_t frag_count = 0U;
-    int fits = 0;
-    dmp_status status;
-
-    status = probe_unfragmented(engine, sender, &fits);
-    if (status != DMP_OK) {
-        return status;
-    }
-    sender->frag_count = 0U;
-    sender->chunk_size = 0U;
-    sender->total_size = 0U;
-    sender->active_mask = 0U;
-    if (!fits) {
-        if (!plan_fragments(&engine->profile, payload, &frag_count)) {
-            return DMP_LIMIT_EXHAUSTED;
-        }
-        sender->frag_count = frag_count;
-        sender->chunk_size = engine->profile.chunk_bytes;
-        sender->total_size = (uint32_t)payload;
-        sender->active_mask = fragment_mask(frag_count);
-        status = probe_saved_fragment(engine, sender, &fits);
-        if (status != DMP_OK) {
-            return status;
-        }
-        if (!fits) {
-            return DMP_LIMIT_EXHAUSTED;
-        }
-    }
-    return DMP_OK;
-}
-
 static uint32_t control_reserve(const dmp_admitted_profile *profile)
 {
     if (profile->control_slots < profile->adapter_slots) {
@@ -199,12 +158,12 @@ static uint8_t *result_bytes(dmp_reliability *engine, size_t index)
     return engine->storage.result_payload + index * (size_t)engine->profile.message_bytes;
 }
 
-static uint8_t *history_meta(dmp_reliability *engine, size_t index)
+static uint8_t *history_meta(const dmp_reliability *engine, size_t index)
 {
     return engine->storage.history_metadata + index * (size_t)DMP_RELIABILITY_METADATA_BYTES;
 }
 
-static uint8_t *correlation_meta(dmp_reliability *engine, size_t index)
+static uint8_t *correlation_meta(const dmp_reliability *engine, size_t index)
 {
     return engine->storage.correlation_metadata +
            index * (size_t)DMP_RELIABILITY_METADATA_BYTES;
@@ -256,6 +215,7 @@ static void release_slot(dmp_reliability *engine, void *slot, size_t size,
 
 static void release_sender(dmp_reliability *engine, dmp_reliability_sender_slot *slot)
 {
+    engine->sender_credit_pending = true;
     release_slot(engine, slot, sizeof *slot, slot->context, slot->context_retained);
 }
 
@@ -381,6 +341,17 @@ static int gate_held(const dmp_reliability *engine, dmp_peer_handle peer,
     return 0;
 }
 
+static dmp_reliability_result_slot *result_of_history(
+    const dmp_reliability *engine, const dmp_reliability_history_slot *history)
+{
+    dmp_reliability_result_slot *result;
+    if (history->result_slot >= engine->storage.result_capacity) {
+        return NULL;
+    }
+    result = &engine->storage.results[history->result_slot];
+    return result->live != 0U && result->generation == history->result_generation ? result : NULL;
+}
+
 static size_t operations_used(const dmp_reliability *engine, dmp_peer_handle peer,
                               uint32_t service)
 {
@@ -401,12 +372,8 @@ static size_t operations_used(const dmp_reliability *engine, dmp_peer_handle pee
             !dmp_peer_handle_equal(history->peer, peer)) {
             continue;
         }
-        if (history->result_slot >= engine->storage.result_capacity) {
-            continue;
-        }
-        result = &engine->storage.results[history->result_slot];
-        if (result->live != 0U && result->generation == history->result_generation &&
-            result->deadline == 0U) {
+        result = result_of_history(engine, history);
+        if (result != NULL && result->deadline == 0U) {
             count++;
         }
     }
@@ -427,6 +394,7 @@ static void emit(dmp_reliability *engine, dmp_reliability_event event,
     notice.service_id = service;
     notice.wire_status = wire_status;
     notice.payload = payload;
+    notice.data_local_outcome = DMP_REL_DATA_LOCAL_COMPLETE;
     engine->storage.notice(engine->storage.notice_user, &notice);
 }
 
@@ -517,66 +485,79 @@ static void sender_logical(dmp_reliability *engine,
     }
 }
 
-static dmp_status probe_sender_frame(dmp_reliability *engine,
-                                     const dmp_reliability_sender_slot *sender,
-                                     int fragmented, int *fits)
+/* Probe the largest full slice when a single frame will not fit. The same
+ * immutable payload is used for both sizing calls. Neither call seals. */
+dmp_status dmp_reliability_measure_fragments(const dmp_reliability *engine,
+                                             dmp_reliability_logical *logical,
+                                             bool allow_fragments, uint32_t *count)
+{
+    const dmp_buffer probe = {NULL, max_core_mtu(&engine->profile)};
+    size_t written = 0U;
+    dmp_status status = engine->storage.encode(engine->storage.encode_context, logical,
+                                               probe, &written);
+    *count = 0U;
+    if (status != DMP_LIMIT_EXHAUSTED) {
+        return status;
+    }
+    if (!allow_fragments || !plan_fragments(&engine->profile, logical->payload.size, count)) {
+        return DMP_LIMIT_EXHAUSTED;
+    }
+    logical->fragment_index = 0U;
+    logical->chunk_size = engine->profile.chunk_bytes;
+    logical->total_size = (uint32_t)logical->payload.size;
+    logical->payload = dmp_logical_slice(logical->payload, logical->chunk_size, 0U);
+    return engine->storage.encode(engine->storage.encode_context, logical, probe, &written);
+}
+
+static void set_sender_fragments(const dmp_reliability *engine,
+                                 dmp_reliability_sender_slot *sender, size_t payload,
+                                 uint32_t count)
+{
+    sender->frag_count = count;
+    sender->chunk_size = count == 0U ? 0U : engine->profile.chunk_bytes;
+    sender->total_size = count == 0U ? 0U : (uint32_t)payload;
+    sender->active_mask = fragment_mask(count);
+}
+
+static dmp_status arm_saved_fragments(dmp_reliability *engine, dmp_reliability_sender_slot *sender,
+                                      size_t payload)
 {
     dmp_reliability_logical logical;
     const dmp_reliability_result_slot *result = NULL;
-    dmp_buffer probe;
-    size_t written = 0U;
+    uint32_t count;
     dmp_status status;
-
-    if (fits == NULL || sender == NULL || engine->storage.encode == NULL) {
-        return DMP_INVALID_ARGUMENT;
-    }
-    *fits = 0;
     if (sender->kind == KIND_RESULT) {
         result = result_of_sender(engine, sender);
         if (result == NULL) {
             return DMP_INVALID_ARGUMENT;
         }
-    } else if (sender->kind != KIND_REQ && sender->kind != KIND_DATA) {
-        return DMP_INVALID_ARGUMENT;
     }
     sender_logical(engine, sender, result, &logical);
     if (result != NULL && result->reserved != 0U) {
         logical.own = result->result;
     }
-    if (fragmented != 0) {
-        if (engine->profile.chunk_bytes == 0U ||
-            logical.payload.size <= (size_t)engine->profile.chunk_bytes) {
-            return DMP_INVALID_ARGUMENT;
-        }
-        logical.fragment_index = 0U;
-        logical.chunk_size = engine->profile.chunk_bytes;
-        logical.total_size = (uint32_t)logical.payload.size;
-        logical.payload.size = engine->profile.chunk_bytes;
-    }
-    probe.data = NULL;
-    probe.capacity = max_core_mtu(&engine->profile);
-    status = engine->storage.encode(engine->storage.encode_context, &logical, probe, &written);
+    status = dmp_reliability_measure_fragments(engine, &logical, true, &count);
     if (status == DMP_OK) {
-        *fits = 1;
-        return DMP_OK;
-    }
-    if (status == DMP_LIMIT_EXHAUSTED) {
-        *fits = 0;
-        return DMP_OK;
+        set_sender_fragments(engine, sender, payload, count);
     }
     return status;
 }
 
-static dmp_status probe_unfragmented(dmp_reliability *engine,
-                                     const dmp_reliability_sender_slot *sender, int *fits)
+static dmp_status measure_data_fragments(dmp_reliability *engine, uint32_t service,
+                                         dmp_message_origin origin, dmp_bytes payload,
+                                         dmp_bytes token, uint32_t *count)
 {
-    return probe_sender_frame(engine, sender, 0, fits);
-}
-
-static dmp_status probe_saved_fragment(dmp_reliability *engine,
-                                      const dmp_reliability_sender_slot *sender, int *fits)
-{
-    return probe_sender_frame(engine, sender, 1, fits);
+    dmp_reliability_logical logical = {0};
+    logical.type = DMP_TYPE_DATA;
+    logical.peer = engine->selected_peer;
+    logical.context = engine->selected_context;
+    logical.service_id = service;
+    logical.own.origin = origin;
+    logical.own.seq = UINT32_MAX;
+    logical.ack_req = true;
+    logical.payload = payload;
+    logical.freshness_token = token;
+    return dmp_reliability_measure_fragments(engine, &logical, true, count);
 }
 
 static dmp_reliability_history_slot *history_of_sender(dmp_reliability *engine,
@@ -610,7 +591,7 @@ static dmp_reliability_sender_slot *sender_of_result(dmp_reliability *engine,
 }
 
 static dmp_reliability_history_slot *history_of_result(
-    dmp_reliability *engine, const dmp_reliability_result_slot *result)
+    const dmp_reliability *engine, const dmp_reliability_result_slot *result)
 {
     dmp_reliability_history_slot *history;
     if (result->history_slot >= engine->storage.history_capacity) {
@@ -622,6 +603,15 @@ static dmp_reliability_history_slot *history_of_result(
         return NULL;
     }
     return history;
+}
+
+static bool history_retained_by_result(const dmp_reliability *engine,
+                                        const dmp_reliability_history_slot *history,
+                                        dmp_time_ms now)
+{
+    const dmp_reliability_result_slot *result = result_of_history(engine, history);
+    return result != NULL &&
+           (result->deadline == 0U || !dmp_deadline_reached(now, result->deadline));
 }
 
 static void settle_sender(dmp_reliability *engine, dmp_reliability_sender_slot *sender)
@@ -637,6 +627,21 @@ static void settle_sender(dmp_reliability *engine, dmp_reliability_sender_slot *
     empty.data = NULL;
     empty.size = 0U;
     if (sender->kind == KIND_DATA) {
+        dmp_reliability_notice released = {0};
+        const bool data = sender->message_type == DMP_TYPE_DATA;
+        if (data) {
+            const uint32_t all = fragment_mask(sender->frag_count == 0U ? 1U : sender->frag_count);
+            released.event = DMP_REL_EVENT_DATA_RELEASED;
+            released.handle = sender_handle(engine, sender);
+            released.peer = sender->peer;
+            released.context = sender->context;
+            released.key = sender->own;
+            released.service_id = sender->service_id;
+            released.data_local_outcome =
+                sender->confirmed_mask == all ? DMP_REL_DATA_LOCAL_COMPLETE :
+                sender->possibly_sent != 0U ? DMP_REL_DATA_LOCAL_UNCERTAIN :
+                                              DMP_REL_DATA_LOCAL_UNSENT;
+        }
         if (sender->phase == DMP_REL_PHASE_TERMINAL && !sender->result_seen) {
             emit(engine, sender->possibly_sent != 0U ? DMP_REL_EVENT_DATA_UNKNOWN
                                                      : DMP_REL_EVENT_DATA_LOCAL_UNSENT,
@@ -644,6 +649,9 @@ static void settle_sender(dmp_reliability *engine, dmp_reliability_sender_slot *
                  sender->service_id, 0U, empty);
         }
         release_sender(engine, sender);
+        if (data) {
+            engine->storage.notice(engine->storage.notice_user, &released);
+        }
         return;
     }
     if (sender->kind != KIND_REQ) {
@@ -743,6 +751,10 @@ static void apply_tx(dmp_reliability *engine, dmp_reliability_sender_slot *sende
 {
     dmp_reliability_result_slot *result;
     sender->tx_live = false;
+    if (sender->kind == KIND_DATA && sender->message_type == DMP_TYPE_DATA &&
+        outcome == DMP_TX_TRANSMITTED) {
+        sender->confirmed_mask |= fragment_bit(sender->sending_index);
+    }
     if (outcome == DMP_TX_TRANSMITTED || outcome == DMP_TX_POSSIBLY_TRANSMITTED) {
         sender->possibly_sent = 1U;
     }
@@ -809,6 +821,33 @@ static void apply_tx(dmp_reliability *engine, dmp_reliability_sender_slot *sende
     }
 }
 
+static void complete_receipt(dmp_reliability *engine,
+                             const dmp_reliability_adapter_slot *adapter)
+{
+    dmp_reliability_receipt *receipt = NULL;
+    if (adapter->receipt_kind == RECEIPT_HISTORY &&
+        adapter->receipt_slot < engine->storage.history_capacity) {
+        dmp_reliability_history_slot *history = &engine->storage.history[adapter->receipt_slot];
+        if (history->live != 0U && history->generation == adapter->receipt_generation) {
+            receipt = &history->receipt;
+        }
+    } else if (adapter->receipt_kind == RECEIPT_CORRELATION &&
+               adapter->receipt_slot < engine->storage.correlation_capacity) {
+        dmp_reliability_correlation_slot *corr =
+            &engine->storage.correlations[adapter->receipt_slot];
+        if (corr->live != 0U && corr->generation == adapter->receipt_generation) {
+            receipt = &corr->receipt;
+        }
+    }
+    if (receipt != NULL && engine->profile.receipt_repeat_gap_ms != 0U) {
+        receipt->pending = 0U;
+        if (dmp_deadline_after(adapter->completed_at, engine->profile.receipt_repeat_gap_ms,
+                               &receipt->next_time) != DMP_OK) {
+            receipt->next_time = UINT64_MAX;
+        }
+    }
+}
+
 static void consume(dmp_reliability *engine)
 {
     size_t i;
@@ -823,6 +862,7 @@ static void consume(dmp_reliability *engine)
         outcome = adapter->outcome;
         when = adapter->completed_at;
         if (adapter->control != 0U) {
+            complete_receipt(engine, adapter);
             release_adapter(engine, adapter);
             continue;
         }
@@ -833,7 +873,9 @@ static void consume(dmp_reliability *engine)
         sender = &engine->storage.senders[adapter->sender_slot];
         if (sender->live == 0U || sender->generation != adapter->sender_generation ||
             !dmp_peer_handle_equal(sender->peer, adapter->peer) ||
-            !dmp_identity_handle_equal(sender->context, adapter->context) || !sender->tx_live) {
+            !dmp_identity_handle_equal(sender->context, adapter->context) || !sender->tx_live ||
+            sender->tx_slot != adapter->token.slot ||
+            sender->tx_generation != adapter->token.generation) {
             release_adapter(engine, adapter);
             continue;
         }
@@ -845,11 +887,13 @@ static void consume(dmp_reliability *engine)
 static void cancel_tx(dmp_reliability *engine, dmp_reliability_sender_slot *sender)
 {
     dmp_tx_token token;
-    if (!sender->tx_live) {
+    if (!sender->tx_live || sender->cancel_requested != 0U ||
+        engine->storage.adapters[sender->tx_slot].completion_ready != 0U) {
         return;
     }
     token.slot = sender->tx_slot;
     token.generation = sender->tx_generation;
+    sender->cancel_requested = 1U;
     (void)engine->transport.cancel(engine->transport.context, token);
 }
 
@@ -941,55 +985,93 @@ static dmp_message_origin frame_destination(const dmp_reliability *engine,
     return destination;
 }
 
+static bool shape_matches(const dmp_reliability_rx_shape *shape, const dmp_frame_view *frame)
+{
+    const uint8_t options = DMP_OPT_ACK_REQ | DMP_OPT_FRAG | DMP_OPT_PAYLOAD_DESC;
+    const dmp_payload_descriptor *desc = &frame->fields.descriptor;
+    if (shape->type != frame->fields.type || shape->options != (frame->fields.options & options)) {
+        return false;
+    }
+    if ((shape->options & DMP_OPT_FRAG) != 0U &&
+        (shape->chunk_size != frame->fields.fragment.chunk_size ||
+         shape->total_size != frame->fields.fragment.total_size)) {
+        return false;
+    }
+    return (shape->options & DMP_OPT_PAYLOAD_DESC) == 0U ||
+           (shape->descriptor.flags == desc->flags && shape->descriptor.codec == desc->codec &&
+            shape->descriptor.schema == desc->schema &&
+            shape->descriptor.schema_version == desc->schema_version);
+}
+
+static uint16_t store_rx_metadata(dmp_reliability_rx_shape *shape, uint8_t *stored,
+                                  const dmp_frame_view *frame, dmp_bytes metadata)
+{
+    if (metadata.size != 0U) {
+        memcpy(stored, metadata.data, metadata.size);
+    }
+    shape->type = frame->fields.type;
+    shape->options = (uint8_t)(frame->fields.options &
+                               (DMP_OPT_ACK_REQ | DMP_OPT_FRAG | DMP_OPT_PAYLOAD_DESC));
+    shape->descriptor = frame->fields.descriptor;
+    shape->chunk_size = frame->fields.fragment.chunk_size;
+    shape->total_size = frame->fields.fragment.total_size;
+    return (uint16_t)metadata.size;
+}
+
+static bool rx_metadata_matches(const dmp_reliability_rx_shape *shape, dmp_bytes stored,
+                                const dmp_frame_view *frame, dmp_bytes received)
+{
+    return stored.size == received.size && shape_matches(shape, frame) &&
+           (received.size == 0U || memcmp(stored.data, received.data, received.size) == 0);
+}
+
 static int metadata_match(const dmp_reliability *engine, const dmp_reliability_history_slot *history,
                           const dmp_frame_view *frame, uint32_t service, dmp_bytes metadata,
                           dmp_message_origin destination)
 {
-    const uint8_t *stored;
-    uint8_t ack = (frame->fields.options & DMP_OPT_ACK_REQ) != 0U ? 1U : 0U;
-    if (history->type != frame->fields.type || history->ack_req != ack ||
-        history->service_id != service || !dmp_message_origin_equal(history->destination, destination)) {
-        return 0;
-    }
-    if ((frame->fields.options & DMP_OPT_PAYLOAD_DESC) != 0U) {
-        if (history->descriptor_flags != frame->fields.descriptor.flags ||
-            history->descriptor_codec != frame->fields.descriptor.codec ||
-            history->descriptor_schema != frame->fields.descriptor.schema ||
-            history->descriptor_version != frame->fields.descriptor.schema_version) {
-            return 0;
-        }
-    } else if (history->descriptor_flags != 0U || history->descriptor_codec != 0U ||
-               history->descriptor_schema != 0U || history->descriptor_version != 0U) {
-        return 0;
-    }
-    if ((size_t)history->metadata_len != metadata.size) {
-        return 0;
-    }
-    if (history->metadata_len == 0U) {
-        return 1;
-    }
-    stored = engine->storage.history_metadata +
-             (size_t)(history - engine->storage.history) * (size_t)DMP_RELIABILITY_METADATA_BYTES;
-    return memcmp(stored, metadata.data, metadata.size) == 0;
+    dmp_bytes stored = {history_meta(engine, (size_t)(history - engine->storage.history)),
+                        history->metadata_len};
+    return history->service_id == service &&
+           dmp_message_origin_equal(history->destination, destination) &&
+           rx_metadata_matches(&history->shape, stored, frame, metadata);
 }
 
-static void remember_descriptor(dmp_reliability_history_slot *history, const dmp_frame_view *frame)
+/* The caller owns the slot and its context retain. Publish the common
+ * immutable record only after all admission checks for its message pass. */
+static void store_history(dmp_reliability *engine, dmp_reliability_history_slot *history,
+                          const dmp_reliability_input *input, dmp_message_key source,
+                          uint32_t service, dmp_time_ms deadline)
 {
-    if ((frame->fields.options & DMP_OPT_PAYLOAD_DESC) != 0U) {
-        history->descriptor_flags = frame->fields.descriptor.flags;
-        history->descriptor_codec = frame->fields.descriptor.codec;
-        history->descriptor_schema = frame->fields.descriptor.schema;
-        history->descriptor_version = frame->fields.descriptor.schema_version;
-    }
+    history->service_id = service;
+    history->metadata_len = store_rx_metadata(
+        &history->shape, history_meta(engine, (size_t)(history - engine->storage.history)),
+        input->frame, input->immutable_metadata);
+    history->source = source;
+    history->destination = frame_destination(engine, input->frame);
+    history->deadline = deadline;
+    history->live = 1U;
 }
 
-static int find_history_key(const dmp_reliability *engine, dmp_message_key key)
+static void emit_history_acceptance(dmp_reliability *engine, dmp_reliability_event event,
+                                    const dmp_reliability_history_slot *history,
+                                    dmp_bytes plaintext)
+{
+    dmp_reliability_handle handle = {
+        (uint32_t)(history - engine->storage.history), history->generation, history->peer,
+    };
+    dmp_bytes payload = stage_bytes(engine, plaintext.data, plaintext.size);
+    emit(engine, event, handle, history->context, history->source, history->service_id, 0U, payload);
+}
+
+static int find_history_key(const dmp_reliability *engine, dmp_message_key key,
+                            dmp_time_ms now)
 {
     size_t i;
     for (i = 0U; i < engine->storage.history_capacity; i++) {
         const dmp_reliability_history_slot *history = &engine->storage.history[i];
         if (history->live != 0U && dmp_peer_handle_equal(history->peer, engine->selected_peer) &&
             dmp_identity_handle_equal(history->context, engine->selected_context) &&
+            !dmp_deadline_reached(now, history->deadline) &&
             dmp_message_key_equal(history->source, key)) {
             return (int)i;
         }
@@ -1055,9 +1137,25 @@ static dmp_status arm_adapter(dmp_reliability *engine, int index, int control,
     adapter->token.generation = generation;
     adapter->sender_slot = sender_slot;
     adapter->sender_generation = sender_generation;
-    adapter->result_slot = UINT32_MAX;
     *out = adapter;
     return DMP_OK;
+}
+
+static dmp_status encode_adapter_frame(dmp_reliability *engine,
+                                       dmp_reliability_adapter_slot *adapter,
+                                       const dmp_reliability_logical *logical, size_t *written)
+{
+    const dmp_buffer out = {frame_bytes(engine, adapter->token.slot),
+                            max_core_mtu(&engine->profile)};
+    dmp_status status = engine->storage.encode(engine->storage.encode_context, logical,
+                                               out, written);
+    if (status == DMP_OK && (*written == 0U || *written > out.capacity)) {
+        status = DMP_MALFORMED;
+    }
+    if (status != DMP_OK) {
+        release_adapter(engine, adapter);
+    }
+    return status;
 }
 
 static dmp_status submit_frame(dmp_reliability *engine, dmp_reliability_adapter_slot *adapter,
@@ -1073,6 +1171,7 @@ static dmp_status submit_frame(dmp_reliability *engine, dmp_reliability_adapter_
     submission.complete = on_tx_complete;
     submission.owner = engine;
     adapter->frame_len = written;
+    adapter->not_after = not_after;
     status = engine->transport.submit(engine->transport.context, &submission);
     if (status != DMP_OK) {
         release_adapter(engine, adapter);
@@ -1082,31 +1181,38 @@ static dmp_status submit_frame(dmp_reliability *engine, dmp_reliability_adapter_
     return DMP_OK;
 }
 
-static dmp_status send_ack(dmp_reliability *engine, uint32_t service, dmp_message_key reply_to,
-                           dmp_message_origin destination, dmp_time_ms now)
+static dmp_status transmit_ack(dmp_reliability *engine, uint32_t service,
+                               dmp_message_key reply_to, dmp_reliability_receipt *receipt,
+                               uint8_t kind, uint32_t record_slot, uint64_t record_generation,
+                               dmp_time_ms not_after, dmp_time_ms now)
 {
     const dmp_identity_slot *slot = bound(engine);
     dmp_reliability_logical logical;
     dmp_reliability_adapter_slot *adapter = NULL;
-    dmp_buffer out;
-    dmp_time_ms not_after;
-    uint32_t seq = 0U;
     size_t written = 0U;
     int index;
     dmp_status status;
+    const bool paced = engine->profile.receipt_repeat_gap_ms != 0U;
     if (slot == NULL) {
         return DMP_STALE_HANDLE;
     }
-    if (dmp_deadline_after(now, 1U, &not_after) != DMP_OK) {
-        return DMP_LIMIT_EXHAUSTED;
+    if (slot->state == DMP_IDENTITY_SLOT_DRAINING && slot->not_after < not_after) {
+        not_after = slot->not_after;
+    }
+    if (dmp_deadline_reached(now, not_after)) {
+        return DMP_DEADLINE_EXPIRED;
     }
     index = find_adapter(engine, 1, 0);
     if (index < 0) {
         return DMP_BUSY;
     }
-    status = dmp_identity_next_seq(engine->storage.identity, engine->selected_context, &seq);
-    if (status != DMP_OK) {
-        return status;
+    if (receipt->seq_valid == 0U) {
+        status = dmp_identity_next_seq(engine->storage.identity, engine->selected_context,
+                                       &receipt->seq);
+        if (status != DMP_OK) {
+            return status;
+        }
+        receipt->seq_valid = 1U;
     }
     status = arm_adapter(engine, index, 1, UINT32_MAX, 0U, &adapter);
     if (status != DMP_OK) {
@@ -1117,57 +1223,121 @@ static dmp_status send_ack(dmp_reliability *engine, uint32_t service, dmp_messag
     logical.peer = engine->selected_peer;
     logical.context = engine->selected_context;
     logical.service_id = service;
-    logical.destination = destination;
+    logical.destination = reply_to.origin;
     logical.own.origin = slot->local;
-    logical.own.seq = seq;
+    logical.own.seq = receipt->seq;
     logical.reply_to = reply_to;
     logical.has_reply_to = true;
     logical.ack_req = false;
-    out.data = frame_bytes(engine, (size_t)index);
-    out.capacity = max_core_mtu(&engine->profile);
-    status = engine->storage.encode(engine->storage.encode_context, &logical, out, &written);
-    if (status != DMP_OK || written == 0U || written > out.capacity) {
-        release_adapter(engine, adapter);
-        return status == DMP_OK ? DMP_MALFORMED : status;
+    status = encode_adapter_frame(engine, adapter, &logical, &written);
+    if (status != DMP_OK) {
+        return status;
     }
-    return submit_frame(engine, adapter, written, not_after);
+    adapter->receipt_kind = kind;
+    adapter->receipt_slot = record_slot;
+    adapter->receipt_generation = record_generation;
+    if (paced) {
+        receipt->pending = 1U;
+    }
+    status = submit_frame(engine, adapter, written, not_after);
+    if (status == DMP_OK) {
+        if (kind == RECEIPT_HISTORY || paced) {
+            receipt->count++;
+        }
+    } else {
+        receipt->pending = 0U;
+    }
+    return status;
 }
 
-static dmp_bytes slice_at(const uint8_t *base, uint32_t index, uint32_t chunk, uint32_t total)
+static dmp_status schedule_ack(dmp_reliability *engine, dmp_reliability_receipt *receipt,
+                               uint8_t kind, dmp_time_ms record_deadline, dmp_time_ms now)
 {
-    dmp_bytes slice;
-    uint64_t offset = (uint64_t)index * (uint64_t)chunk;
-    uint32_t expect;
-
-    slice.data = NULL;
-    slice.size = 0U;
-    if (base == NULL || chunk == 0U || offset >= total) {
-        return slice;
+    uint32_t delay = engine->profile.receipt_delay_ms;
+    const bool paced = engine->profile.receipt_repeat_gap_ms != 0U;
+    if (receipt->scheduled != 0U) {
+        if (!dmp_deadline_reached(now, receipt->next_time)) {
+            return DMP_BUSY;
+        }
+        receipt->scheduled = 0U;
+        receipt->next_time = 0U;
     }
-    expect = total - (uint32_t)offset;
-    if (expect > chunk) {
-        expect = chunk;
+    if (receipt->pending != 0U) {
+        consume(engine);
     }
-    slice.data = base + (size_t)offset;
-    slice.size = expect;
-    return slice;
+    if (((kind == RECEIPT_HISTORY || paced) && receipt->count >= engine->profile.receipt_limit) ||
+        (paced && (receipt->pending != 0U || !dmp_deadline_reached(now, receipt->next_time)))) {
+        return DMP_BUSY;
+    }
+    if (dmp_deadline_reached(now, record_deadline)) {
+        return DMP_DEADLINE_EXPIRED;
+    }
+    if (delay == 0U) {
+        delay = 1U;
+    }
+    receipt->next_time = record_deadline - now < delay ? record_deadline : now + delay;
+    receipt->scheduled = 1U;
+    return DMP_OK;
 }
 
-static dmp_bytes slice_view(dmp_reliability *engine, size_t sender_index, uint32_t index,
-                            uint32_t chunk, uint32_t total)
+/* A new offer opens a bounded window on the retained record. A zero deadline
+ * uses that window. The first REQ receipt uses the deadline supplied by poll. */
+static dmp_status send_ack(dmp_reliability *engine, uint8_t kind, uint32_t record_slot,
+                           dmp_time_ms now, bool new_offer, dmp_time_ms req_offer_deadline)
 {
-    return slice_at(sender_bytes(engine, sender_index), index, chunk, total);
+    dmp_reliability_receipt *receipt;
+    const dmp_message_key *reply_to;
+    uint32_t service;
+    uint64_t generation;
+    dmp_time_ms record_deadline;
+    dmp_time_ms not_after = req_offer_deadline;
+    dmp_status status;
+
+    if (kind == RECEIPT_HISTORY) {
+        dmp_reliability_history_slot *history = &engine->storage.history[record_slot];
+        receipt = &history->receipt;
+        reply_to = &history->source;
+        service = history->service_id;
+        generation = history->generation;
+        record_deadline = history->deadline;
+    } else {
+        dmp_reliability_correlation_slot *correlation = &engine->storage.correlations[record_slot];
+        receipt = &correlation->receipt;
+        reply_to = &correlation->result_key;
+        service = correlation->service_id;
+        generation = correlation->generation;
+        record_deadline = correlation->tombstone_deadline;
+    }
+    if (new_offer) {
+        status = schedule_ack(engine, receipt, kind, record_deadline, now);
+        if (status != DMP_OK) {
+            return status;
+        }
+    }
+    if (req_offer_deadline == 0U) {
+        not_after = receipt->next_time;
+        receipt->scheduled = 0U;
+        receipt->next_time = 0U;
+        if (dmp_deadline_reached(now, not_after)) {
+            return DMP_BUSY;
+        }
+    }
+    status = transmit_ack(engine, service, *reply_to, receipt, kind, record_slot, generation,
+                          not_after, now);
+    if (req_offer_deadline == 0U && status == DMP_BUSY) {
+        receipt->scheduled = 1U;
+        receipt->next_time = not_after;
+    }
+    return status;
 }
 
-static dmp_status begin_send(dmp_reliability *engine, size_t index, dmp_time_ms now,
-                             int *accepted)
+static dmp_status begin_send(dmp_reliability *engine, size_t index, int *accepted)
 {
     dmp_reliability_sender_slot *sender = &engine->storage.senders[index];
     const dmp_identity_slot *slot = bound(engine);
     dmp_reliability_logical logical;
     dmp_reliability_result_slot *result = NULL;
     dmp_reliability_adapter_slot *adapter = NULL;
-    dmp_buffer out;
     size_t written = 0U;
     int adapter_index;
     int allow_control = sender->kind == KIND_REJECT;
@@ -1175,10 +1345,6 @@ static dmp_status begin_send(dmp_reliability *engine, size_t index, dmp_time_ms 
     *accepted = 0;
     if (slot == NULL) {
         return DMP_STALE_HANDLE;
-    }
-    if (dmp_deadline_reached(now, sender->send_deadline) ||
-        !dmp_deadline_reached(now, sender->next_attempt)) {
-        return DMP_DEADLINE_EXPIRED;
     }
     if (sender->kind == KIND_RESULT) {
         result = result_of_sender(engine, sender);
@@ -1242,13 +1408,7 @@ static dmp_status begin_send(dmp_reliability *engine, size_t index, dmp_time_ms 
         logical.fragment_index = frag_index;
         logical.chunk_size = sender->chunk_size;
         logical.total_size = sender->total_size;
-        if (sender->kind == KIND_RESULT) {
-            logical.payload = slice_at(result_bytes(engine, sender->related_slot), frag_index,
-                                      sender->chunk_size, sender->total_size);
-        } else {
-            logical.payload = slice_view(engine, index, frag_index, sender->chunk_size,
-                                         sender->total_size);
-        }
+        logical.payload = dmp_logical_slice(logical.payload, sender->chunk_size, frag_index);
         if (logical.payload.data == NULL || logical.payload.size == 0U) {
             if (starting) {
                 sender->burst_inflight = 0U;
@@ -1274,33 +1434,29 @@ static dmp_status begin_send(dmp_reliability *engine, size_t index, dmp_time_ms 
     if (status != DMP_OK) {
         return status;
     }
-    out.data = frame_bytes(engine, (size_t)adapter_index);
-    out.capacity = max_core_mtu(&engine->profile);
-    status = engine->storage.encode(engine->storage.encode_context, &logical, out, &written);
+    status = encode_adapter_frame(engine, adapter, &logical, &written);
     if (status == DMP_BUSY) {
         /* The attempt is alive but not active yet. Keep the admitted sender. */
-        release_adapter(engine, adapter);
         if (sender->live != 0U && sender->frag_count != 0U && sender->burst_counted == 0U) {
             sender->burst_inflight = 0U;
         }
         return DMP_BUSY;
     }
-    if (status != DMP_OK || written == 0U || written > out.capacity) {
-        dmp_status failed = status == DMP_OK ? DMP_MALFORMED : status;
+    if (status != DMP_OK) {
         /* A terminal seal or encode failure is local: no frame is submitted
          * and the slot does not stay live until a later deadline.
          * possibly_sent stays clear, so the outcome is unsent. */
-        release_adapter(engine, adapter);
         if (sender->live != 0U) {
             sender->burst_inflight = 0U;
             sender->phase = DMP_REL_PHASE_TERMINAL;
             settle_sender(engine, sender);
         }
-        return failed;
+        return status;
     }
     sender->tx_slot = adapter->token.slot;
     sender->tx_generation = adapter->token.generation;
     sender->tx_live = true;
+    sender->cancel_requested = 0U;
     sender->phase = DMP_REL_PHASE_TRANSMITTING;
     sender->attempts++;
     status = submit_frame(engine, adapter, written, sender->send_deadline);
@@ -1314,42 +1470,52 @@ static dmp_status begin_send(dmp_reliability *engine, size_t index, dmp_time_ms 
             if (sender->frag_count != 0U && sender->burst_counted == 0U) {
                 sender->burst_inflight = 0U;
             }
+            if (sender->message_type == DMP_TYPE_DATA && status != DMP_BUSY) {
+                sender->phase = DMP_REL_PHASE_TERMINAL;
+                settle_sender(engine, sender);
+            }
         }
         return status;
+    }
+    if (sender->phase != DMP_REL_PHASE_QUEUED) {
+        engine->sender_credit_pending = true;
     }
     *accepted = 1;
     return DMP_OK;
 }
 
-static int sender_waiting(const dmp_reliability *engine,
-                          const dmp_reliability_correlation_slot *correlation)
+static dmp_reliability_sender_slot *live_request_sender(
+    dmp_reliability *engine, const dmp_reliability_correlation_slot *correlation)
 {
-    const dmp_reliability_sender_slot *sender;
+    dmp_reliability_sender_slot *sender;
     if (correlation->request.slot >= engine->storage.sender_capacity) {
-        return 0;
+        return NULL;
     }
     sender = &engine->storage.senders[correlation->request.slot];
     return sender->live != 0U && sender->generation == correlation->request.generation &&
            dmp_peer_handle_equal(sender->peer, correlation->peer) &&
            dmp_identity_handle_equal(sender->context, correlation->context) &&
            dmp_peer_handle_equal(correlation->request.peer, correlation->peer) &&
-           sender->kind == KIND_REQ && !sender->result_seen;
+           sender->kind == KIND_REQ && !sender->result_seen ? sender : NULL;
 }
 
-static void stop_request(dmp_reliability *engine, dmp_reliability_sender_slot *sender, int outcome_seen)
+/* Stop offering frames, but let the adapter settle any buffer it still owns. */
+static void finish_terminal_sender(dmp_reliability *engine, dmp_reliability_sender_slot *sender)
 {
-    if (sender == NULL || sender->live == 0U) {
-        return;
-    }
-    if (outcome_seen) {
-        sender->result_seen = true;
-    }
-    sender->phase = DMP_REL_PHASE_TERMINAL;
     if (sender->tx_live) {
         cancel_tx(engine, sender);
         consume(engine);
     } else {
         settle_sender(engine, sender);
+    }
+}
+
+static void confirm_sender(dmp_reliability *engine, dmp_reliability_sender_slot *sender)
+{
+    if (sender->live != 0U) {
+        sender->result_seen = true;
+        sender->phase = DMP_REL_PHASE_TERMINAL;
+        finish_terminal_sender(engine, sender);
     }
 }
 
@@ -1388,6 +1554,15 @@ static int finish_fragment_wait(dmp_reliability *engine, dmp_reliability_sender_
     return 0;
 }
 
+static bool receipt_retry_allowed(dmp_reliability *engine, dmp_reliability_sender_slot *sender)
+{
+    if (sender->kind == KIND_RESULT) {
+        const dmp_reliability_result_slot *result = result_of_sender(engine, sender);
+        return result != NULL && result->acknowledged == 0U;
+    }
+    return (sender->kind == KIND_REQ || sender->kind == KIND_DATA) && !sender->receipt_seen;
+}
+
 static void expire(dmp_reliability *engine, dmp_time_ms now)
 {
     size_t i;
@@ -1409,7 +1584,8 @@ static void expire(dmp_reliability *engine, dmp_time_ms now)
     }
     for (i = 0U; i < engine->storage.history_capacity; i++) {
         dmp_reliability_history_slot *history = &engine->storage.history[i];
-        if (history->live != 0U && dmp_deadline_reached(now, history->deadline)) {
+        if (history->live != 0U && dmp_deadline_reached(now, history->deadline) &&
+            !history_retained_by_result(engine, history, now)) {
             release_history(engine, history);
         }
     }
@@ -1424,6 +1600,10 @@ static void expire(dmp_reliability *engine, dmp_time_ms now)
         dmp_reliability_sender_slot *sender = &engine->storage.senders[i];
         if (sender->live == 0U) {
             continue;
+        }
+        if (sender->kind == KIND_DATA && sender->message_type == DMP_TYPE_DATA && sender->tx_live &&
+            dmp_deadline_reached(now, sender->send_deadline)) {
+            cancel_tx(engine, sender);
         }
         if ((sender->kind == KIND_REQ || sender->kind == KIND_DATA) && !sender->result_seen &&
             dmp_deadline_reached(now, sender->result_deadline)) {
@@ -1444,28 +1624,15 @@ static void expire(dmp_reliability *engine, dmp_time_ms now)
             settle_sender(engine, sender);
             continue;
         }
-        if ((sender->kind == KIND_REQ || sender->kind == KIND_DATA) && !sender->tx_live &&
-            sender->phase == DMP_REL_PHASE_AWAIT_RECEIPT && !sender->receipt_seen &&
+        if (!sender->tx_live && sender->phase == DMP_REL_PHASE_AWAIT_RECEIPT &&
             !sender->result_seen && dmp_deadline_reached(now, sender->next_attempt) &&
             !dmp_deadline_reached(now, sender->send_deadline) &&
-            !dmp_deadline_reached(now, sender->result_deadline)) {
+            !dmp_deadline_reached(now, sender->result_deadline) &&
+            receipt_retry_allowed(engine, sender)) {
             if (finish_fragment_wait(engine, sender)) {
                 continue;
             }
             sender->phase = DMP_REL_PHASE_QUEUED;
-        }
-        if (sender->kind == KIND_RESULT && !sender->tx_live &&
-            sender->phase == DMP_REL_PHASE_AWAIT_RECEIPT && !sender->result_seen &&
-            dmp_deadline_reached(now, sender->next_attempt) &&
-            !dmp_deadline_reached(now, sender->send_deadline) &&
-            !dmp_deadline_reached(now, sender->result_deadline)) {
-            dmp_reliability_result_slot *result = result_of_sender(engine, sender);
-            if (result != NULL && result->acknowledged == 0U) {
-                if (sender->frag_count != 0U && finish_fragment_wait(engine, sender)) {
-                    continue;
-                }
-                sender->phase = DMP_REL_PHASE_QUEUED;
-            }
         }
         if (sender->kind == KIND_RESULT && dmp_deadline_reached(now, sender->send_deadline)) {
             if (sender->tx_live) {
@@ -1503,50 +1670,72 @@ static int send_due_receipts(dmp_reliability *engine, dmp_time_ms now, dmp_statu
     for (i = 0U; i < engine->storage.history_capacity; i++) {
         dmp_reliability_history_slot *history = &engine->storage.history[i];
         dmp_reliability_result_slot *result;
-        dmp_reliability_sender_slot *sender;
-        int due;
+        dmp_reliability_sender_slot *sender = NULL;
+        dmp_time_ms req_offer_deadline = 0U;
+        const bool scheduled = history->receipt.scheduled != 0U;
         dmp_status status;
         if (history->live == 0U || history->decision != 0U ||
-            history->receipt_count >= engine->profile.receipt_limit ||
+            dmp_deadline_reached(now, history->deadline) ||
+            history->receipt.count >= engine->profile.receipt_limit ||
             (filter_peer && (history->peer.slot != peer_slot ||
                              (peer_generation != 0U &&
                               history->peer.generation != peer_generation)))) {
             continue;
         }
-        if (history->result_slot >= engine->storage.result_capacity) {
-            continue;
+        result = result_of_history(engine, history);
+        if (result != NULL) {
+            sender = sender_of_result(engine, result);
         }
-        result = &engine->storage.results[history->result_slot];
-        if (result->live == 0U || result->generation != history->result_generation) {
-            continue;
-        }
-        sender = sender_of_result(engine, result);
-        if (sender == NULL || sender->receipt_seen) {
-            continue;
-        }
-        due = 0;
-        if (result->deadline == 0U && dmp_deadline_reached(now, sender->next_attempt) &&
-            history->receipt_count == 0U) {
-            due = 1;
-        }
-        if (result->deadline != 0U && history->receipt_count == 0U &&
-            !dmp_deadline_reached(now, result->deadline)) {
-            due = 1;
-        }
-        if (!due) {
-            continue;
+        if (!scheduled) {
+            /* Leave the original REQ grace period and result substitution
+             * unchanged. DATA and repeated receipts have their own windows. */
+            if (sender == NULL || sender->receipt_seen || history->receipt.count != 0U ||
+                (result->deadline == 0U && !dmp_deadline_reached(now, sender->next_attempt)) ||
+                (result->deadline != 0U && dmp_deadline_reached(now, result->deadline))) {
+                continue;
+            }
+            status = dmp_deadline_after(now, 1U, &req_offer_deadline);
+            if (status != DMP_OK) {
+                if (*acc == DMP_OK) {
+                    *acc = status;
+                }
+                continue;
+            }
         }
         engine->selected_peer = history->peer;
         engine->selected_context = history->context;
         engine->route_selected = 1U;
-        status = send_ack(engine, history->service_id, history->source, history->source.origin, now);
+        status = send_ack(engine, RECEIPT_HISTORY, (uint32_t)i, now, false, req_offer_deadline);
         if (status == DMP_OK) {
-            history->receipt_count++;
-            sender->receipt_seen = true;
+            if (sender != NULL) {
+                sender->receipt_seen = true;
+            }
             if (one) {
                 return 1;
             }
-        } else if (status != DMP_BUSY && *acc == DMP_OK) {
+        } else if (status != DMP_BUSY && status != DMP_DEADLINE_EXPIRED && *acc == DMP_OK) {
+            *acc = status;
+        }
+    }
+    for (i = 0U; i < engine->storage.correlation_capacity; i++) {
+        dmp_reliability_correlation_slot *correlation = &engine->storage.correlations[i];
+        dmp_status status;
+        if (correlation->live == 0U || correlation->receipt.scheduled == 0U ||
+            dmp_deadline_reached(now, correlation->tombstone_deadline) ||
+            (filter_peer && (correlation->peer.slot != peer_slot ||
+                             (peer_generation != 0U &&
+                              correlation->peer.generation != peer_generation)))) {
+            continue;
+        }
+        engine->selected_peer = correlation->peer;
+        engine->selected_context = correlation->context;
+        engine->route_selected = 1U;
+        status = send_ack(engine, RECEIPT_CORRELATION, (uint32_t)i, now, false, 0U);
+        if (status == DMP_OK && one) {
+            return 1;
+        }
+        if (status != DMP_OK && status != DMP_BUSY && status != DMP_DEADLINE_EXPIRED &&
+            *acc == DMP_OK) {
             *acc = status;
         }
     }
@@ -1574,7 +1763,8 @@ static int send_ready(dmp_reliability *engine, dmp_time_ms now, dmp_status *acc,
             dmp_reliability_history_slot *history = result == NULL ? NULL :
                                                     history_of_result(engine, result);
             if (result != NULL && result->reserved == 0U && history != NULL &&
-                history->receipt_count < engine->profile.receipt_limit) {
+                !dmp_deadline_reached(now, history->deadline) &&
+                history->receipt.count < engine->profile.receipt_limit) {
                 continue;
             }
         }
@@ -1588,7 +1778,7 @@ static int send_ready(dmp_reliability *engine, dmp_time_ms now, dmp_status *acc,
         engine->selected_peer = sender->peer;
         engine->selected_context = sender->context;
         engine->route_selected = 1U;
-        status = begin_send(engine, i, now, &accepted);
+        status = begin_send(engine, i, &accepted);
         if (accepted && one) {
             return 1;
         }
@@ -1764,20 +1954,12 @@ static dmp_status queue_rejection_sender(dmp_reliability *engine, int history_in
 static dmp_status resend_receipt(dmp_reliability *engine, dmp_reliability_history_slot *history,
                                  dmp_time_ms now)
 {
-    dmp_reliability_sender_slot *sender = NULL;
+    dmp_reliability_result_slot *result = result_of_history(engine, history);
+    dmp_reliability_sender_slot *sender = result == NULL ? NULL : sender_of_result(engine, result);
     dmp_status status;
-    if (history->receipt_count >= engine->profile.receipt_limit) {
-        return DMP_OK;
-    }
-    if (history->result_slot < engine->storage.result_capacity) {
-        dmp_reliability_result_slot *result = &engine->storage.results[history->result_slot];
-        if (result->live != 0U && result->generation == history->result_generation) {
-            sender = sender_of_result(engine, result);
-        }
-    }
-    status = send_ack(engine, history->service_id, history->source, history->source.origin, now);
+    status = send_ack(engine, RECEIPT_HISTORY, (uint32_t)(history - engine->storage.history),
+                      now, true, 0U);
     if (status == DMP_OK) {
-        history->receipt_count++;
         if (sender != NULL) {
             sender->receipt_seen = true;
         }
@@ -1786,76 +1968,116 @@ static dmp_status resend_receipt(dmp_reliability *engine, dmp_reliability_histor
     return status == DMP_BUSY ? DMP_OK : status;
 }
 
-static int correlation_meta_same(const dmp_reliability *engine,
-                                 const dmp_reliability_correlation_slot *correlation,
-                                 dmp_bytes metadata)
+static bool correlation_meta_same(const dmp_reliability *engine,
+                                  const dmp_reliability_correlation_slot *correlation,
+                                  const dmp_frame_view *frame, dmp_bytes metadata)
 {
-    const uint8_t *stored;
-    if ((size_t)correlation->result_metadata_len != metadata.size) {
-        return 0;
-    }
-    if (metadata.size == 0U) {
-        return 1;
-    }
-    stored = engine->storage.correlation_metadata +
-             (size_t)(correlation - engine->storage.correlations) *
-                 (size_t)DMP_RELIABILITY_METADATA_BYTES;
-    return memcmp(stored, metadata.data, metadata.size) == 0;
+    dmp_bytes stored = {
+        correlation_meta(engine, (size_t)(correlation - engine->storage.correlations)),
+        correlation->result_metadata_len,
+    };
+    return rx_metadata_matches(&correlation->result_shape, stored, frame, metadata);
 }
 
 static void store_result_meta(dmp_reliability *engine,
-                              dmp_reliability_correlation_slot *correlation, dmp_bytes metadata)
+                              dmp_reliability_correlation_slot *correlation,
+                              const dmp_frame_view *frame, dmp_bytes metadata)
 {
-    if (metadata.size != 0U) {
-        memcpy(correlation_meta(engine, (size_t)(correlation - engine->storage.correlations)),
-               metadata.data, metadata.size);
-    }
-    correlation->result_metadata_len = (uint16_t)metadata.size;
+    correlation->result_metadata_len = store_rx_metadata(
+        &correlation->result_shape,
+        correlation_meta(engine, (size_t)(correlation - engine->storage.correlations)), frame, metadata);
 }
 
-static dmp_reliability_sender_slot *live_request_sender(dmp_reliability *engine,
-                                                        const dmp_reliability_correlation_slot *correlation)
+static dmp_status retained_own_key(const dmp_reliability *engine,
+                                   const dmp_reliability_input *input, dmp_message_key source,
+                                   uint32_t service, bool *retained_rejection, int *matched_history,
+                                   dmp_time_ms now)
 {
-    dmp_reliability_sender_slot *sender;
-    if (!sender_waiting(engine, correlation)) {
-        return NULL;
+    const dmp_frame_view *frame = input->frame;
+    const int history_index = find_history_key(engine, source, now);
+    int result_index;
+    size_t i;
+
+    if (matched_history != NULL) {
+        *matched_history = history_index;
     }
-    sender = &engine->storage.senders[correlation->request.slot];
-    return sender;
+    if (history_index >= 0) {
+        const dmp_reliability_history_slot *history = &engine->storage.history[history_index];
+        if (!metadata_match(engine, history, frame, service, input->immutable_metadata,
+                            frame_destination(engine, frame))) {
+            return DMP_MALFORMED;
+        }
+        if (retained_rejection != NULL) {
+            *retained_rejection = history->decision == DMP_REL_HISTORY_REJECTED;
+        }
+        return DMP_DUPLICATE;
+    }
+    result_index = find_result_key(engine, source);
+    if (result_index >= 0) {
+        const dmp_reliability_result_slot *result = &engine->storage.results[result_index];
+        if (result->deadline == 0U || !dmp_deadline_reached(now, result->deadline)) {
+            /* A live result keeps the incoming REQ metadata in its original
+             * slot, even when that slot's own receipt window has ended. */
+            const dmp_reliability_history_slot *history = history_of_result(engine, result);
+            return history != NULL &&
+                   metadata_match(engine, history, frame, service, input->immutable_metadata,
+                                  frame_destination(engine, frame))
+                       ? DMP_DUPLICATE : DMP_MALFORMED;
+        }
+    }
+    for (i = 0U; i < engine->storage.correlation_capacity; i++) {
+        const dmp_reliability_correlation_slot *corr = &engine->storage.correlations[i];
+        dmp_message_key reply;
+        if (corr->live == 0U || corr->result_delivered == 0U ||
+            !dmp_peer_handle_equal(corr->peer, engine->selected_peer) ||
+            !dmp_identity_handle_equal(corr->context, engine->selected_context) ||
+            dmp_deadline_reached(now, corr->tombstone_deadline) ||
+            !dmp_message_key_equal(corr->result_key, source)) {
+            continue;
+        }
+        if (corr->service_id != service ||
+            !correlation_meta_same(engine, corr, frame, input->immutable_metadata) ||
+            dmp_identity_reply_to(frame, engine->storage.identity, engine->selected_context,
+                                  now, &reply) != DMP_OK ||
+            !dmp_message_key_equal(corr->request_key, reply)) {
+            return DMP_MALFORMED;
+        }
+        return DMP_DUPLICATE;
+    }
+    return DMP_OK;
+}
+
+static dmp_reliability_sender_slot *find_sender_by_reply(dmp_reliability *engine,
+                                                         dmp_message_key reply, uint32_t service,
+                                                         bool include_results)
+{
+    for (size_t i = 0U; i < engine->storage.sender_capacity; i++) {
+        dmp_reliability_sender_slot *sender = &engine->storage.senders[i];
+        if (sender->live != 0U &&
+            (sender->kind == KIND_REQ || sender->kind == KIND_DATA ||
+             (include_results && sender->kind == KIND_RESULT)) &&
+            dmp_peer_handle_equal(sender->peer, engine->selected_peer) &&
+            dmp_identity_handle_equal(sender->context, engine->selected_context) &&
+            sender->service_id == service && dmp_message_key_equal(sender->own, reply)) {
+            return sender;
+        }
+    }
+    return NULL;
 }
 
 static dmp_status handle_ack(dmp_reliability *engine, dmp_message_key reply, uint32_t service)
 {
-    size_t i;
-    dmp_bytes empty;
-    empty.data = NULL;
-    empty.size = 0U;
-    for (i = 0U; i < engine->storage.sender_capacity; i++) {
-        dmp_reliability_sender_slot *sender = &engine->storage.senders[i];
-        if (sender->live == 0U ||
-            (sender->kind != KIND_REQ && sender->kind != KIND_DATA) ||
-            !dmp_peer_handle_equal(sender->peer, engine->selected_peer) ||
-            !dmp_identity_handle_equal(sender->context, engine->selected_context) ||
-            sender->service_id != service ||
-            !dmp_message_key_equal(sender->own, reply)) {
-            continue;
-        }
+    const dmp_bytes empty = {0};
+    dmp_reliability_sender_slot *sender = find_sender_by_reply(engine, reply, service, false);
+    if (sender != NULL) {
         if (sender->kind == KIND_DATA) {
             if (!sender->result_seen) {
-                dmp_bytes empty_ack;
-                empty_ack.data = NULL;
-                empty_ack.size = 0U;
                 sender->result_seen = true;
                 sender->phase = DMP_REL_PHASE_TERMINAL;
                 emit(engine, DMP_REL_EVENT_DATA_DELIVERED, sender_handle(engine, sender),
-                     sender->context, sender->own, service, 0U, empty_ack);
+                     sender->context, sender->own, service, 0U, empty);
             }
-            if (sender->tx_live) {
-                cancel_tx(engine, sender);
-                consume(engine);
-            } else {
-                release_sender(engine, sender);
-            }
+            finish_terminal_sender(engine, sender);
             return DMP_OK;
         }
         if (!sender->receipt_seen && !sender->result_seen) {
@@ -1867,23 +2089,15 @@ static dmp_status handle_ack(dmp_reliability *engine, dmp_message_key reply, uin
         }
         return DMP_OK;
     }
-    for (i = 0U; i < engine->storage.result_capacity; i++) {
+    for (size_t i = 0U; i < engine->storage.result_capacity; i++) {
         dmp_reliability_result_slot *result = &engine->storage.results[i];
-        dmp_reliability_sender_slot *sender;
         if (result->live == 0U || result->service_id != service || !dmp_message_key_equal(result->result, reply)) {
             continue;
         }
         result->acknowledged = 1U;
         sender = sender_of_result(engine, result);
         if (sender != NULL) {
-            if (sender->tx_live) {
-                sender->result_seen = true;
-                sender->phase = DMP_REL_PHASE_TERMINAL;
-                cancel_tx(engine, sender);
-                consume(engine);
-            } else {
-                release_sender(engine, sender);
-            }
+            confirm_sender(engine, sender);
         }
         return DMP_OK;
     }
@@ -1896,9 +2110,9 @@ static dmp_status handle_reply(dmp_reliability *engine, const dmp_frame_view *fr
                                uint32_t wire_status, dmp_time_ms now)
 {
     dmp_reliability_correlation_slot *correlation = NULL;
-    dmp_reliability_sender_slot *sender;
-    dmp_bytes payload;
-    int ack_req = (frame->fields.options & DMP_OPT_ACK_REQ) != 0U;
+    dmp_reliability_sender_slot *sender = NULL;
+    const bool ack_req = (frame->fields.options & DMP_OPT_ACK_REQ) != 0U;
+    bool already_delivered;
     size_t i;
     dmp_status status;
     if (frame->fields.type == DMP_TYPE_ERR) {
@@ -1934,85 +2148,60 @@ static dmp_status handle_reply(dmp_reliability *engine, const dmp_frame_view *fr
         if (correlation->result_delivered != 0U) {
             return DMP_MALFORMED;
         }
-        if (correlation->terminal_unknown != 0U || !sender_waiting(engine, correlation)) {
+        if (correlation->terminal_unknown != 0U) {
             return DMP_OK;
         }
         sender = live_request_sender(engine, correlation);
-        payload.data = NULL;
-        payload.size = 0U;
+        if (sender == NULL) {
+            return DMP_OK;
+        }
         emit(engine, DMP_REL_EVENT_REJECTED, correlation->request, correlation->context,
              correlation->request_key,
-             service, wire_status, payload);
-        stop_request(engine, sender, 1);
+             service, wire_status, (dmp_bytes){0});
+        confirm_sender(engine, sender);
         return DMP_OK;
     }
-    if (correlation->result_delivered != 0U) {
+    already_delivered = correlation->result_delivered != 0U;
+    if (already_delivered) {
         if (!dmp_message_key_equal(correlation->result_key, source) ||
-            !correlation_meta_same(engine, correlation, metadata)) {
+            !correlation_meta_same(engine, correlation, frame, metadata)) {
             return DMP_MALFORMED;
         }
-        if (!dmp_deadline_reached(now, correlation->correlation_deadline) &&
-            correlation->reserved == 0U) {
-            payload.data = NULL;
-            payload.size = 0U;
-            correlation->reserved = 1U;
-            emit(engine, DMP_REL_EVENT_LATE_RESULT, correlation->request, correlation->context,
-                 source, service,
-                 wire_status, payload);
-        }
-        if (!dmp_deadline_reached(now, correlation->tombstone_deadline)) {
-            status = send_ack(engine, service, source, source.origin, now);
-            if (status != DMP_OK && status != DMP_BUSY) {
-                return status;
+    } else {
+        if (correlation->terminal_unknown == 0U) {
+            sender = live_request_sender(engine, correlation);
+            if (sender == NULL) {
+                return DMP_OK;
+            }
+            if (plaintext.size > engine->storage.receive_payload_capacity) {
+                return DMP_LIMIT_EXHAUSTED;
             }
         }
-        return DMP_OK;
-    }
-    if (correlation->terminal_unknown != 0U) {
         correlation->result_key = source;
-        store_result_meta(engine, correlation, metadata);
+        store_result_meta(engine, correlation, frame, metadata);
         correlation->result_delivered = 1U;
-        if (!dmp_deadline_reached(now, correlation->correlation_deadline)) {
-            payload.data = NULL;
-            payload.size = 0U;
-            correlation->reserved = 1U;
-            emit(engine, DMP_REL_EVENT_LATE_RESULT, correlation->request, correlation->context,
-                 source, service,
-                 wire_status, payload);
-        }
-        status = send_ack(engine, service, source, source.origin, now);
-        if (status != DMP_OK && status != DMP_BUSY) {
-            return status;
-        }
-        return DMP_OK;
     }
-    if (!sender_waiting(engine, correlation)) {
-        return DMP_OK;
-    }
-    if (plaintext.size > engine->storage.receive_payload_capacity) {
-        return DMP_LIMIT_EXHAUSTED;
-    }
-    sender = live_request_sender(engine, correlation);
-    correlation->result_key = source;
-    store_result_meta(engine, correlation, metadata);
-    correlation->result_delivered = 1U;
-    payload = stage_bytes(engine, plaintext.data, plaintext.size);
-    emit(engine, DMP_REL_EVENT_RESULT, correlation->request, correlation->context, source,
-         service, wire_status, payload);
     if (sender != NULL) {
+        dmp_bytes payload = stage_bytes(engine, plaintext.data, plaintext.size);
+        emit(engine, DMP_REL_EVENT_RESULT, correlation->request, correlation->context, source,
+             service, wire_status, payload);
         sender->receipt_seen = true;
+        confirm_sender(engine, sender);
+    } else if ((!already_delivered || correlation->reserved == 0U) &&
+               !dmp_deadline_reached(now, correlation->correlation_deadline)) {
+        correlation->reserved = 1U;
+        emit(engine, DMP_REL_EVENT_LATE_RESULT, correlation->request, correlation->context,
+             source, service, wire_status, (dmp_bytes){0});
     }
-    stop_request(engine, sender, 1);
-    status = send_ack(engine, service, source, source.origin, now);
-    if (status != DMP_OK && status != DMP_BUSY) {
-        return status;
+    if (already_delivered && dmp_deadline_reached(now, correlation->tombstone_deadline)) {
+        return DMP_OK;
     }
-    return DMP_OK;
+    status = send_ack(engine, RECEIPT_CORRELATION, (uint32_t)i, now, true, 0U);
+    return status == DMP_BUSY ? DMP_OK : status;
 }
 
-static dmp_status accept_request(dmp_reliability *engine, const dmp_frame_view *frame,
-                                 dmp_message_key source, uint32_t service, dmp_bytes plaintext,
-                                 dmp_bytes metadata, dmp_message_origin destination, dmp_time_ms now)
+static dmp_status accept_request(dmp_reliability *engine, const dmp_reliability_input *input,
+                                 dmp_message_key source, uint32_t service, dmp_time_ms now)
 {
     dmp_reliability_history_slot *history;
     dmp_reliability_result_slot *result;
@@ -2027,13 +2216,11 @@ static dmp_status accept_request(dmp_reliability *engine, const dmp_frame_view *
     int result_index;
     int sender_index;
     dmp_status status;
-    dmp_bytes payload;
-    dmp_reliability_handle handle;
     if (operations_used(engine, engine->selected_peer, service) >= engine->profile.operations_per_service) {
         return DMP_BUSY;
     }
-    if (metadata.size > DMP_RELIABILITY_METADATA_BYTES ||
-        plaintext.size > engine->profile.message_bytes) {
+    if (input->immutable_metadata.size > DMP_RELIABILITY_METADATA_BYTES ||
+        input->plaintext.size > engine->profile.message_bytes) {
         return DMP_LIMIT_EXHAUSTED;
     }
     history_index = find_unused_history(engine);
@@ -2096,21 +2283,9 @@ static dmp_status accept_request(dmp_reliability *engine, const dmp_frame_view *
         release_history(engine, history);
         return status;
     }
-    if (metadata.size != 0U) {
-        memcpy(history_meta(engine, (size_t)history_index), metadata.data, metadata.size);
-    }
-    history->live = 1U;
-    history->decision = 0U;
-    history->type = frame->fields.type;
-    history->ack_req = 1U;
-    history->service_id = service;
-    history->metadata_len = (uint16_t)metadata.size;
-    history->source = source;
-    history->destination = destination;
-    history->deadline = dedup;
     history->result_slot = (uint32_t)result_index;
     history->result_generation = result_gen;
-    remember_descriptor(history, frame);
+    store_history(engine, history, input, source, service, dedup);
     result->live = 1U;
     result->request = source;
     result->destination = source.origin;
@@ -2131,26 +2306,20 @@ static dmp_status accept_request(dmp_reliability *engine, const dmp_frame_view *
     sender->next_attempt = receipt_due;
     sender->related_slot = (uint32_t)result_index;
     sender->related_generation = result_gen;
-    handle.slot = (uint32_t)history_index;
-    handle.generation = history_gen;
-    handle.peer = engine->selected_peer;
-    payload = stage_bytes(engine, plaintext.data, plaintext.size);
-    emit(engine, DMP_REL_EVENT_REQUEST_ACCEPTED, handle, engine->selected_context, source,
-         service, 0U, payload);
+    emit_history_acceptance(engine, DMP_REL_EVENT_REQUEST_ACCEPTED, history, input->plaintext);
     return DMP_OK;
 }
 
-static dmp_status handle_request(dmp_reliability *engine, const dmp_frame_view *frame,
-                                 dmp_message_key source, uint32_t service, dmp_bytes plaintext,
-                                 dmp_bytes metadata, dmp_time_ms now)
+static dmp_status handle_request(dmp_reliability *engine, const dmp_reliability_input *input,
+                                 dmp_message_key source, uint32_t service, dmp_time_ms now)
 {
-    dmp_message_origin destination = frame_destination(engine, frame);
-    int history_index = find_history_key(engine, source);
+    int history_index = find_history_key(engine, source, now);
     int result_index = find_result_key(engine, source);
     if (history_index >= 0) {
         dmp_reliability_history_slot *history = &engine->storage.history[history_index];
         dmp_reliability_result_slot *result = NULL;
-        if (!metadata_match(engine, history, frame, service, metadata, destination)) {
+        if (!metadata_match(engine, history, input->frame, service, input->immutable_metadata,
+                            frame_destination(engine, input->frame))) {
             return DMP_MALFORMED;
         }
         if (history->decision != 0U) {
@@ -2180,82 +2349,32 @@ static dmp_status handle_request(dmp_reliability *engine, const dmp_frame_view *
          * identity is still reserved. Never dispatch it again. */
         return DMP_OK;
     }
-    return accept_request(engine, frame, source, service, plaintext, metadata, destination, now);
+    return accept_request(engine, input, source, service, now);
 }
 
-static dmp_status handle_data(dmp_reliability *engine, const dmp_frame_view *frame,
-                              dmp_message_key source, uint32_t service, dmp_bytes plaintext,
-                              dmp_bytes metadata, dmp_time_ms now)
+static dmp_status accept_data(dmp_reliability *engine, const dmp_reliability_input *input,
+                              dmp_message_key source, uint32_t service, int history_index,
+                              dmp_time_ms deadline, uint64_t generation, dmp_time_ms now)
 {
-    dmp_message_origin destination = frame_destination(engine, frame);
-    dmp_reliability_history_slot *history;
-    dmp_reliability_handle handle;
-    dmp_time_ms deadline;
-    dmp_bytes payload;
-    uint64_t generation;
-    int history_index = find_history_key(engine, source);
-    dmp_status status;
+    dmp_reliability_history_slot *history = &engine->storage.history[history_index];
+    uint8_t retained = 0U;
+    dmp_status status = retain_context(engine, engine->selected_context, &retained);
 
-    if ((frame->fields.options & DMP_OPT_ACK_REQ) == 0U || metadata.size > DMP_RELIABILITY_METADATA_BYTES ||
-        plaintext.size > engine->profile.message_bytes) {
-        return DMP_UNSUPPORTED;
-    }
-    if (history_index >= 0) {
-        history = &engine->storage.history[history_index];
-        if (!metadata_match(engine, history, frame, service, metadata, destination)) {
-            return DMP_MALFORMED;
-        }
-        return resend_receipt(engine, history, now);
-    }
-    if (metadata.size != 0U && metadata.data == NULL) {
-        return DMP_INVALID_ARGUMENT;
-    }
-    history_index = find_unused_history(engine);
-    if (history_index < 0) {
-        return DMP_QUOTA_EXHAUSTED;
-    }
-    history = &engine->storage.history[history_index];
-    status = dmp_deadline_after(now, engine->profile.dedup_ms, &deadline);
     if (status != DMP_OK) {
         return status;
     }
-    status = dmp_generation_next(history->generation, &generation);
-    if (status != DMP_OK) {
-        return status;
+    if (history->live != 0U) {
+        release_history(engine, history);
     }
     reset_slot(history, sizeof *history, generation);
     history->peer = engine->selected_peer;
     history->context = engine->selected_context;
-    status = retain_context(engine, history->context, &history->context_retained);
-    if (status != DMP_OK) {
-        return status;
-    }
-    if (metadata.size != 0U) {
-        memcpy(history_meta(engine, (size_t)history_index), metadata.data, metadata.size);
-    }
-    history->live = 1U;
-    history->decision = DMP_REL_HISTORY_ACCEPTED;
-    history->type = frame->fields.type;
-    history->ack_req = 1U;
-    history->service_id = service;
-    history->metadata_len = (uint16_t)metadata.size;
-    history->source = source;
-    history->destination = destination;
-    history->deadline = deadline;
+    history->context_retained = retained;
     history->result_slot = UINT32_MAX;
-    remember_descriptor(history, frame);
-    handle.slot = (uint32_t)history_index;
-    handle.generation = generation;
-    handle.peer = engine->selected_peer;
-    payload = stage_bytes(engine, plaintext.data, plaintext.size);
-    emit(engine, DMP_REL_EVENT_DATA_ACCEPTED, handle, engine->selected_context, source,
-         service, 0U, payload);
-    status = send_ack(engine, service, source, source.origin, now);
-    if (status == DMP_OK) {
-        history->receipt_count = 1U;
-    }
-    /* Delivery is accepted once its bounded history is installed. A full
-     * return slot is recovered by the sender's next fresh-PN retry. */
+    store_history(engine, history, input, source, service, deadline);
+    emit_history_acceptance(engine, DMP_REL_EVENT_DATA_ACCEPTED, history, input->plaintext);
+    (void)resend_receipt(engine, history, now);
+    /* Acceptance is final even if the bounded receipt attempt expires. */
     return DMP_OK;
 }
 
@@ -2463,7 +2582,7 @@ dmp_status dmp_reliability_close(dmp_reliability *engine, dmp_time_ms now)
 static dmp_status submit_outbound(dmp_reliability *engine, uint32_t service_id,
                                   dmp_bytes payload, dmp_bytes token, dmp_time_ms now,
                                   uint32_t jitter_ms, uint8_t kind, uint8_t message_type,
-                                  dmp_reliability_handle *out)
+                                  const uint32_t *measured_fragments, dmp_reliability_handle *out)
 {
     const dmp_identity_slot *slot;
     dmp_reliability_sender_slot *sender;
@@ -2476,6 +2595,8 @@ static dmp_status submit_outbound(dmp_reliability *engine, uint32_t service_id,
     uint64_t sender_gen;
     uint64_t correlation_gen = 0U;
     uint32_t seq = 0U;
+    uint32_t data_fragment_count = 0U;
+    uint8_t data_retained = 0U;
     int sender_index;
     int correlation_index = -1;
     dmp_status status;
@@ -2546,8 +2667,26 @@ static dmp_status submit_outbound(dmp_reliability *engine, uint32_t service_id,
             return status;
         }
     }
+    if (message_type == DMP_TYPE_DATA) {
+        if (measured_fragments != NULL) {
+            data_fragment_count = *measured_fragments;
+        } else {
+            status = measure_data_fragments(engine, service_id, slot->local, payload, token,
+                                            &data_fragment_count);
+            if (status != DMP_OK) {
+                return status;
+            }
+        }
+        status = retain_context(engine, engine->selected_context, &data_retained);
+        if (status != DMP_OK) {
+            return status;
+        }
+    }
     status = dmp_identity_next_seq(engine->storage.identity, engine->selected_context, &seq);
     if (status != DMP_OK) {
+        if (data_retained != 0U) {
+            (void)dmp_identity_context_release(engine->storage.identity, engine->selected_context);
+        }
         return status;
     }
     memset(sender, 0, sizeof *sender);
@@ -2581,12 +2720,17 @@ static dmp_status submit_outbound(dmp_reliability *engine, uint32_t service_id,
     sender->next_attempt = now;
     sender->jitter_ms = jitter_ms;
     sender->payload_len = (uint32_t)payload.size;
-    status = arm_saved_fragments(engine, sender, payload.size);
-    if (status != DMP_OK) {
-        /* Nothing was submitted. Report the request's own key, then free it. */
-        sender->phase = DMP_REL_PHASE_TERMINAL;
-        settle_sender(engine, sender);
-        return status;
+    sender->context_retained = data_retained;
+    if (message_type == DMP_TYPE_DATA) {
+        set_sender_fragments(engine, sender, payload.size, data_fragment_count);
+    } else {
+        status = arm_saved_fragments(engine, sender, payload.size);
+        if (status != DMP_OK) {
+            /* Nothing was submitted. Report the original outcome, then free it. */
+            sender->phase = DMP_REL_PHASE_TERMINAL;
+            settle_sender(engine, sender);
+            return status;
+        }
     }
     if (correlation != NULL) {
         sender->related_slot = (uint32_t)correlation_index;
@@ -2600,13 +2744,15 @@ static dmp_status submit_outbound(dmp_reliability *engine, uint32_t service_id,
         correlation->correlation_deadline = correlation_deadline;
         correlation->tombstone_deadline = tombstone_deadline;
     }
-    status = retain_context(engine, sender->context, &sender->context_retained);
-    if (status != DMP_OK) {
-        release_sender(engine, sender);
-        if (correlation != NULL) {
-            release_correlation(engine, correlation);
+    if (data_retained == 0U) {
+        status = retain_context(engine, sender->context, &sender->context_retained);
+        if (status != DMP_OK) {
+            release_sender(engine, sender);
+            if (correlation != NULL) {
+                release_correlation(engine, correlation);
+            }
+            return status;
         }
-        return status;
     }
     if (correlation != NULL) {
         status = retain_context(engine, correlation->context, &correlation->context_retained);
@@ -2628,7 +2774,7 @@ dmp_status dmp_reliability_submit_req(dmp_reliability *engine, uint32_t service_
 {
     dmp_bytes empty = {NULL, 0U};
     return submit_outbound(engine, service_id, payload, empty, now, jitter_ms, KIND_REQ,
-                           DMP_TYPE_REQ, out);
+                           DMP_TYPE_REQ, NULL, out);
 }
 
 dmp_status dmp_reliability_submit_req_fresh(dmp_reliability *engine, uint32_t service_id,
@@ -2637,7 +2783,7 @@ dmp_status dmp_reliability_submit_req_fresh(dmp_reliability *engine, uint32_t se
                                             dmp_reliability_handle *out)
 {
     return submit_outbound(engine, service_id, payload, token, now, jitter_ms, KIND_REQ,
-                           DMP_TYPE_REQ, out);
+                           DMP_TYPE_REQ, NULL, out);
 }
 
 dmp_status dmp_reliability_submit_data(dmp_reliability *engine, uint32_t service_id,
@@ -2646,7 +2792,7 @@ dmp_status dmp_reliability_submit_data(dmp_reliability *engine, uint32_t service
 {
     dmp_bytes empty = {NULL, 0U};
     return submit_outbound(engine, service_id, payload, empty, now, 0U, KIND_DATA,
-                           DMP_TYPE_DATA, out);
+                           DMP_TYPE_DATA, NULL, out);
 }
 
 dmp_status dmp_reliability_submit_data_fresh(dmp_reliability *engine, uint32_t service_id,
@@ -2655,7 +2801,16 @@ dmp_status dmp_reliability_submit_data_fresh(dmp_reliability *engine, uint32_t s
                                              dmp_reliability_handle *out)
 {
     return submit_outbound(engine, service_id, payload, token, now, 0U, KIND_DATA,
-                           DMP_TYPE_DATA, out);
+                           DMP_TYPE_DATA, NULL, out);
+}
+
+dmp_status dmp_reliability_submit_measured_data(dmp_reliability *engine, uint32_t service_id,
+                                               dmp_bytes payload, dmp_bytes token,
+                                               uint32_t fragment_count, dmp_time_ms now,
+                                               dmp_reliability_handle *out)
+{
+    return submit_outbound(engine, service_id, payload, token, now, 0U, KIND_DATA,
+                           DMP_TYPE_DATA, &fragment_count, out);
 }
 
 dmp_status dmp_reliability_submit_event(dmp_reliability *engine, uint32_t service_id,
@@ -2664,7 +2819,7 @@ dmp_status dmp_reliability_submit_event(dmp_reliability *engine, uint32_t servic
 {
     dmp_bytes empty = {NULL, 0U};
     return submit_outbound(engine, service_id, payload, empty, now, 0U, KIND_DATA,
-                           DMP_TYPE_EVENT, out);
+                           DMP_TYPE_EVENT, NULL, out);
 }
 
 dmp_status dmp_reliability_submit_event_fresh(dmp_reliability *engine, uint32_t service_id,
@@ -2673,7 +2828,7 @@ dmp_status dmp_reliability_submit_event_fresh(dmp_reliability *engine, uint32_t 
                                               dmp_reliability_handle *out)
 {
     return submit_outbound(engine, service_id, payload, token, now, 0U, KIND_DATA,
-                           DMP_TYPE_EVENT, out);
+                           DMP_TYPE_EVENT, NULL, out);
 }
 
 dmp_status dmp_reliability_cancel(dmp_reliability *engine, dmp_reliability_handle handle,
@@ -2714,7 +2869,6 @@ dmp_status dmp_reliability_poll(dmp_reliability *engine, dmp_time_ms now)
     dmp_status status = DMP_OK;
     size_t guard;
     size_t pass;
-    int multi_peer_scheduled = 0;
     if (!ready(engine)) {
         return DMP_INVALID_ARGUMENT;
     }
@@ -2723,11 +2877,15 @@ dmp_status dmp_reliability_poll(dmp_reliability *engine, dmp_time_ms now)
         consume(engine);
         expire(engine, now);
         if (engine->profile.peers > 1U) {
-            if (!multi_peer_scheduled) {
-                multi_peer_scheduled = send_multi_peer(engine, now, &status);
+            if (pass == 0U) {
+                (void)send_multi_peer(engine, now, &status);
             }
         } else {
-            (void)send_due_receipts(engine, now, &status, 0, 0U, 0U, 0);
+            /* Application senders can advance several slices on inline COPY
+             * completion. A BUSY receipt gets one offer per poll. */
+            if (pass == 0U) {
+                (void)send_due_receipts(engine, now, &status, 0, 0U, 0U, 0);
+            }
             (void)send_ready(engine, now, &status, 0, 0U, 0U, 0);
         }
     }
@@ -2767,78 +2925,185 @@ dmp_status dmp_reliability_poll_peer(dmp_reliability *engine, dmp_time_ms now,
     return status;
 }
 
-static dmp_status expire_and_resolve_rx(dmp_reliability *engine,
-                                        const dmp_reliability_input *input,
-                                        dmp_time_ms now, dmp_message_key *source,
-                                        uint32_t *service)
+static dmp_status resolve_rx_own(const dmp_reliability *engine,
+                                const dmp_reliability_input *input,
+                                dmp_time_ms now, dmp_message_key *source,
+                                uint32_t *service)
 {
     const dmp_frame_view *frame = input->frame;
     dmp_status status;
 
-    expire(engine, now);
     status = dmp_identity_source_key(frame, engine->storage.identity,
                                      engine->selected_context, now, source);
     return status == DMP_OK ? resolve_service(engine, frame, input->service_id, service)
                             : status;
 }
 
+dmp_status dmp_reliability_own_is_retained(const dmp_reliability *engine,
+                                           const dmp_reliability_input *input,
+                                           bool *retained_rejection, dmp_time_ms now)
+{
+    dmp_message_key source;
+    uint32_t service = 0U;
+    dmp_status status;
+
+    if (!ready(engine) || engine->route_selected == 0U || input == NULL ||
+        input->frame == NULL || !dmp_bytes_valid(input->immutable_metadata)) {
+        return DMP_INVALID_ARGUMENT;
+    }
+    if (retained_rejection != NULL) {
+        *retained_rejection = false;
+    }
+    if (input->immutable_metadata.size > DMP_RELIABILITY_METADATA_BYTES) {
+        return DMP_LIMIT_EXHAUSTED;
+    }
+    if ((input->frame->fields.options & DMP_OPT_SEQ) == 0U) {
+        return DMP_OK;
+    }
+    status = resolve_rx_own(engine, input, now, &source, &service);
+    if (status != DMP_OK) {
+        return status;
+    }
+    return retained_own_key(engine, input, source, service, retained_rejection, NULL, now);
+}
+
 dmp_status dmp_reliability_req_is_retained(dmp_reliability *engine,
                                            const dmp_reliability_input *input,
                                            bool *retained_rejection, dmp_time_ms now)
 {
-    const dmp_frame_view *frame;
-    dmp_message_key source;
-    dmp_message_origin destination;
-    uint32_t service = 0U;
-    int history_index;
-    int result_index;
-    dmp_status status;
-
-    if (!ready(engine) || engine->route_selected == 0U || input == NULL || input->frame == NULL || retained_rejection == NULL ||
-        !dmp_bytes_valid(input->plaintext) || !dmp_bytes_valid(input->immutable_metadata)) {
+    if (input == NULL || input->frame == NULL || retained_rejection == NULL ||
+        !dmp_bytes_valid(input->plaintext)) {
         return DMP_INVALID_ARGUMENT;
     }
-    *retained_rejection = false;
+    if (input->frame->fields.type != DMP_TYPE_REQ) {
+        return DMP_UNSUPPORTED;
+    }
+    return dmp_reliability_own_is_retained(engine, input, retained_rejection, now);
+}
+
+typedef struct {
+    dmp_message_key source;
+    uint32_t service;
+    int history_index;
+    dmp_time_ms deadline;
+    uint64_t generation;
+} data_admission;
+
+static dmp_status preflight_data_receive(const dmp_reliability *engine,
+                                         const dmp_reliability_input *input,
+                                         dmp_time_ms now, data_admission *admission)
+{
+    const dmp_frame_view *frame;
+    const dmp_identity_slot *context;
+    dmp_status status;
+    size_t i;
+
+    if (!ready(engine) || engine->route_selected == 0U || input == NULL ||
+        input->frame == NULL || !dmp_bytes_valid(input->plaintext) ||
+        !dmp_bytes_valid(input->immutable_metadata)) {
+        return DMP_INVALID_ARGUMENT;
+    }
+    frame = input->frame;
+    if ((frame->fields.type != DMP_TYPE_DATA && frame->fields.type != DMP_TYPE_EVENT) ||
+        (frame->fields.options & DMP_OPT_ACK_REQ) == 0U) {
+        return DMP_UNSUPPORTED;
+    }
     if (input->immutable_metadata.size > DMP_RELIABILITY_METADATA_BYTES) {
         return DMP_LIMIT_EXHAUSTED;
     }
-    frame = input->frame;
-    if (frame->fields.type != DMP_TYPE_REQ ||
-        (frame->fields.options & DMP_OPT_FRAG) != 0U) {
-        return DMP_UNSUPPORTED;
-    }
-
-    status = expire_and_resolve_rx(engine, input, now, &source, &service);
+    status = resolve_rx_own(engine, input, now, &admission->source, &admission->service);
     if (status != DMP_OK) {
         return status;
     }
-    destination = frame_destination(engine, frame);
-    history_index = find_history_key(engine, source);
-    if (history_index >= 0) {
-        const dmp_reliability_history_slot *history = &engine->storage.history[history_index];
-        if (!metadata_match(engine, history, frame, service, input->immutable_metadata,
-                            destination)) {
-            return DMP_MALFORMED;
+    status = retained_own_key(engine, input, admission->source, admission->service, NULL,
+                              &admission->history_index, now);
+    if (status != DMP_OK) {
+        return status;
+    }
+    if (input->plaintext.size > engine->profile.message_bytes) {
+        return DMP_LIMIT_EXHAUSTED;
+    }
+    if ((frame->fields.options & DMP_OPT_FRAG) != 0U &&
+        input->plaintext.size != frame->fields.fragment.total_size) {
+        return DMP_INCOMPLETE;
+    }
+    if ((frame->fields.options & DMP_OPT_FRAG) == 0U &&
+        input->plaintext.size != frame->payload.size) {
+        return DMP_MALFORMED;
+    }
+    context = bound(engine);
+    if (context == NULL || context->retained == UINT32_MAX) {
+        return context == NULL ? DMP_STALE_HANDLE : DMP_LIMIT_EXHAUSTED;
+    }
+    status = dmp_deadline_after(now, engine->profile.dedup_ms, &admission->deadline);
+    if (status != DMP_OK) {
+        return status;
+    }
+    for (i = 0U; i < engine->storage.history_capacity; i++) {
+        const dmp_reliability_history_slot *history = &engine->storage.history[i];
+        if (history->live != 0U && (!dmp_deadline_reached(now, history->deadline) ||
+                                   history_retained_by_result(engine, history, now))) {
+            continue;
         }
-        *retained_rejection = history->decision != 0U;
-        return DMP_DUPLICATE;
+        if (dmp_generation_next(history->generation, &admission->generation) == DMP_OK) {
+            admission->history_index = (int)i;
+            return DMP_OK;
+        }
     }
-    result_index = find_result_key(engine, source);
-    if (result_index >= 0) {
-        const dmp_reliability_result_slot *result = &engine->storage.results[result_index];
-        return result->service_id == service ? DMP_DUPLICATE : DMP_MALFORMED;
+    return DMP_QUOTA_EXHAUSTED;
+}
+
+dmp_status dmp_reliability_data_can_accept(const dmp_reliability *engine,
+                                           const dmp_reliability_input *input,
+                                           dmp_time_ms now)
+{
+    data_admission admission = {0};
+    if (input != NULL && input->frame != NULL && input->frame->fields.type != DMP_TYPE_DATA) {
+        return DMP_UNSUPPORTED;
     }
-    return DMP_OK;
+    return preflight_data_receive(engine, input, now, &admission);
+}
+
+dmp_status dmp_reliability_repeat_data_receipt(dmp_reliability *engine,
+                                               const dmp_reliability_input *input,
+                                               dmp_time_ms now)
+{
+    dmp_message_key source;
+    uint32_t service = 0U;
+    dmp_status status;
+    int history_index;
+    if (!ready(engine) || engine->route_selected == 0U || input == NULL ||
+        input->frame == NULL || !dmp_bytes_valid(input->immutable_metadata)) {
+        return DMP_INVALID_ARGUMENT;
+    }
+    if (input->frame->fields.type != DMP_TYPE_DATA ||
+        (input->frame->fields.options & DMP_OPT_ACK_REQ) == 0U) {
+        return DMP_UNSUPPORTED;
+    }
+    if (input->immutable_metadata.size > DMP_RELIABILITY_METADATA_BYTES) {
+        return DMP_LIMIT_EXHAUSTED;
+    }
+    status = resolve_rx_own(engine, input, now, &source, &service);
+    if (status != DMP_OK) {
+        return status;
+    }
+    status = retained_own_key(engine, input, source, service, NULL, &history_index, now);
+    if (status != DMP_DUPLICATE || history_index < 0) {
+        return status;
+    }
+    status = resend_receipt(engine, &engine->storage.history[history_index], now);
+    return status == DMP_OK ? DMP_DUPLICATE : status;
 }
 
 dmp_status dmp_reliability_on_rx(dmp_reliability *engine, const dmp_reliability_input *input,
                                  dmp_time_ms now)
 {
     const dmp_frame_view *frame;
-    dmp_message_key source;
+    dmp_message_key source = {0};
     uint32_t service = 0U;
     int ack_req;
     int unacknowledged_request;
+    bool retained_rejection = false;
     dmp_status status;
     if (!ready(engine) || engine->route_selected == 0U || input == NULL || input->frame == NULL || !dmp_bytes_valid(input->plaintext) ||
         !dmp_bytes_valid(input->immutable_metadata)) {
@@ -2849,6 +3114,28 @@ dmp_status dmp_reliability_on_rx(dmp_reliability *engine, const dmp_reliability_
     }
     frame = input->frame;
     ack_req = (frame->fields.options & DMP_OPT_ACK_REQ) != 0U;
+    if (frame->fields.type == DMP_TYPE_DATA || frame->fields.type == DMP_TYPE_EVENT) {
+        data_admission admission = {0};
+        status = preflight_data_receive(engine, input, now, &admission);
+        if (status == DMP_DUPLICATE && admission.history_index >= 0) {
+            return resend_receipt(engine, &engine->storage.history[admission.history_index], now);
+        }
+        if (status != DMP_OK) {
+            return status;
+        }
+        return accept_data(engine, input, admission.source, admission.service,
+                           admission.history_index, admission.deadline, admission.generation, now);
+    }
+    if ((frame->fields.options & DMP_OPT_SEQ) != 0U) {
+        status = resolve_rx_own(engine, input, now, &source, &service);
+        if (status != DMP_OK) {
+            return status;
+        }
+        status = retained_own_key(engine, input, source, service, &retained_rejection, NULL, now);
+        if (status != DMP_OK && status != DMP_DUPLICATE) {
+            return status;
+        }
+    }
     if (frame->fields.type == DMP_TYPE_FRAG_STATUS) {
         dmp_message_key reply;
         dmp_reliability_sender_slot *sender;
@@ -2867,20 +3154,7 @@ dmp_status dmp_reliability_on_rx(dmp_reliability *engine, const dmp_reliability_
         if (status != DMP_OK) {
             return DMP_OK;
         }
-        sender = NULL;
-        {
-            size_t i;
-            for (i = 0U; i < engine->storage.sender_capacity; i++) {
-                dmp_reliability_sender_slot *candidate = &engine->storage.senders[i];
-                if (candidate->live != 0U &&
-                    (candidate->kind == KIND_REQ || candidate->kind == KIND_RESULT ||
-                     candidate->kind == KIND_DATA) &&
-                    candidate->service_id == service_id && dmp_message_key_equal(candidate->own, reply)) {
-                    sender = candidate;
-                    break;
-                }
-            }
-        }
+        sender = find_sender_by_reply(engine, reply, service_id, true);
         if (sender == NULL || sender->frag_count < 2U || sender->phase == DMP_REL_PHASE_TERMINAL ||
             sender->result_seen || (sender->kind == KIND_REQ && sender->receipt_seen)) {
             return DMP_OK;
@@ -2907,64 +3181,39 @@ dmp_status dmp_reliability_on_rx(dmp_reliability *engine, const dmp_reliability_
         return DMP_OK;
     }
     if (frame->fields.type != DMP_TYPE_REQ && frame->fields.type != DMP_TYPE_RSP &&
-        frame->fields.type != DMP_TYPE_ERR && frame->fields.type != DMP_TYPE_ACK &&
-        frame->fields.type != DMP_TYPE_DATA && frame->fields.type != DMP_TYPE_EVENT) {
+        frame->fields.type != DMP_TYPE_ERR && frame->fields.type != DMP_TYPE_ACK) {
         return DMP_UNSUPPORTED;
     }
-    if ((frame->fields.options & DMP_OPT_FRAG) != 0U ||
-        ((frame->fields.type == DMP_TYPE_DATA || frame->fields.type == DMP_TYPE_EVENT) && !ack_req)) {
-        return DMP_UNSUPPORTED;
+    if ((frame->fields.options & DMP_OPT_FRAG) != 0U &&
+        input->plaintext.size != frame->fields.fragment.total_size && !retained_rejection) {
+        return DMP_INCOMPLETE;
     }
     unacknowledged_request = frame->fields.type == DMP_TYPE_REQ && !ack_req;
-    status = expire_and_resolve_rx(engine, input, now, &source, &service);
-    if (status != DMP_OK) {
-        return status;
+    if ((frame->fields.options & DMP_OPT_SEQ) == 0U) {
+        status = resolve_rx_own(engine, input, now, &source, &service);
+        if (status != DMP_OK) {
+            return status;
+        }
     }
+    expire(engine, now);
     if (unacknowledged_request) {
-        int history_index = find_history_key(engine, source);
-        if (history_index >= 0 && engine->storage.history[history_index].decision != 0U &&
-            engine->storage.history[history_index].ack_req == 0U) {
-            return handle_request(engine, frame, source, service, input->plaintext,
-                                  input->immutable_metadata, now);
+        if (retained_rejection) {
+            return handle_request(engine, input, source, service, now);
         }
         return DMP_UNSUPPORTED;
     }
     if (input->plaintext.size > engine->profile.message_bytes) {
         if (frame->fields.type == DMP_TYPE_REQ &&
-            (find_history_key(engine, source) >= 0 || find_result_key(engine, source) >= 0)) {
-            return handle_request(engine, frame, source, service, input->plaintext,
-                                  input->immutable_metadata, now);
+            (find_history_key(engine, source, now) >= 0 || find_result_key(engine, source) >= 0)) {
+            return handle_request(engine, input, source, service, now);
         }
         return DMP_LIMIT_EXHAUSTED;
     }
     if (frame->fields.type == DMP_TYPE_REQ) {
-        return handle_request(engine, frame, source, service, input->plaintext,
-                              input->immutable_metadata, now);
+        return handle_request(engine, input, source, service, now);
     }
-    if (frame->fields.type == DMP_TYPE_DATA || frame->fields.type == DMP_TYPE_EVENT) {
-        return handle_data(engine, frame, source, service, input->plaintext,
-                           input->immutable_metadata, now);
-    }
-    if (frame->fields.type == DMP_TYPE_ACK) {
-        dmp_message_key reply;
-        int status_present = 0;
-        uint32_t wire_status = 0U;
-        if (ack_req || frame->payload.size != 0U) {
-            return DMP_MALFORMED;
-        }
-        status = read_wire_status(frame, &status_present, &wire_status);
-        if (status != DMP_OK) {
-            return status;
-        }
-        if (status_present) {
-            return DMP_MALFORMED;
-        }
-        status = dmp_identity_reply_to(frame, engine->storage.identity, engine->selected_context,
-                                       now, &reply);
-        if (status != DMP_OK) {
-            return status;
-        }
-        return handle_ack(engine, reply, service);
+    if (frame->fields.type == DMP_TYPE_ACK && (ack_req || frame->payload.size != 0U)) {
+        return DMP_MALFORMED;
     }
     {
         dmp_message_key reply;
@@ -2974,10 +3223,16 @@ dmp_status dmp_reliability_on_rx(dmp_reliability *engine, const dmp_reliability_
         if (status != DMP_OK) {
             return status;
         }
+        if (frame->fields.type == DMP_TYPE_ACK && status_present) {
+            return DMP_MALFORMED;
+        }
         status = dmp_identity_reply_to(frame, engine->storage.identity, engine->selected_context,
                                        now, &reply);
         if (status != DMP_OK) {
             return status;
+        }
+        if (frame->fields.type == DMP_TYPE_ACK) {
+            return handle_ack(engine, reply, service);
         }
         return handle_reply(engine, frame, reply, source, service, input->plaintext,
                             input->immutable_metadata, status_present, wire_status, now);
@@ -2989,11 +3244,9 @@ dmp_status dmp_reliability_reject_req(dmp_reliability *engine, const dmp_reliabi
 {
     const dmp_frame_view *frame;
     dmp_message_key source;
-    dmp_message_origin destination;
     uint32_t service = 0U;
     dmp_time_ms deadline;
     int history_index;
-    int ack_req;
     dmp_status status;
     if (!ready(engine) || engine->route_selected == 0U || input == NULL || input->frame == NULL ||
         !dmp_bytes_valid(input->immutable_metadata)) {
@@ -3003,28 +3256,21 @@ dmp_status dmp_reliability_reject_req(dmp_reliability *engine, const dmp_reliabi
         return DMP_INVALID_ARGUMENT;
     }
     frame = input->frame;
-    ack_req = (frame->fields.options & DMP_OPT_ACK_REQ) != 0U;
-    if ((frame->fields.options & DMP_OPT_FRAG) != 0U ||
-        frame->fields.type != DMP_TYPE_REQ) {
+    if (frame->fields.type != DMP_TYPE_REQ) {
         return DMP_UNSUPPORTED;
     }
     if (input->immutable_metadata.size > DMP_RELIABILITY_METADATA_BYTES) {
         return DMP_LIMIT_EXHAUSTED;
     }
-    status = expire_and_resolve_rx(engine, input, now, &source, &service);
+    status = resolve_rx_own(engine, input, now, &source, &service);
     if (status != DMP_OK) {
         return status;
     }
-    destination = frame_destination(engine, frame);
-    history_index = find_history_key(engine, source);
-    if (history_index >= 0) {
-        dmp_reliability_history_slot *history = &engine->storage.history[history_index];
-        if (!metadata_match(engine, history, frame, service, input->immutable_metadata,
-                            destination)) {
-            return DMP_MALFORMED;
-        }
-        return DMP_DUPLICATE;
+    status = retained_own_key(engine, input, source, service, NULL, NULL, now);
+    if (status != DMP_OK) {
+        return status;
     }
+    expire(engine, now);
     status = dmp_deadline_after(now, engine->profile.rejection_ms, &deadline);
     if (status != DMP_OK) {
         return status;
@@ -3047,22 +3293,10 @@ dmp_status dmp_reliability_reject_req(dmp_reliability *engine, const dmp_reliabi
         if (status != DMP_OK) {
             return status;
         }
-        if (input->immutable_metadata.size != 0U) {
-            memcpy(history_meta(engine, (size_t)history_index), input->immutable_metadata.data,
-                   input->immutable_metadata.size);
-        }
-        history->live = 1U;
-        history->decision = 1U;
-        history->type = DMP_TYPE_REQ;
-        history->ack_req = ack_req ? 1U : 0U;
-        history->service_id = service;
-        history->metadata_len = (uint16_t)input->immutable_metadata.size;
-        history->source = source;
-        history->destination = destination;
+        history->decision = DMP_REL_HISTORY_REJECTED;
         history->wire_status = protocol_status;
-        history->deadline = deadline;
         history->result_slot = UINT32_MAX;
-        remember_descriptor(history, frame);
+        store_history(engine, history, input, source, service, deadline);
         status = queue_rejection_sender(engine, history_index, now);
         if (status != DMP_OK) {
             release_history(engine, history);
@@ -3093,18 +3327,16 @@ dmp_status dmp_reliability_complete_for_lifetime(
         return DMP_STALE_HANDLE;
     }
     history = &engine->storage.history[request.slot];
-    if (history->live == 0U || history->generation != request.generation ||
+    if (history->live == 0U || dmp_deadline_reached(now, history->deadline) ||
+        history->generation != request.generation ||
         !dmp_peer_handle_equal(history->peer, request.peer) || history->decision != 0U) {
         return DMP_STALE_HANDLE;
     }
     engine->selected_peer = history->peer;
     engine->selected_context = history->context;
     engine->route_selected = 1U;
-    if (history->result_slot >= engine->storage.result_capacity) {
-        return DMP_STALE_HANDLE;
-    }
-    result = &engine->storage.results[history->result_slot];
-    if (result->live == 0U || result->generation != history->result_generation) {
+    result = result_of_history(engine, history);
+    if (result == NULL) {
         return DMP_STALE_HANDLE;
     }
     if (result->deadline != 0U) {
@@ -3132,10 +3364,10 @@ dmp_status dmp_reliability_complete_for_lifetime(
     if (status != DMP_OK) {
         return status;
     }
-    suppress = history->receipt_count == 0U && !sender->receipt_seen &&
+    suppress = history->receipt.count == 0U && !sender->receipt_seen &&
                !dmp_deadline_reached(now, sender->next_attempt);
-    defer_sequence = history->receipt_count == 0U && !sender->receipt_seen && !suppress &&
-                     history->receipt_count < engine->profile.receipt_limit;
+    defer_sequence = history->receipt.count == 0U && !sender->receipt_seen && !suppress &&
+                     history->receipt.count < engine->profile.receipt_limit;
     if (!defer_sequence) {
         status = dmp_identity_next_seq(engine->storage.identity, engine->selected_context, &seq);
         if (status != DMP_OK) {
@@ -3167,6 +3399,7 @@ dmp_status dmp_reliability_complete_for_lifetime(
         return status;
     }
     result->deadline = cache_deadline;
+    engine->sender_credit_pending = true;
     sender->repair_mask = 0U;
     sender->feedback_seq = 0U;
     sender->packet_count = 0U;
@@ -3219,13 +3452,11 @@ dmp_status dmp_reliability_abandon_request(dmp_reliability *engine,
     history = &engine->storage.history[request.slot];
     if (history->live == 0U || history->generation != request.generation ||
         !dmp_peer_handle_equal(history->peer, request.peer) ||
-        history->decision != 0U || history->type != DMP_TYPE_REQ ||
-        history->result_slot >= engine->storage.result_capacity) {
+        history->decision != 0U || history->shape.type != DMP_TYPE_REQ) {
         return DMP_STALE_HANDLE;
     }
-    result = &engine->storage.results[history->result_slot];
-    if (result->live == 0U || result->generation != history->result_generation ||
-        result->deadline != 0U) {
+    result = result_of_history(engine, history);
+    if (result == NULL || result->deadline != 0U) {
         return DMP_STALE_HANDLE;
     }
     sender = sender_of_result(engine, result);

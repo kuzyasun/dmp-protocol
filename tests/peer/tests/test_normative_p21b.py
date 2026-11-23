@@ -96,7 +96,7 @@ class NormativeP21BCasesTests(unittest.TestCase):
 
     def test_case_v223_explicit_context(self):
         """v223-explicit: Explicit CONTEXT tag 11, namespace 1, epoch 7, source 27, seq 81 -> (1, 27, 7, 81)."""
-        raw = bytes.fromhex("45 11 85 51 30 1B 0B 09 01 07 00 00 00 00 00 00 00 AA")
+        raw = bytes.fromhex("47 11 85 51 30 1B 0B 09 01 07 00 00 00 00 00 00 00 AA")
         frame = parse_frame(raw)
         self.assertEqual(frame.sequence, 81)
         ext = next(e for e in frame.extensions if e.extension_id == 2)
@@ -108,15 +108,15 @@ class NormativeP21BCasesTests(unittest.TestCase):
     def test_case_v223_implicit_context(self):
         """v223-implicit: Omitted preconfigured CONTEXT yields unambiguous identity with 6-byte header."""
         frame = CoreFrame(
-            message_type=5,
+            message_type=7,
             options=1 | 4,  # SEQ | ROUTE
             sequence=81,
-            route=parse_frame(bytes.fromhex("45 11 85 51 30 1B 0B 09 01 07 00 00 00 00 00 00 00 AA")).route,
+            route=parse_frame(bytes.fromhex("47 11 85 51 30 1B 0B 09 01 07 00 00 00 00 00 00 00 AA")).route,
             payload=b"\xAA",
         )
         encoded = encode_frame(frame)
         self.assertEqual(encoded[1], 6)  # HDR_LEN = 6 bytes
-        self.assertEqual(encoded, bytes.fromhex("45 06 05 51 30 1B AA"))
+        self.assertEqual(encoded, bytes.fromhex("47 06 05 51 30 1B AA"))
 
         # Preconfigured context resolution: endpoint preconfigured with namespace=1 and remote_epoch=7
         # resolves the omitted CONTEXT to identical full message identity (1, 27, 7, 81).

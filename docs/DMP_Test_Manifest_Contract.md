@@ -1,11 +1,11 @@
-# DMP test manifest format 1.1
+# DMP test manifest format 1.2
 
 **Scope:** every current deployment profile uses this single manifest format.
 The format supports direct, routed, host-bound, mixed-binding and shared-endpoint
 multi-peer test profiles. There is no older format to migrate or preserve.
-This selects a bounded subset of main document 11, optional SEC-1 revision 5,
-SELECTIVE-32 revision 2 and SAMPLE-1 revision 3. The marker is exactly
-`DMP-test-manifest/1.1`. The single [JSON Schema](../profiles/schema/manifest-v1.schema.json) supplies exact
+This selects a bounded subset of main document 12, optional SEC-1 revision 6,
+SELECTIVE-32 revision 2 and SAMPLE-1 revision 4. The marker is exactly
+`DMP-test-manifest/1.2`. The single [JSON Schema](../profiles/schema/manifest-v1.schema.json) supplies exact
 field names, types, required fields, enums and numerical bounds. This document
 supplies semantics and cross-field constraints. Neither part alone is sufficient.
 P03 separately freezes complete deployment instances and their evidence mapping.
@@ -29,6 +29,18 @@ expected digest must match exactly. Passing without an expected digest validates
 the configuration only; it does not prove provisioning agreement. Peers receive
 the same original bytes, schema and this document, and independently implement
 parsing/interpretation. Sharing the primary validator implementation is excluded.
+
+Generate the role-specific endpoint input as one unit from successfully
+validated original bytes. The digest and all effective DATA modes, byte caps,
+schema checks, ACL maxima, role/context mappings, binding, security, timing,
+geometry and quotas have the same source. A hand-authored test input must be
+compared field for field with the effective generated input. The portable
+endpoint accepts typed, bounded inputs and does not parse or hash JSON. SEC-1
+checks digest agreement during bootstrap and before enabling the association,
+and retains the association's immutable effective policy and maximum grants.
+Every runtime grant update must fit those maxima, including after the first
+successful bind. NONE uses the configured role policy and context mapping for
+both directions without a SEC-1 grant update or bootstrap.
 
 ## Selected model and units
 
@@ -126,21 +138,62 @@ service. Default service 1 is omitted, service 2 explicit. PAYLOAD_DESC is omitt
 because the schema is fixed by the manifest. Security service 0 remains explicit
 and independent, and is not an application service entry.
 
-Service 1 is SAMPLE-1/3: producer ACL `[produce,result]`, consumer
+Each application service has a required `data` object with `modes` (an array
+drawn, in order and without duplication, from `best-effort`, `acknowledged`),
+`max_bytes` (the inclusive plaintext cap in bytes), and
+`best_effort_fragmentation` (boolean). An empty mode set requires a zero cap
+and no best-effort fragmentation. A nonempty mode set can admit an empty DATA
+payload if its schema permits it. A service can permit best-effort fragmentation
+only with best effort enabled and a path whose configured chunk, count, MTU,
+collection timing and storage can carry its declared maximum. Acknowledged DATA
+uses the service's admitted reliable geometry and recovery. Best effort without
+fragmentation must fit the effective one-frame path in both directions using
+the worst applicable header. Where DATA requires S7, its sole mode is
+`acknowledged`. The offline validator and typed admission reject inconsistent
+policy or resource combinations. A receiver checks the actual packet and the
+advertised total, fragment count and exact configured chunk/slice lengths
+before granting message state. The sender uses one frame when the complete
+payload fits with the worst admitted no-FRAG header, and the admitted chunk
+size when it must fragment. The receiver uses the same direction-specific Core
+MTU and worst admitted header rule. Reject FRAG when the total fits the
+equivalent one-frame form. Use the same logical fields with FRAG removed and
+size permitted variable-width counters at their admitted maximum. A reference
+deployment is not widened by editing its modes.
+
+Service 1 is SAMPLE-1/4: producer ACL `[data,result]`, consumer
 `[read,status]`; READ/STATUS requests at most 1 byte, results at most 17 bytes,
-TELEM 16 bytes. Fixed lengths/status in `sample` are assertions, not overrides.
+best-effort one-frame DATA exactly 16 bytes (`sample.data_bytes`). The cap is
+16 and fixed lengths/status in `sample` are assertions.
 The consumer starts unsynchronized and uses only a correlated current-generation
 READ result; telemetry cannot establish an application sample epoch. In NONE,
 the source is the explicitly installed context and has no cryptographic source
 guarantee. Initialization attempts, retry interval and absolute deadline are
 finite. Service 1 does not require freshness.
 
-Service 2 is test-only `DMP-test/OPAQUE-1/1`: both nodes have `[data,result]` ACL;
+Service 2 is test-only `DMP-test/OPAQUE-1/1`: configured participants have
+`[req,data,result]` ACL for the existing exchange workloads;
 reliable DATA/REQ carry arbitrary opaque fixture bytes, RSP returns opaque fixture
 bytes within the configured request/result maxima. Its handler only records a
 test acceptance/result, has no external side effect and is idempotent. It adds no
-production opcode. Best-effort fragmentation is not enabled. Durable operations,
-alternative codecs/schemas/ACL forms require a separately specified contract.
+production opcode. The reference inputs permit acknowledged DATA only for this
+service, with `max_bytes` equal to its request cap. The two explicit positive
+test deployments enable both DATA modes and best-effort fragmentation on service
+2 in NONE and SEC-1, with S7 disabled on that service. A separate SEC-1 test
+grant may remove `req` from one principal while keeping `data` and service-0
+`control` to exercise DATA-only lease eligibility.
+
+The source grant is checked for the sender's local role on submission and for
+the origin role at the receiver. `data` authorizes only DATA. `req` authorizes
+the opaque fixture's REQ and its existing EVENT permission, with no DATA right.
+`read` and `status` authorize the corresponding SAMPLE-1 REQ operation;
+`result` authorizes correlated RSP and terminal application ERR. Receipt ACKs
+and recovery feedback are authorized by their exact correlation and existing
+rules. `freshness.grant_nodes` gives a principal the service-0 right to request
+a lease. Correlated control replies and receipts use the existing reliable
+control checks. Grant issuance also requires a permitted
+action on an enabled S7-required reliable service. The producer has no
+service-1 request right and the consumer has no service-1 publication or result
+right. Role mappings apply equally in NONE, using configured identities.
 
 When SEC-1 is selected, NNpsk0 selects individually provisioned pairwise PSK; XX selects authenticated
 OOB verification. No secrets or unauthenticated trust fallback are represented.
@@ -260,6 +313,31 @@ Dedup/rejection/tombstone durations, from first admission/decision, are at least
 `H+Q+F+R+M`. This deliberately covers R4's first-admission expiry bound as well
 as delayed duplicates; no eviction or renewal is permitted within that bound.
 
+The reference test inputs set `timing.data_local_lifetime_ms = Q+B` for
+best-effort DATA from logical admission, and `limits.data_local_attempts = 2`
+per slice, including its first adapter submission and any retryable local
+backpressure/unsent attempt. Expiry uses a strict latest-submission boundary.
+The adapter guarantees settlement within `timing.data_settle_ms`, set to
+`Q+frame_tx_ms+L+M` for the reference test bindings. Measure it from the first
+cancellation request, disconnect or submission deadline applying to that
+token. Accepted terminal callbacks are settled even if late. These bounds
+limit work and do not promise that every locally retried slice can start. The
+one-frame-only profiles have zero `timing.data_completion_ms` and zero
+`limits.data_completions_per_peer`. A profile admitting best-effort fragments
+sets `data_completion_ms >= data_local_lifetime_ms + L + M`, measured from
+complete acceptance, with a positive per-peer completion cap. Its sender rate
+and minimum burst span must fit the cap over any completion window, including
+one more in-progress transfer where applicable. The completion cap is a
+subquota of the pre-reserved assembly fence capacity, which still includes
+active, rejected and expired-incomplete identities. Terminal incomplete and
+rejected fences stay until context retirement; successful best-effort fences
+do not renew on late arrivals. Sweep expired successes before new reservations.
+Pressure refuses new assemblies. Recovery after terminal-fence pressure uses
+explicit NONE context retirement with a fresh remote epoch, or normal SEC-1
+retirement/re-establishment. Retaining the same remote origin and epoch
+retains its fences. A new inbound packet cannot replace a context or discard
+retained state.
+
 `result_deadline >= Q+H+L+max_processing+Q+H+L+receipt_delay`, measured from
 local request admission. `result_cache >= H+Q+F+R+M` from result creation;
 `correlation >= result_deadline+late_result+M` from local request admission.
@@ -276,15 +354,18 @@ the request or invoking the application result callback again. Emit a diagnostic
 late-result event without payload. After correlation/tombstone expiry drop an
 unmatched result; never deliver it as an unsolicited new result.
 
-If freshness is enabled, `0 < lease <=60000` and
-`grant_delivery_age+Q+H+L <= lease`. This covers **final new-command admission**;
-accepted duplicates may still obtain receipts afterward. If disabled, lease and
+If freshness is enabled, `0 < lease <=60000` and every eligible service satisfies
+`grant_delivery_age+Q+H+L+processing_ms < lease`. The service's processing bound
+covers its complete pre-acceptance validation. This provides time through
+**final new-command admission** under the admitted schedule; accepted
+duplicates may still obtain receipts afterward. If disabled, lease and
 grant age are zero. Sender must verify the actual granted remaining lifetime,
 not assume the maximum requested grant. Partial-message reception is no pass.
 
-When enabled, both endpoint node IDs appear exactly once in `grant_nodes`:
-service-0 lease requests are authorized only for their already authorized fresh
-service-2 operations. Reserve `grant_requests_per_pair` before accepting a grant
+When enabled in the reference two-node cases, both endpoint node IDs appear
+exactly once in `grant_nodes`. Each control grantee must have a permitted
+acknowledged DATA or reliable REQ action on a qualifying S7-required service.
+Reserve `grant_requests_per_pair` before accepting a grant
 request; require `0 < grant_requests <= tokens_per_association <= tokens_per_principal`.
 Enforce both token quotas across live/draining associations without eviction.
 `token_record_ms >= lease_ms` from issuance; `grant_result_ms >= H+Q+F+R+M` from
@@ -322,12 +403,24 @@ Reserve `max_bursts*(1+lower_duplicates)` forwards per application-fragment key,
 and expiry from first key admission through last possible arrival/duplicate and
 forward completion (positive record margin included). Count covers the initial
 burst exactly once. Treat every repair as potentially containing every fragment;
-this over-approximation also covers probes. Newly identified feedback/receipts
-have separate keys but consume the common airtime budget. Per-origin and global
-relay budgets reserve the complete two-direction transfer envelope, including
-status/receipt and bootstrap traffic, multiplied by duplicate copies and admitted
-service concurrency. Extra lower-binding traffic is outside this claimed envelope
-and may exhaust forwarding budgets, causing bounded failure rather than delivery.
+this over-approximation also covers probes. Newly identified feedback has its
+own keys. A repeated receipt uses the original ACK key and therefore shares
+that key's relay limits. The test profiles with relays declare
+`timing.receipt_repeat_gap_ms = receipt_delay_ms`; direct profiles set zero.
+For each repeated ACK, defer eligibility until the previous ACK has its local
+terminal outcome and the declared gap has elapsed from that completion. Before
+then, duplicate admission neither emits another ACK nor spends its receipt
+budget. The gap must meet, for every hop on either possible ACK path,
+`gap >= (arrival_max-arrival_min)+duplicate_tail+(1+lower_duplicates)*frame_tx+cooldown`.
+The relay's per-key count must cover `receipt_limit*(1+lower_duplicates)`.
+Using `L=max(F,R)`, require expiry of at least
+`Q+H+L+receipt_delay+arrival_max+duplicate_tail+(1+lower_duplicates)*frame_tx+M`
+to cover the source retry schedule, delivery, receipt scheduling, and the final
+return-path forwarding opportunity. These reservations are independent of the
+sender-burst cooldown checks above. Per-origin and global relay budgets reserve
+the complete two-direction transfer envelope, including status, receipt and
+bootstrap traffic, multiplied by duplicate copies and admitted service
+concurrency. Traffic outside that envelope can exhaust forwarding budgets.
 
 Also check cached-bootstrap retries and confirmation intervals at each relay:
 the same cooldown inequality uses their respective full-flight/one-period spans.
@@ -394,7 +487,7 @@ physical/product manifests. Runtime/startup parity remains P09's obligation.
 
 ## TCP Stream R and mixed host simulation
 
-These binding fields are part of manifest format 1.1. The selected profile
+These binding fields are part of manifest format 1.2. The selected profile
 determines which fields are required; every profile is validated directly
 against the same closed schema.
 
@@ -454,7 +547,7 @@ The direct TCP profile keeps the reference direct workload bounds: 1024-byte
 maximum message, 64-byte chunks, 16 application fragments, 2 bootstrap
 fragments, 256-byte core capacity, 263-byte Stream R capacity, and a 26 ms
 partial-candidate timeout (`1+20+5`). Its no-relay `retry-all` policy is a
-separately identified test profile; it does not relabel `DIRECT-1/5` or
+separately identified test profile; it does not relabel `DIRECT-1/6` or
 `SIM-STREAM-R/1`.
 
 ### Mixed profile topology and protected forwarding
@@ -500,7 +593,7 @@ values:
 | Partial Stream R candidate timeout | 26 ms (`1+20+5`) |
 | Selective response floor / configured timeout | 2222 / 2304 ms |
 | Burst span / starts / send horizon | 2048 ms / 0, 4352, 8704 ms / 10752 ms |
-| Freshness final-admission bound / lease | 10936 / 12000 ms |
+| Freshness final-admission bound / lease | 10946 / 12000 ms |
 | Result deadline / correlation | 22000 / 23040 ms |
 | Endpoint RAM charge sum / limit | 85612 / 131072 bytes |
 | Relay RAM reserve / limit | 29441 / 65536 bytes |

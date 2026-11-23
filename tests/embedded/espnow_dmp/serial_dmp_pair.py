@@ -34,6 +34,7 @@ from serial_dmp_common import (
     SerialDeviceSession,
     create_evidence_dir,
     default_serial_factory,
+    service2_frame_count,
     validate_nvs_check,
     validate_resources_event,
     validate_entropy_diagnostic_event,
@@ -238,7 +239,7 @@ def validate_dmp_pair_events(
         raise DmpTestError("SAMPLE-1 READ returned an unexpected sample index or value")
 
     # Validate Service-2 transfer
-    expected_fragments = (bytes_to_transfer + CHUNK_BYTES - 1) // CHUNK_BYTES
+    expected_fragments = service2_frame_count("retry-2", bytes_to_transfer, CHUNK_BYTES)
     s3_transfers_started = [e for e in by_side["s3"] if e.get("event") == "transfer_started"]
     if len(s3_transfers_started) != count:
         raise DmpTestError(

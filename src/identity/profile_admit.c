@@ -1,5 +1,10 @@
 #include "dmp/identity.h"
 
+#include "../core/byte_span.h"
+
+#include <stddef.h>
+#include <string.h>
+
 /* Typed admission. Derived byte lengths, each checked for uint32 overflow:
  * sender_slots * message_bytes, result_slots * message_bytes, message_bytes,
  * history_slots * DMP_MAX_HEADER_BYTES, correlation_slots * DMP_MAX_HEADER_BYTES,
@@ -107,6 +112,86 @@ static dmp_status admit_freshness(const dmp_config *in)
     return DMP_OK;
 }
 
+static dmp_status admit_data(const dmp_config *in)
+{
+    uint32_t i;
+    size_t mtu = in->forward_mtu < in->return_mtu ? in->forward_mtu : in->return_mtu;
+    size_t origin_width = dmp_uleb_width(in->node_id[0] > in->node_id[1] ?
+                                         in->node_id[0] : in->node_id[1]);
+    size_t context = 2U + dmp_uleb_width(in->namespace_id) + 8U;
+    size_t route = in->origin_route ? 1U + 2U * origin_width : 0U;
+    size_t base = in->security_mode == DMP_PROFILE_SECURITY_NONE ?
+        9U + 4U + route + context + (in->origin_route ? 0U : 2U + origin_width) :
+        18U + 16U + (in->origin_route ? route + context : 0U);
+    uint32_t max_delay = in->forward_delay_ms > in->return_delay_ms ?
+                         in->forward_delay_ms : in->return_delay_ms;
+    bool enabled = false;
+    bool best_effort = false;
+    bool best_effort_fragments = false;
+    for (i = 0U; i < DMP_PROFILE_SERVICE_COUNT; i++) {
+        const dmp_data_policy *service = &in->data[i];
+        bool has_best_effort = (service->modes & DMP_DATA_BEST_EFFORT) != 0U;
+        size_t overhead = base;
+        if ((service->modes & ~(DMP_DATA_BEST_EFFORT | DMP_DATA_ACKNOWLEDGED)) != 0U ||
+            service->max_bytes > in->message_bytes ||
+            (service->modes == 0U && (service->max_bytes != 0U || service->validate)) ||
+            (service->best_effort_fragmentation && !has_best_effort)) {
+            return DMP_UNSUPPORTED;
+        }
+        if (service->modes != 0U && (in->freshness_required_mask & (1U << i)) != 0U) {
+            uint64_t final_admission = (uint64_t)in->freshness_grant_delivery_age_ms +
+                                       in->queue_ms + in->send_horizon_ms + max_delay +
+                                       service->processing_ms;
+            if (service->modes != DMP_DATA_ACKNOWLEDGED ||
+                final_admission >= in->freshness_lease_ms) {
+                return DMP_UNSUPPORTED;
+            }
+        }
+        if (service->modes != 0U) {
+            if (in->service_id[i] != in->default_service) {
+                overhead += 2U + dmp_uleb_width(in->service_id[i]);
+            }
+            if ((in->freshness_required_mask & (1U << i)) != 0U) {
+                overhead += 18U;
+            }
+            if (overhead > mtu) {
+                return DMP_UNSUPPORTED;
+            }
+            if (service->max_bytes > mtu - overhead) {
+                uint32_t count = 1U + (service->max_bytes - 1U) / in->chunk_bytes;
+                overhead += dmp_uleb_width(count - 1U) + dmp_uleb_width(in->chunk_bytes) +
+                            dmp_uleb_width(service->max_bytes);
+                if ((has_best_effort && !service->best_effort_fragmentation) ||
+                    count < 2U || count > in->fragments || overhead > mtu ||
+                    in->chunk_bytes > mtu - overhead) {
+                    return DMP_UNSUPPORTED;
+                }
+            }
+        }
+        enabled |= service->modes != 0U;
+        best_effort |= has_best_effort;
+        best_effort_fragments |= service->best_effort_fragmentation;
+    }
+    if (enabled && (in->forward_mtu == 0U || in->return_mtu == 0U ||
+                    in->data_settle_ms == 0U)) {
+        return DMP_UNSUPPORTED;
+    }
+    if (best_effort && (in->data_local_lifetime_ms == 0U || in->data_local_attempts == 0U)) {
+        return DMP_UNSUPPORTED;
+    }
+    if (!best_effort_fragments) {
+        return in->data_completion_ms == 0U && in->data_completions_per_peer == 0U ?
+               DMP_OK : DMP_UNSUPPORTED;
+    }
+    if (in->fragments < 2U || in->data_completions_per_peer < in->assemblies_per_peer ||
+        in->data_completions_per_peer > in->assembly_tombstones_per_peer ||
+        (uint64_t)in->data_completion_ms < (uint64_t)in->data_local_lifetime_ms +
+                                         max_delay + in->record_margin_ms) {
+        return DMP_UNSUPPORTED;
+    }
+    return DMP_OK;
+}
+
 dmp_status dmp_config_admit(const dmp_config *in, dmp_admitted_profile *out)
 {
     uint64_t tombstones;
@@ -171,6 +256,12 @@ dmp_status dmp_config_admit(const dmp_config *in, dmp_admitted_profile *out)
             return freshness;
         }
     }
+    {
+        dmp_status data = admit_data(in);
+        if (data != DMP_OK) {
+            return data;
+        }
+    }
     /* TO_NODE is the only origin route this core emits. TTL 0 stays legal
      * on that route: a relay refuses to forward it, and the destination may
      * still consume the frame. */
@@ -183,4 +274,107 @@ dmp_status dmp_config_admit(const dmp_config *in, dmp_admitted_profile *out)
     admitted = *in;
     *out = admitted;
     return DMP_OK;
+}
+
+bool dmp_config_equal(const dmp_config *left, const dmp_config *right)
+{
+    /* Each entry names an exact-width unsigned member without padding bits. */
+    _Static_assert(sizeof(dmp_config) <= UINT16_MAX, "profile field offsets must fit in uint16_t");
+#define U32_OFFSET(field) ((uint16_t)offsetof(dmp_config, field))
+    static const uint16_t scalar_offsets[] = {
+        U32_OFFSET(namespace_id),
+        U32_OFFSET(default_service),
+        U32_OFFSET(freshness_lease_ms),
+        U32_OFFSET(freshness_grant_delivery_age_ms),
+        U32_OFFSET(freshness_tokens_per_association),
+        U32_OFFSET(freshness_tokens_per_principal),
+        U32_OFFSET(freshness_grant_requests_per_pair),
+        U32_OFFSET(freshness_token_record_ms),
+        U32_OFFSET(freshness_grant_result_ms),
+        U32_OFFSET(peers),
+        U32_OFFSET(operations_per_service),
+        U32_OFFSET(assemblies_per_peer),
+        U32_OFFSET(assembly_tombstones_per_peer),
+        U32_OFFSET(data_completions_per_peer),
+        U32_OFFSET(data_local_attempts),
+        U32_OFFSET(sender_slots),
+        U32_OFFSET(assembly_slots),
+        U32_OFFSET(assembly_tombstone_slots),
+        U32_OFFSET(result_slots),
+        U32_OFFSET(history_slots),
+        U32_OFFSET(correlation_slots),
+        U32_OFFSET(adapter_slots),
+        U32_OFFSET(application_queue_slots),
+        U32_OFFSET(control_slots),
+        U32_OFFSET(message_bytes),
+        U32_OFFSET(fragments),
+        U32_OFFSET(chunk_bytes),
+        U32_OFFSET(encoded_mtu),
+        U32_OFFSET(frame_tx_ms),
+        U32_OFFSET(forward_mtu),
+        U32_OFFSET(return_mtu),
+        U32_OFFSET(queue_ms),
+        U32_OFFSET(response_timeout_ms),
+        U32_OFFSET(jitter_ms),
+        U32_OFFSET(send_horizon_ms),
+        U32_OFFSET(max_bursts),
+        U32_OFFSET(receipt_delay_ms),
+        U32_OFFSET(receipt_limit),
+        U32_OFFSET(receipt_repeat_gap_ms),
+        U32_OFFSET(dedup_ms),
+        U32_OFFSET(rejection_ms),
+        U32_OFFSET(result_cache_ms),
+        U32_OFFSET(result_deadline_ms),
+        U32_OFFSET(correlation_ms),
+        U32_OFFSET(tombstone_ms),
+        U32_OFFSET(late_result_ms),
+        U32_OFFSET(collect_ms),
+        U32_OFFSET(assembly_ms),
+        U32_OFFSET(data_local_lifetime_ms),
+        U32_OFFSET(data_completion_ms),
+        U32_OFFSET(data_settle_ms),
+        U32_OFFSET(burst_span_ms),
+        U32_OFFSET(forward_delay_ms),
+        U32_OFFSET(return_delay_ms),
+        U32_OFFSET(feedback_guard_ms),
+        U32_OFFSET(feedback_delay_ms),
+        U32_OFFSET(max_probes),
+        U32_OFFSET(max_status),
+        U32_OFFSET(record_margin_ms),
+    };
+#undef U32_OFFSET
+    const unsigned char *left_bytes = (const unsigned char *)left;
+    const unsigned char *right_bytes = (const unsigned char *)right;
+    size_t i;
+
+    if (left == NULL || right == NULL ||
+        memcmp(left->sha256, right->sha256, sizeof left->sha256) != 0) {
+        return false;
+    }
+    for (i = 0U; i < DMP_PROFILE_NODE_COUNT; i++) {
+        if (left->node_id[i] != right->node_id[i]) {
+            return false;
+        }
+    }
+    for (i = 0U; i < DMP_PROFILE_SERVICE_COUNT; i++) {
+        const dmp_data_policy *a = &left->data[i];
+        const dmp_data_policy *b = &right->data[i];
+        if (left->service_id[i] != right->service_id[i] || left->recovery[i] != right->recovery[i] ||
+            a->max_bytes != b->max_bytes || a->processing_ms != b->processing_ms ||
+            a->modes != b->modes || a->best_effort_fragmentation != b->best_effort_fragmentation ||
+            a->validate != b->validate) {
+            return false;
+        }
+    }
+    for (i = 0U; i < sizeof scalar_offsets / sizeof scalar_offsets[0]; i++) {
+        const size_t offset = scalar_offsets[i];
+        if (memcmp(left_bytes + offset, right_bytes + offset, sizeof(uint32_t)) != 0) {
+            return false;
+        }
+    }
+    return left->security_mode == right->security_mode &&
+           left->freshness_required_mask == right->freshness_required_mask &&
+           left->tx_borrow == right->tx_borrow &&
+           left->synchronous_completion == right->synchronous_completion &&
+           left->origin_route == right->origin_route && left->origin_ttl == right->origin_ttl;
 }

@@ -231,16 +231,16 @@ class PeerEndpointApiTests(unittest.TestCase):
         data_frame = CoreFrame(message_type=7, options=0x83, sequence=10, extensions=(ext_s2,), payload=b"payload_bytes")
         stream_bytes = encode_stream_r(encode_frame(data_frame, max_frame=256), max_core=256, max_encoded=263)
 
-        # 1. First delivery accepts DATA, emits request_accepted and transmits ACK
+        # 1. First delivery accepts DATA, emits data_received and transmits ACK
         evts1 = self.endpoint.handle(Receive(link=0, bytes=stream_bytes, at_ms=20))
-        accepted_evts1 = [e for e in evts1 if isinstance(e, ApplicationEvent) and e.kind == "request_accepted"]
+        accepted_evts1 = [e for e in evts1 if isinstance(e, ApplicationEvent) and e.kind == "data_received"]
         self.assertEqual(len(accepted_evts1), 1)
         tx_subs1 = [e for e in evts1 if isinstance(e, TxSubmit)]
         self.assertEqual(len(tx_subs1), 1)
 
-        # 2. Duplicate delivery must NOT re-dispatch request_accepted, must replay ACK
+        # 2. Duplicate delivery must NOT re-dispatch data_received, must replay ACK
         evts2 = self.endpoint.handle(Receive(link=0, bytes=stream_bytes, at_ms=30))
-        accepted_evts2 = [e for e in evts2 if isinstance(e, ApplicationEvent) and e.kind == "request_accepted"]
+        accepted_evts2 = [e for e in evts2 if isinstance(e, ApplicationEvent) and e.kind == "data_received"]
         self.assertEqual(len(accepted_evts2), 0)  # Never re-dispatches service effects!
         tx_subs2 = [e for e in evts2 if isinstance(e, TxSubmit)]
         self.assertEqual(len(tx_subs2), 1)  # Replays cached ACK
@@ -323,34 +323,25 @@ class PeerEndpointApiTests(unittest.TestCase):
         self.endpoint.handle(Open(link=0, deadline_capability="strict_latest_start", at_ms=10))
         self.endpoint.handle(Receive(link=0, bytes=b"\x00", at_ms=12))
 
-        # Two fragments of reliable DATA (service 2, total 20 bytes, chunk 10)
         ext_s2 = Extension(extension_id=4, critical=True, unsafe=False, value=encode_uleb(2))
-        f0 = CoreFrame(
-            message_type=7, options=0x8B, sequence=50,
-            fragment=Fragment(index=0, chunk_size=10, total_length=20),
-            extensions=(ext_s2,), payload=b"0123456789",
-        )
-        f1 = CoreFrame(
-            message_type=7, options=0x8B, sequence=50,
-            fragment=Fragment(index=1, chunk_size=10, total_length=20),
-            extensions=(ext_s2,), payload=b"ABCDEFGHIJ",
-        )
-        s0 = encode_stream_r(encode_frame(f0, max_frame=256), max_core=256, max_encoded=263)
-        s1 = encode_stream_r(encode_frame(f1, max_frame=256), max_core=256, max_encoded=263)
+        payload = bytes(range(256))
+        wires = [
+            encode_stream_r(encode_frame(CoreFrame(
+                7, 2, 50, fragment=Fragment(index, 64, len(payload)),
+                extensions=(ext_s2,), payload=payload[index * 64 : (index + 1) * 64],
+            )))
+            for index in range(4)
+        ]
+        for index, wire in enumerate(wires[:-1]):
+            events = self.endpoint.handle(Receive(0, wire, 20 + index))
+            self.assertEqual(events, ())
+        evts1 = self.endpoint.handle(Receive(0, wires[-1], 25))
+        accepted = [e for e in evts1 if isinstance(e, ApplicationEvent) and e.kind == "data_received"]
+        self.assertEqual([e.payload for e in accepted], [payload])
 
-        # Slice 0 in progress
-        evts0 = self.endpoint.handle(Receive(link=0, bytes=s0, at_ms=20))
-        self.assertEqual([e for e in evts0 if isinstance(e, ApplicationEvent) and e.kind == "request_accepted"], [])
-
-        # Slice 1 completes transfer
-        evts1 = self.endpoint.handle(Receive(link=0, bytes=s1, at_ms=25))
-        accepted1 = [e for e in evts1 if isinstance(e, ApplicationEvent) and e.kind == "request_accepted"]
-        self.assertEqual(len(accepted1), 1)
-        self.assertEqual(accepted1[0].payload, b"0123456789ABCDEFGHIJ")
-
-        # Duplicate slice 0 arrives: must NOT reopen assembly, must replay cached ACK, must NOT re-emit request_accepted
-        evts_dup = self.endpoint.handle(Receive(link=0, bytes=s0, at_ms=30))
-        accepted_dup = [e for e in evts_dup if isinstance(e, ApplicationEvent) and e.kind == "request_accepted"]
+        # Duplicate slice 0 arrives: must NOT reopen assembly, must replay cached ACK, must NOT re-emit data_received
+        evts_dup = self.endpoint.handle(Receive(link=0, bytes=wires[0], at_ms=30))
+        accepted_dup = [e for e in evts_dup if isinstance(e, ApplicationEvent) and e.kind == "data_received"]
         self.assertEqual(len(accepted_dup), 0)
         tx_subs_dup = [e for e in evts_dup if isinstance(e, TxSubmit)]
         self.assertEqual(len(tx_subs_dup), 1)  # Replays ACK!
@@ -583,7 +574,7 @@ class PeerEndpointApiTests(unittest.TestCase):
         # 2. Accepted DATA with payload X
         data_x = CoreFrame(message_type=7, options=0x83, sequence=72, extensions=(ext_s2,), payload=b"DATA_X")
         evts_data_x = self.endpoint.handle(Receive(link=0, bytes=encode_stream_r(encode_frame(data_x)), at_ms=30))
-        self.assertEqual(len([e for e in evts_data_x if isinstance(e, ApplicationEvent) and e.kind == "request_accepted"]), 1)
+        self.assertEqual(len([e for e in evts_data_x if isinstance(e, ApplicationEvent) and e.kind == "data_received"]), 1)
         # Emitted ACK for initial DATA
         self.assertEqual(len([e for e in evts_data_x if isinstance(e, TxSubmit)]), 1)
 
@@ -591,7 +582,7 @@ class PeerEndpointApiTests(unittest.TestCase):
         data_y = CoreFrame(message_type=7, options=0x83, sequence=72, extensions=(ext_s2,), payload=b"DATA_Y_CONFLICT")
         evts_data_y = self.endpoint.handle(Receive(link=0, bytes=encode_stream_r(encode_frame(data_y)), at_ms=35))
         # Dropped: no re-dispatch, no cached ACK transmission
-        self.assertEqual(len([e for e in evts_data_y if isinstance(e, ApplicationEvent) and e.kind == "request_accepted"]), 0)
+        self.assertEqual(len([e for e in evts_data_y if isinstance(e, ApplicationEvent) and e.kind == "data_received"]), 0)
         self.assertEqual(len([e for e in evts_data_y if isinstance(e, TxSubmit)]), 0)
 
 

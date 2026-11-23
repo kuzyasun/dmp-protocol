@@ -427,7 +427,7 @@
       "expected": "Exact bytes; opaque AA BB; two-byte header",
       "primary_test_id": "tests/core/test_codec.c::test_independent_golden_vectors",
       "primary_gate": "P05",
-      "peer_test_id": "tests/peer/tests/test_frame.py::FrameTests.test_published_minimal_telemetry_bytes",
+      "peer_test_id": "tests/peer/tests/test_frame.py::FrameTests.test_published_minimal_best_effort_data_bytes",
       "peer_gate": "P21A",
       "interop_gate": "P23",
       "scope": "Unit/independent-codec golden fixture, not application traffic admitted by the six SEC-1-only manifests; host simulation; pure byte fixture",
@@ -440,7 +440,7 @@
       "primary_evidence": "dev/evidence/codec-framing-20260927/README.md",
       "peer_result": "passed",
       "peer_checks": [
-        "tests/peer/tests/test_frame.py::FrameTests.test_published_minimal_telemetry_bytes"
+        "tests/peer/tests/test_frame.py::FrameTests.test_published_minimal_best_effort_data_bytes"
       ],
       "interop_result": "not-applicable",
       "interop_evidence": "P23 does not replay this published codec/cryptographic vector through two live endpoints. Preserve its existing primary/peer result fields; vectors and mutations are verified by their dedicated fixture suites."
@@ -788,7 +788,7 @@
       "expected": "Exact 44 4D 50 04 45 02 AA BB",
       "primary_test_id": "tests/stream/test_stream.c::test_encoding",
       "primary_gate": "P06",
-      "peer_test_id": "tests/peer/tests/test_stream_l.py::StreamLTests.test_minimal_telemetry_matches_published_wire_bytes",
+      "peer_test_id": "tests/peer/tests/test_stream_l.py::StreamLTests.test_minimal_data_matches_published_wire_bytes",
       "peer_gate": "P21A",
       "interop_gate": "P23",
       "scope": "Unit/independent-codec golden fixture, not application traffic admitted by the six SEC-1-only manifests; host simulation; binary fixture only",
@@ -3505,7 +3505,7 @@
         "tests/endpoint/test_endpoint.c::test_sample_epoch_index_exhaustion",
         "tests/application/test_sample1_epoch_owner.c::test_restart_fence_snapshot_and_publication_order",
         "tests/application/test_sample1_epoch_owner.c::test_rollback_and_exhaustion_fail_closed",
-        "tests/application/test_sample1_epoch_owner.c::test_uncertain_reserve_activation_read_and_publish_stop",
+        "tests/application/test_sample1_epoch_owner.c::test_uncertain_reserve_activation_and_read_stop",
         "tests/application/test_sample1_epoch_anchor_nvs.c::test_composition_commit_failure_scenarios",
         "tests/application/test_sample1_epoch_store.c::test_sequential_increments_and_reopen",
         "tests/application/test_sample1_epoch_store.c::test_stale_nvs_rollback_rejected",
@@ -3621,7 +3621,7 @@
         "tests/endpoint/test_endpoint_sec.c::test_protected_sample_init_retry_two_attempts",
         "tests/endpoint/test_endpoint_sec.c::test_protected_sample_superseded",
         "tests/application/test_sample1_epoch_owner.c::test_first_boot_no_sample_read",
-        "tests/application/test_sample1_epoch_owner.c::test_uncertain_reserve_activation_read_and_publish_stop",
+        "tests/application/test_sample1_epoch_owner.c::test_uncertain_reserve_activation_and_read_stop",
         "tests/profiles/test_deployments.py::DeploymentTests.test_sample_retry_profile_is_separate_and_timing_bounded"
       ],
       "primary_remaining": "Protected designated READ passed at epoch 67 after cold power-on; a separate old-association READ after fencing produced no producer request or reader result during the 24,260 ms retry-2 observation. Target initialization retry/cancel/timeout and supersession timing remain unverified.",
@@ -4092,7 +4092,7 @@
         "tests/endpoint/test_endpoint.c::test_sample_epoch_fail",
         "tests/endpoint/test_endpoint.c::test_sample_epoch_indeterminate",
         "tests/application/test_sample1_epoch_owner.c::test_rollback_and_exhaustion_fail_closed",
-        "tests/application/test_sample1_epoch_owner.c::test_uncertain_reserve_activation_read_and_publish_stop",
+        "tests/application/test_sample1_epoch_owner.c::test_uncertain_reserve_activation_and_read_stop",
         "tests/application/test_sample1_epoch_anchor_nvs.c::test_composition_commit_failure_scenarios",
         "tests/application/test_sample1_epoch_store.c::test_sequential_increments_and_reopen",
         "tests/application/test_sample1_epoch_store.c::test_stale_nvs_rollback_rejected",

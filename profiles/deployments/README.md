@@ -1,6 +1,6 @@
 # Frozen host development deployments
 
-Every manifest in this directory uses the single format 1.1 described in
+Every manifest in this directory uses the single format 1.2 described in
 [the test manifest contract](../../docs/DMP_Test_Manifest_Contract.md). Profile
 identities select their constraints; every profile uses the same format and
 parser. These are complete configuration inputs for host implementations and
@@ -14,12 +14,14 @@ configuration for each name; SEC-1 binds those configuration bytes, not a filena
 
 | Files (suffix `-nnpsk0.json` or `-xx.json`) | Identity | Path | Recovery |
 |---|---|---|---|
-| `direct` | DMP-reference/DIRECT-1/5 | SIM-STREAM-R/1, nodes 10/20 | retry-all |
-| `direct-none` | DMP-reference/DIRECT-1/5 | SIM-STREAM-R/1, nodes 10/20 | retry-all, Core CRC32C |
+| `direct` | DMP-reference/DIRECT-1/6 | SIM-STREAM-R/1, nodes 10/20 | retry-all |
+| `direct-none` | DMP-reference/DIRECT-1/6 | SIM-STREAM-R/1, nodes 10/20 | retry-all, Core CRC32C |
+| `test-direct-data-both-none` | DMP-test/TEST-DIRECT-DATA-BOTH-NONE/1 | SIM-STREAM-R/1, nodes 10/20 | both DATA modes and geometries on service 2, Core CRC32C |
+| `test-direct-data-both-nnpsk0` | DMP-test/TEST-DIRECT-DATA-BOTH-NNPSK0/1 | SIM-STREAM-R/1, nodes 10/20 | both DATA modes and geometries on service 2, SEC-1 NNpsk0 |
 | `test-direct-sample-retry-2-nnpsk0` | DMP-test/TEST-DIRECT-SAMPLE-RETRY-2/1 | SIM-STREAM-R/1, nodes 10/20 | retry-all; two SAMPLE-1 READ attempts |
 | `test-direct-multi-peer-nnpsk0` | DMP-test/TEST-DIRECT-MULTIPEER/1 | SIM-STREAM-R/1, one endpoint plus four peers | shared SEC-1 admission; `four_serial` / `four_parallel` sizing rows |
-| `radio` | DMP-reference/RADIO-1/5 | SIM-PACKET/1, 10/30/40/20 | selective-32 |
-| `radio-none` | DMP-reference/RADIO-1/5 | SIM-PACKET/1, 10/30/40/20 | selective-32, Core CRC32C |
+| `radio` | DMP-reference/RADIO-1/6 | SIM-PACKET/1, 10/30/40/20 | selective-32 |
+| `radio-none` | DMP-reference/RADIO-1/6 | SIM-PACKET/1, 10/30/40/20 | selective-32, Core CRC32C |
 | `test-radio-retry-all` | DMP-test/TEST-RADIO-RETRY-ALL/1 | same packet path | retry-all |
 
 Each security mode has separate exact manifest bytes and PROFILE_HASH. Cipher 1
@@ -41,9 +43,23 @@ encoded Stream R frame, and a 1000/250 ms return schedule. Its separate 256 KiB
 `host-multipeer-sizing-only.v1` region is a host design reservation; it does not
 change the existing MCU experiment envelopes or qualify target hardware.
 
-SAMPLE-1/3 on default service 1 is unchanged. Service 2 is the contract's opaque,
-idempotent test workload, with up to 1024 request/result bytes. Only radio enables
-its S7 freshness requirement (12-second lease); SAMPLE-1 has no freshness token.
+SAMPLE-1/4 on default service 1 publishes one-frame best-effort DATA with a
+16-byte payload. The producer has DATA and result permissions. The consumer has
+READ and STATUS permissions. Service 2 is the opaque, idempotent test workload,
+with separate REQ, DATA, and result permissions. The reference inputs permit
+only acknowledged DATA on service 2. SEC-1 radio inputs enable its S7 freshness
+requirement with a 12-second lease.
+
+The two positive DATA deployments allow service 2 to send up to 1024 bytes in
+either mode with a 64-byte fragment chunk. One-frame DATA can carry 226 bytes
+in NONE or 219 bytes in SEC-1 NNpsk0 with the worst admitted headers. Both reserve
+1088 ms and two adapter attempts per slice for local work, plus a 90 ms adapter
+settlement interval. The 1113 ms completion horizon at a minimum 128 ms
+fragmented transfer span reserves nine valid completions and one in-progress
+identity within the 16-entry fence pool. The endpoint RAM ledger charges
+3840 bytes for the ten completion metadata rows alongside the shared fence
+entries. These are host design reserves.
+
 The separate two-attempt SAMPLE-1 initialization profile reserves a 24010 ms
 absolute deadline (`2*12000 + 5 + 5`), leaving 5 ms after the second READ
 deadline for attempt exhaustion to be recorded. Both DIRECT-1 manifests retain
@@ -53,7 +69,7 @@ outside these simulation profiles.
 
 ## TCP Stream R host bindings
 
-These are separate profile instances under the same format 1.1:
+These profile instances use format 1.2.
 
 | Manifest | Profile | TCP/packet path | Recovery |
 | --- | --- | --- | --- |
@@ -93,8 +109,10 @@ It is not a prediction of LoRa, ESP-NOW, BLE or UART performance.
 
 Radio selective response floor is `2*20+2048+4+110+20 = 2222 ms`.
 Retry-all retains the same 2304 ms wait despite its lower required floor.
-Freshness reaches final new-command admission at most
-`100+64+10752+20 = 10936 ms` after grant issue, within 12000 ms.
+The final new-command admission bound is `100 + 64 + 10752 + 20 + 10 = 10946 ms`
+after grant issue, strictly below the 12000 ms lease. The final 10 ms covers
+pre-acceptance application processing. Relayed receipts use a 110 ms gap from
+the previous ACK's local terminal outcome.
 These allowances reserve worst-case full repair bursts, not optimistic masks.
 
 Both modes use the same conservative 20-second attempt / 41-second two-attempt

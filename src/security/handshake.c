@@ -2,6 +2,7 @@
 #include "replay_window.h"
 
 #include "dmp/core.h"
+#include "../core/byte_span.h"
 #include "../core/extension_values.h"
 #include "../core/little_endian.h"
 
@@ -1951,17 +1952,6 @@ static void expire_attempt(dmp_hs *hs, struct hs_attempt *attempt)
     abort_attempt(hs, attempt, DMP_HS_VIEW_EXPIRED);
 }
 
-static size_t uleb_size(uint64_t value)
-{
-    size_t size = 1U;
-
-    while (value >= 0x80U) {
-        value >>= 7U;
-        size++;
-    }
-    return size;
-}
-
 static int traffic_authorized(const dmp_hs *hs, const struct hs_attempt *attempt)
 {
     if (!admission_live(hs->admission) || attempt->terminal || !attempt->recv_open || !attempt->send_open || !attempt->hash_valid) {
@@ -2023,7 +2013,7 @@ static int build_record_aad(const struct hs_attempt *attempt, dmp_bytes header,
         return 0;
     }
     if (routed && (fields->options & DMP_OPT_SEQ) != 0U) {
-        offset += uleb_size(fields->seq);
+        offset += dmp_uleb_width(fields->seq);
     }
     if (routed && offset >= header.size) {
         return 0;
@@ -2581,6 +2571,11 @@ dmp_hs_status dmp_hs_offer_protected(dmp_hs *hs, const dmp_hs_protected *incomin
         !confirmation_header_matches(hs, incoming, &view)) {
         return DMP_HS_DROPPED;
     }
+    if (view.fields.type != DMP_TYPE_HELLO &&
+        (view.fields.seq == 0U || view.fields.type == DMP_TYPE_RESERVED_5 ||
+         view.fields.type >= 9U || !attempt->active)) {
+        return DMP_HS_DROPPED;
+    }
     if (view.fields.security.cipher == 2U) {
         return DMP_HS_UNSUPPORTED;
     }
@@ -2639,12 +2634,6 @@ dmp_hs_status dmp_hs_offer_protected(dmp_hs *hs, const dmp_hs_protected *incomin
 #if DMP_ENABLE_TEST_APIS
     remember_plain(attempt, body, plain_len);
 #endif
-    if (attempt->initiator && attempt->waiting_ready) {
-        if (!become_active(hs, attempt)) {
-            wipe(body, sizeof(body));
-            return DMP_HS_REFUSED;
-        }
-    }
     wipe(body, sizeof(body));
     if (!attempt->active) {
         return DMP_HS_DROPPED;
@@ -2674,7 +2663,7 @@ dmp_hs_status dmp_hs_emit_application(dmp_hs *hs, uint32_t index, const uint8_t 
         end_traffic(hs, attempt);
         return DMP_HS_EXPIRED;
     }
-    if (!seal_record(hs, attempt, DMP_TYPE_TELEM, attempt->next_seq, plain, plain_len)) {
+    if (!seal_record(hs, attempt, DMP_TYPE_DATA, attempt->next_seq, plain, plain_len)) {
         return DMP_HS_REFUSED;
     }
     attempt->next_seq++;
@@ -2784,7 +2773,8 @@ dmp_hs_status dmp_hs_open_logical(dmp_hs *hs, uint32_t index, const dmp_hs_prote
     if (view.fields.security.cipher != attempt->cipher || view.trailer.size != 16U) {
         return DMP_HS_DROPPED;
     }
-    if (!attempt->active || view.fields.type == DMP_TYPE_HELLO) {
+    if ((!attempt->active && !dmp_hs_awaiting_ready(hs, index)) ||
+        view.fields.type == DMP_TYPE_HELLO) {
         return attempt->active ? DMP_HS_DROPPED : DMP_HS_NOT_ACTIVE;
     }
     if (lifetime_over(hs, attempt) || attempt->recv_plain > DMP_HS_PLAIN_LIMIT - view.payload.size) {
@@ -3158,6 +3148,27 @@ int dmp_hs_copy_attempt_id(const dmp_hs *hs, uint32_t index, uint8_t id[16])
     }
     memcpy(id, attempt->attempt_id, 16U);
     return 1;
+}
+
+bool dmp_hs_profile_matches(const dmp_hs *hs, uint32_t index, const uint8_t digest[32])
+{
+    const struct hs_attempt *attempt = attempt_at(hs, index);
+    return attempt != NULL && digest != NULL && memcmp(attempt->profile_hash, digest, 32U) == 0;
+}
+
+bool dmp_hs_awaiting_ready(const dmp_hs *hs, uint32_t index)
+{
+    const struct hs_attempt *attempt = attempt_at(hs, index);
+    return attempt != NULL && attempt->initiator && attempt->waiting_ready &&
+           !attempt->active && !attempt->terminal;
+}
+
+dmp_hs_status dmp_hs_accept_implicit_ready(dmp_hs *hs, uint32_t index)
+{
+    if (!dmp_hs_awaiting_ready(hs, index)) {
+        return DMP_HS_INVALID;
+    }
+    return become_active(hs, &hs->attempts[index]) ? DMP_HS_OK : DMP_HS_REFUSED;
 }
 
 int dmp_hs_copy_hash(const dmp_hs *hs, uint32_t index, uint8_t hash[32])

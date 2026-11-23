@@ -5,10 +5,11 @@ from __future__ import annotations
 import hashlib
 import struct
 import time
-from dataclasses import replace
+from dataclasses import field, replace
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from types import MappingProxyType
+from typing import Any, Callable, Mapping, Optional
 
 from .delivery import (
     AcceptedRecord,
@@ -20,6 +21,7 @@ from .delivery import (
 )
 from .events import (
     Advance,
+    ApplicationData,
     ApplicationEvent,
     ApplicationRequest,
     Cancel,
@@ -44,6 +46,7 @@ from .security import (
     MODE_NNPSK0,
     MODE_XX,
     MAX_PLAINTEXT_BYTES,
+    MAX_PN,
     PAYLOAD_FINISH,
     PAYLOAD_READY,
     AuthenticationError,
@@ -67,6 +70,14 @@ class _SequenceExhausted(SecurityError):
     """Internal signal that the SEC-1 association must be retired atomically."""
 
 
+@dataclass(frozen=True)
+class _DataPolicy:
+    modes: frozenset[str]
+    max_bytes: int
+    best_effort_fragmentation: bool
+    requires_freshness: bool
+
+
 @dataclass
 class _OutgoingDataTransfer:
     service_id: int
@@ -77,10 +88,23 @@ class _OutgoingDataTransfer:
     destination: int
     payload: bytes
     ack_req: bool
-    selective_state: SelectiveTransfer
+    selective_state: SelectiveTransfer | None
     freshness_token: bytes | None = None
     association_h: bytes = b""
     possibly_transmitted: bool = False
+    admitted_at_ms: int = 0
+    deadline_ms: int = 0
+    next_slice: int = 0
+    slice_attempts: int = 0
+    burst_index: int = 0
+    retry_after_ms: int | None = None
+    submitted_handle: int | None = None
+    stopped: bool = False
+    peer_accepted: bool = False
+    local_reported: bool = False
+    transfer_handle: int = 0
+    slice_count: int = 1
+    confirmed_slices: set[int] = field(default_factory=set)
 
 
 class PeerEndpoint:
@@ -94,6 +118,8 @@ class PeerEndpoint:
         test_services: Any,
         *,
         test_only_disable_sec1: bool = False,
+        data_validators: Mapping[int, Callable[[bytes], bool]] | None = None,
+        monotonic_ms: Callable[[], int] | None = None,
     ) -> None:
         # Legacy P21B plaintext unit fixtures opt into this explicitly. P21C uses
         # the default secure path and cannot claim evidence from this bypass.
@@ -109,6 +135,28 @@ class PeerEndpoint:
         self.nodes = ident["nodes"]
         self.default_service = ident["default_service"]
         self.sample_producer_node = ident["sample_producer"]
+        services = self.manifest.values["services"]
+        self._data_policy = MappingProxyType({
+            svc["id"]: _DataPolicy(
+                frozenset(svc["data"]["modes"]), svc["data"]["max_bytes"],
+                svc["data"]["best_effort_fragmentation"], svc["freshness"],
+            )
+            for svc in services
+        })
+        acl_maxima = {
+            (entry["node"], svc["id"]): frozenset(entry["actions"])
+            for svc in services for entry in svc["acl"]
+        }
+        acl_maxima.update({(node, 0): frozenset({"control"})
+                           for node in self.manifest.values["freshness"]["grant_nodes"]})
+        self._acl_maxima = MappingProxyType(acl_maxima)
+        self._acl = acl_maxima.copy()
+        self._data_validators = dict(data_validators or {})
+        self._monotonic_ms = monotonic_ms
+        self._pending_sample: Sample | None = None
+        self._sample_context_generation = 0
+        self._next_data_handle = 1
+        self._data_waiting_credit = False
         sec_cfg = self.manifest.values.get("security", {})
         self.security_policy = sec_cfg.get("mode", "SEC-1")
 
@@ -159,11 +207,19 @@ class PeerEndpoint:
         self.binding_kind = binding["kind"]  # "stream-r" or "packet"
         self.forward_mtu = binding["forward_mtu"]
         self.return_mtu = binding["return_mtu"]
+        if self.local_node_id != self.nodes[0]:
+            self.forward_mtu, self.return_mtu = self.return_mtu, self.forward_mtu
         self.encoded_mtu = binding["encoded_mtu"]
 
         # Limits and timing
         limits = self.manifest.values["limits"]
         timing = self.manifest.values["timing"]
+        self._data_chunk_bytes = limits["chunk_bytes"]
+        self._data_fragment_limit = limits["fragments"]
+        self._data_local_attempts = limits["data_local_attempts"]
+        self._data_local_lifetime_ms = timing["data_local_lifetime_ms"]
+        self._data_settle_ms = timing["data_settle_ms"]
+        self._receipt_repeat_gap_ms = timing["receipt_repeat_gap_ms"]
         endpoint_resources = next(
             (r for r in self.manifest.values.get("resources", []) if r.get("role") == "endpoint"), {}
         )
@@ -179,6 +235,8 @@ class PeerEndpoint:
             tombstones_per_peer=limits["assembly_tombstones_per_peer"],
             assembly_ms=timing["assembly_ms"],
             tombstone_ms=timing["tombstone_ms"],
+            data_completion_ms=timing["data_completion_ms"],
+            data_completions_per_peer=limits["data_completions_per_peer"],
         )
 
         self.delivery = DeliveryManager(
@@ -396,14 +454,33 @@ class PeerEndpoint:
                 self.delivery.active_outgoing or self.delivery.queue or self.delivery.retained_results or
                 self.delivery.pending_results or self.delivery.accepted_messages or
                 self.delivery.rejections or self.delivery.caller_tombstones or
-                self.outgoing_data or self.reassembly.active or self.reassembly.completed or
-                self.reassembly.tombstones):
+                self.outgoing_data):
             raise SecurityError("NONE context cannot be replaced while transmissions or accepted work remain")
         # Fence delayed adapter callbacks and any stale event that carries the
         # generation of the context being replaced.
         self.generation = (self.generation + 1) & 0xFFFFFFFF
+        if (peer_node_id, peer_epoch) != (self.remote_node_id, self.remote_epoch):
+            self.reassembly.forget_context(self.namespace, self.remote_node_id, self.remote_epoch)
         self.remote_node_id = peer_node_id
         self.remote_epoch = peer_epoch
+        self._begin_sample_context()
+
+    def set_sec1_grants(self, node: int, service_id: int, actions: frozenset[str]) -> None:
+        """Apply a runtime grant bounded by the exact admitted manifest."""
+        if self.security_policy != "SEC-1":
+            raise AuthorizationError("NONE uses configured role permissions")
+        key = (node, service_id)
+        requested = frozenset(actions)
+        if key not in self._acl_maxima or not requested <= self._acl_maxima[key]:
+            raise AuthorizationError("grant exceeds the admitted manifest maximum")
+        self._acl[key] = requested
+
+    def _allows_freshness_grant(self, node: int) -> bool:
+        return "control" in self._acl.get((node, 0), ()) and any(
+            policy.requires_freshness and "acknowledged" in policy.modes
+            and bool({"req", "read", "status", "data"}.intersection(self._acl.get((node, service_id), ())))
+            for service_id, policy in self._data_policy.items()
+        )
 
     @property
     def next_seq(self) -> int:
@@ -477,10 +554,12 @@ class PeerEndpoint:
         self._next_seq = 1
         self._local_epoch = assoc.local_epoch
         self._remote_epoch = assoc.peer_epoch
+        self._begin_sample_context()
 
     def _close_association(self, assoc: SecurityAssociation) -> None:
         assoc.status = "closed"
         self.draining_associations.pop(assoc.local_rx_cid, None)
+        self.reassembly.forget_context(self.namespace, self.remote_node_id, assoc.peer_epoch)
         if self.freshness_manager is not None:
             self.freshness_manager.clear_association(assoc.h)
 
@@ -514,9 +593,10 @@ class PeerEndpoint:
                 if sub.get("admitted"):
                     out.append(Cancel(handle=handle, generation=sub["generation"], at_ms=self.now_ms))
         self.tx_queue = [item for item in self.tx_queue if not item.get("association_h")]
-        self._retire_security_context()
+        self._retire_security_context(out)
         self._retire_delivery_state()
         self.reassembly.retire()
+        self._begin_sample_context()
         return tuple(out)
 
     def _alloc_handle(self) -> int:
@@ -786,7 +866,7 @@ class PeerEndpoint:
         # Validation and monotonic time check
         if not isinstance(
             input_event,
-            (Open, Receive, Advance, TxAdmit, TxTerminal, Disconnect, Restart, ApplicationRequest, PublishSample),
+            (Open, Receive, Advance, TxAdmit, TxTerminal, Disconnect, Restart, ApplicationRequest, ApplicationData, PublishSample),
         ):
             raise EventValidationError(f"unsupported input event: {type(input_event).__name__}")
 
@@ -845,6 +925,17 @@ class PeerEndpoint:
                 self._handle_restart(input_event, output_events)
             elif isinstance(input_event, ApplicationRequest):
                 self._handle_application_request(input_event, output_events)
+            elif isinstance(input_event, ApplicationData):
+                try:
+                    self._queue_data_transfer(input_event.service_id, input_event.payload,
+                                              ack_req=input_event.ack_req, out=output_events,
+                                              freshness_token=input_event.freshness_token)
+                except _SequenceExhausted:
+                    raise
+                except (ValueError, SecurityError):
+                    output_events.append(ApplicationEvent(
+                        "protocol_rejection", input_event.service_id, 0, 4, b"data_not_admitted", self.now_ms
+                    ))
             elif isinstance(input_event, PublishSample):
                 self._handle_publish_sample(input_event, output_events)
         except _SequenceExhausted:
@@ -877,6 +968,15 @@ class PeerEndpoint:
                     at_ms=self.now_ms,
                 ))
 
+        if self.is_open and isinstance(input_event, (Advance, TxAdmit, TxTerminal)):
+            self._pump_basic_data(output_events)
+
+        if self._data_waiting_credit and self._data_sender_available():
+            self._data_waiting_credit = False
+            if not any(isinstance(event, ApplicationEvent) and event.kind == "data_credit"
+                       for event in output_events):
+                output_events.append(ApplicationEvent("data_credit", 0, 0, 0, b"", self.now_ms))
+
         # Enforce contract bounds: at most 4,096 events and 1 MiB byte payload
         if len(output_events) > 4096:
             raise RuntimeError("endpoint output exceeded 4,096 events")
@@ -900,16 +1000,14 @@ class PeerEndpoint:
             )
             self.stream_r_decoder = StreamRDecoder(
                 max_encoded=self.encoded_mtu,
-                max_core=self.forward_mtu,
+                max_core=self.return_mtu,
                 candidate_timeout_ms=cand_timeout,
                 await_sync=True,
             )
             # Emit initial sync delimiter b"\x00"
             self._enqueue_tx(b"\x00", not_after_ms=None, out=out)
 
-        if self.sample_consumer is not None:
-            # Consumer starts initialization on open
-            self.sample_consumer.start_initialization(association_id=1, at_ms=self.now_ms)
+        self._begin_sample_context()
 
     def _handle_tx_admit(self, event: TxAdmit, out: list[Any]) -> None:
         sub = self.active_submissions.get(event.handle)
@@ -931,6 +1029,16 @@ class PeerEndpoint:
         else:
             # Rejected by adapter: caller retains ownership; no subsequent terminal event
             del self.active_submissions[event.handle]
+            self._settle_data_receipt(sub.get("receipt_key"))
+            if sub.get("data_owner") is not None:
+                self._settle_basic_data(sub["data_owner"], event.reason or "rejected", out)
+                self._drain_tx_queue(out)
+                return
+            owner = self._selective_data_owner(sub)
+            if owner is not None:
+                self._stop_selective_data(owner, out)
+                self._drain_tx_queue(out)
+                return
             bootstrap_attempt_id = sub.get("bootstrap_attempt_id")
             if bootstrap_attempt_id is not None:
                 if event.reason != "busy" and self._bootstrap_attempt_id == bootstrap_attempt_id:
@@ -953,9 +1061,7 @@ class PeerEndpoint:
                         exc.state = "expired" if is_expired else "failed"
                         self.delivery.active_outgoing.pop(exc_id, None)
                         self.delivery._release_gate(exc)
-                        if exc.service_id == 1 and self.sample_consumer and exc.request_payload == b"\x01":
-                            if self.sample_consumer.designated_request_seq == exc.seq:
-                                self.sample_consumer.designated_request_seq = None
+                        self._clear_sample_designation(exc)
                         reason_payload = b"local_expiry" if is_expired else (
                             event.reason.encode("utf-8") if isinstance(event.reason, str) else b"tx_rejected"
                         )
@@ -1010,8 +1116,6 @@ class PeerEndpoint:
                     owner.selective_state.terminate()
                     if hasattr(owner, "attempts_left"):
                         owner.attempts_left = 0
-                    if kind == "data":
-                        self.outgoing_data.pop((association_h, recovery_seq), None)
             self._drain_tx_queue(out)
 
     def _handle_tx_terminal(self, event: TxTerminal, out: list[Any]) -> None:
@@ -1021,6 +1125,16 @@ class PeerEndpoint:
             return
 
         del self.active_submissions[event.handle]
+        self._settle_data_receipt(sub.get("receipt_key"))
+        if sub.get("data_owner") is not None:
+            self._settle_basic_data(sub["data_owner"], event.outcome, out)
+            self._drain_tx_queue(out)
+            return
+        owner = self._selective_data_owner(sub)
+        if owner is not None:
+            self._settle_selective_data(owner, sub["data_fragment_index"], event.outcome, out)
+            self._drain_tx_queue(out)
+            return
 
         bootstrap_attempt_id = sub.get("bootstrap_attempt_id")
         if (bootstrap_attempt_id is not None
@@ -1061,11 +1175,6 @@ class PeerEndpoint:
                 if not exc.pending_schedule_handles and not exc.queued_schedule_frames and not exc.schedule_admitted:
                     exc.schedule_admitted = True
                     exc.next_retry_ms = self.now_ms + exc.response_timeout_ms
-            elif recovery_seq is not None:
-                association_h = sub.get("association_h", b"")
-                matched = self._selective_transfer_for_sequence(recovery_seq, association_h)
-                if matched is not None and matched[0] == "data":
-                    matched[1].possibly_transmitted = True
             self._settle_selective_frame(recovery_seq, sub.get("association_h", b""), out)
         elif event.outcome in ("expired_unsent", "cancelled_unsent", "failed_unsent"):
             if exc:
@@ -1075,9 +1184,7 @@ class PeerEndpoint:
                 exc.state = "expired" if event.outcome == "expired_unsent" else "failed"
                 self.delivery.active_outgoing.pop(exc_id, None)
                 self.delivery._release_gate(exc)
-                if exc.service_id == 1 and self.sample_consumer and exc.request_payload == b"\x01":
-                    if self.sample_consumer.designated_request_seq == exc.seq:
-                        self.sample_consumer.designated_request_seq = None
+                self._clear_sample_designation(exc)
                 may_have_reached_peer = exc.possibly_transmitted or bool(exc.admitted_schedule_handles)
                 if may_have_reached_peer:
                     out.append(ApplicationEvent(kind="diagnostic", service_id=exc.service_id, exchange_id=exc.exchange_id, status=0, payload=b"unknown", at_ms=self.now_ms))
@@ -1094,8 +1201,6 @@ class PeerEndpoint:
                     owner.selective_state.terminate()
                     if hasattr(owner, "attempts_left"):
                         owner.attempts_left = 0
-                    if kind == "data":
-                        self.outgoing_data.pop((association_h, recovery_seq), None)
 
         self._drain_tx_queue(out)
 
@@ -1130,9 +1235,7 @@ class PeerEndpoint:
         exc.state = "expired"
         self.delivery.active_outgoing.pop(exc.exchange_id, None)
         self.delivery._release_gate(exc)
-        if exc.service_id == 1 and self.sample_consumer and exc.request_payload == b"\x01":
-            if self.sample_consumer.designated_request_seq == exc.seq:
-                self.sample_consumer.designated_request_seq = None
+        self._clear_sample_designation(exc)
         may_have_reached_peer = (
             exc.possibly_transmitted
             or bool(exc.admitted_schedule_handles)
@@ -1163,9 +1266,7 @@ class PeerEndpoint:
             self._retire_selective_attempts(exc.seq, out, association_h=exc.association_h)
         self._retire_exchange_attempts(exc, out)
         self.delivery.complete_exchange(exc)
-        if exc.service_id == 1 and self.sample_consumer and exc.request_payload == b"\x01":
-            if self.sample_consumer.designated_request_seq == exc.seq:
-                self.sample_consumer.designated_request_seq = None
+        self._clear_sample_designation(exc)
 
     def _handle_disconnect(self, event: Disconnect, out: list[Any]) -> None:
         for exc in list(self.delivery.active_outgoing.values()):
@@ -1194,13 +1295,16 @@ class PeerEndpoint:
                 sub["cancel_requested"] = True
                 out.append(Cancel(handle=handle, generation=sub["generation"], at_ms=self.now_ms))
         # Accepted borrows stay retained until the generation-matched terminal callback.
-        self.active_submissions = {h: sub for h, sub in self.active_submissions.items() if sub.get("admitted")}
+        self.active_submissions = {h: sub for h, sub in self.active_submissions.items()
+                                   if sub.get("admitted") or sub.get("data_owner") is not None
+                                   or sub.get("data_fragment_index") is not None}
         self.tx_queue.clear()
-        self._retire_security_context()
+        self._retire_security_context(out)
         self._retire_delivery_state()
-        self.reassembly.retire()
-        if self.sample_consumer:
-            self.sample_consumer.start_initialization(association_id=self.generation, at_ms=self.now_ms)
+        if self.security_policy == "NONE":
+            self.reassembly.retire()
+        self._pump_basic_data(out)
+        self._begin_sample_context()
 
     def _retire_delivery_state(self) -> None:
         self.delivery.active_outgoing.clear()
@@ -1213,7 +1317,7 @@ class PeerEndpoint:
         self.delivery.rejections.clear()
         self.delivery.caller_tombstones.clear()
 
-    def _retire_security_context(self) -> None:
+    def _retire_security_context(self, out: list[Any]) -> None:
         """Destroy volatile SEC-1 state whenever its complete context is not retained."""
         self._end_bootstrap_attempt()
         for assoc in self._all_associations():
@@ -1221,9 +1325,13 @@ class PeerEndpoint:
         self.association = None
         self.pending_association = None
         self.draining_associations.clear()
-        for transfer in self.outgoing_data.values():
-            transfer.selective_state.terminate()
-        self.outgoing_data.clear()
+        self._pending_sample = None
+        for transfer in tuple(self.outgoing_data.values()):
+            if transfer.selective_state is not None:
+                self._stop_selective_data(transfer, out)
+            else:
+                transfer.stopped = True
+                self._drive_basic_data(transfer, out)
         if self.bootstrap_mgr is not None:
             self.bootstrap_mgr.abort_attempt()
         self.active_freshness_token = None
@@ -1273,8 +1381,11 @@ class PeerEndpoint:
                 accepted.receipt_due_ms = None
         for seq, transfer in list(self.outgoing_data.items()):
             if transfer.association_h == assoc.h:
-                transfer.selective_state.terminate()
-                del self.outgoing_data[seq]
+                if transfer.selective_state is None:
+                    transfer.stopped = True
+                    self._drive_basic_data(transfer, out)
+                    continue
+                self._stop_selective_data(transfer, out)
                 out.append(ApplicationEvent(
                     kind="diagnostic", service_id=transfer.service_id, exchange_id=0,
                     status=0, payload=b"unknown", at_ms=self.now_ms,
@@ -1297,7 +1408,7 @@ class PeerEndpoint:
         self.used_entropy.add(event.entropy)
 
         # Restart never resumes a bootstrap attempt, even if Split has not occurred.
-        self._retire_security_context()
+        self._retire_security_context(out)
 
         # Establish non-reused logical identity before any new SEQ
         seed = int.from_bytes(event.entropy[:8], "little")
@@ -1342,7 +1453,9 @@ class PeerEndpoint:
                 out.append(Cancel(handle=handle, generation=sub["generation"], at_ms=self.now_ms))
 
         # Accepted borrows settle exactly once via TxTerminal; unadmitted submissions cannot settle
-        self.active_submissions = {h: sub for h, sub in self.active_submissions.items() if sub.get("admitted")}
+        self.active_submissions = {h: sub for h, sub in self.active_submissions.items()
+                                   if sub.get("admitted") or sub.get("data_owner") is not None
+                                   or sub.get("data_fragment_index") is not None}
         self.tx_queue.clear()
         self._retire_delivery_state()
         self.reassembly.active.clear()
@@ -1355,11 +1468,11 @@ class PeerEndpoint:
                 self.stream_r_decoder = None
         if self.sample_producer:
             self.sample_producer.restart()
-        if self.sample_consumer:
-            self.sample_consumer.start_initialization(association_id=self.generation, at_ms=self.now_ms)
+        self._begin_sample_context()
 
     def _handle_advance(self, event: Advance, out: list[Any]) -> None:
         if not self.is_open:
+            self._pump_basic_data(out)
             return
         for draining in list(self.draining_associations.values()):
             if draining.drain_expired(self.now_ms) or draining.is_expired(self.now_ms):
@@ -1426,10 +1539,7 @@ class PeerEndpoint:
         # Advance reassembly; incomplete command identities consume any bound
         # freshness lease when their assembly expires.
         self._emit_due_fragment_statuses(out)
-        expired_assemblies = self.reassembly.advance(self.now_ms)
-        if self.association is not None and self.freshness_manager is not None:
-            for message_id in expired_assemblies:
-                self.freshness_manager.consume_identity(self.association.h, message_id)
+        self._expire_receive_assemblies()
         if self.sample_consumer:
             self.sample_consumer.advance(self.now_ms)
 
@@ -1499,9 +1609,7 @@ class PeerEndpoint:
             svc_id = exc.service_id
             exc_id = exc.exchange_id
             self._retire_exchange_attempts(exc, out)
-            if exc.service_id == 1 and self.sample_consumer and exc.request_payload == b"\x01":
-                if self.sample_consumer.designated_request_seq == exc.seq:
-                    self.sample_consumer.designated_request_seq = None
+            self._clear_sample_designation(exc)
             may_have_reached_peer = (
                 exc.possibly_transmitted
                 or bool(exc.admitted_schedule_handles)
@@ -1550,7 +1658,7 @@ class PeerEndpoint:
                 if se.kind == "frame" and se.frame:
                     self._process_core_bytes(se.frame, out)
         else:
-            if len(event.bytes) <= self.forward_mtu:
+            if len(event.bytes) <= self.return_mtu:
                 self._process_core_bytes(event.bytes, out)
 
     def initiate_handshake(self, at_ms: int | None = None, attempt_id: bytes | None = None) -> tuple[Any, ...]:
@@ -2039,6 +2147,8 @@ class PeerEndpoint:
         # reassembly, retained-state admission, or application dispatch.
         if self._has_unknown_critical_extension(frame):
             return
+        if frame.sequence == 0 and frame.message_type != 3:
+            return
 
         decrypted_frame = CoreFrame(
             message_type=frame.message_type,
@@ -2094,6 +2204,7 @@ class PeerEndpoint:
                 return
             return
 
+        data_validated = False
         # Only an authorized application packet can prove readiness if READY
         # was lost. Reject unrecognized or unauthorized records while the
         # initiator association is still a candidate.
@@ -2106,6 +2217,7 @@ class PeerEndpoint:
         ):
             if not self._candidate_application_is_authorized(decrypted_frame, self.pending_association):
                 return
+            data_validated = decrypted_frame.message_type == 7
             self._activate_pending_association(self.pending_association)
             self.next_confirmation_retry_ms = None
             self.cached_finish_wire = None
@@ -2114,7 +2226,7 @@ class PeerEndpoint:
         if self.association is None or self.association.status not in ("active", "draining"):
             return
 
-        self._dispatch_core_frame(decrypted_frame, out)
+        self._dispatch_core_frame(decrypted_frame, out, data_validated=data_validated)
 
     @staticmethod
     def _valid_confirmation_frame(frame: CoreFrame) -> bool:
@@ -2135,7 +2247,7 @@ class PeerEndpoint:
         self, frame: CoreFrame, association: SecurityAssociation
     ) -> bool:
         """Check candidate traffic before it can activate an initiator (§S4)."""
-        if frame.message_type not in (0, 5, 7) or frame.fragment is not None or frame.sequence is None:
+        if frame.message_type not in (0, 7) or frame.fragment is not None or not frame.sequence:
             return False
 
         service_id = self.default_service
@@ -2165,9 +2277,8 @@ class PeerEndpoint:
         # its request or telemetry payload before candidate readiness.
         if service_id in (1, 2) and frame.payload_descriptor is not None:
             return False
-        acl = next((a for a in service.get("acl", []) if a.get("node") == origin), None)
         required_action = self._required_acl_action(frame, service_id)
-        if acl is None or required_action is None or required_action not in acl.get("actions", []):
+        if required_action is None or required_action not in self._acl.get((origin, service_id), ()):
             return False
 
         # Candidate readiness is established only by an application operation
@@ -2180,18 +2291,16 @@ class PeerEndpoint:
                 return False
             if service_id == 1 and frame.payload not in (b"\x01", b"\x02"):
                 return False
-        elif frame.message_type == 5:
-            if (service_id != 1 or self.sample_consumer is None or frame.options & 2
-                    or len(frame.payload) != 16):
-                return False
-            try:
-                Sample.decode_telemetry(frame.payload)
-            except ValueError:
-                return False
-        elif len(frame.payload) > self.manifest.values["limits"]["message_bytes"]:
-            return False
+        else:
+            key = (self.namespace, origin, association.peer_epoch, frame.sequence)
+            return (self._data_geometry_allowed(frame, service_id)
+                    and self._retained_key_matches(key, frame, service_id)
+                    and self._data_token_valid(frame, service_id, key)
+                    and self._validate_data(service_id, frame.payload)
+                    and self._data_token_valid(frame, service_id, key)
+                    and (not (frame.options & 2) or self.delivery.admit_history()))
 
-        if service.get("freshness") and frame.message_type in (0, 7):
+        if service.get("freshness"):
             ext_fresh = next((e for e in frame.extensions if e.extension_id == 6), None)
             if ext_fresh is None or len(ext_fresh.value) != 16 or self.freshness_manager is None:
                 return False
@@ -2209,6 +2318,7 @@ class PeerEndpoint:
                     self.now_ms,
                     service_id=service_id,
                     message_digest=binding_digest,
+                    bind=False,
                 ):
                     return False
         return True
@@ -2281,17 +2391,19 @@ class PeerEndpoint:
         self.active_submissions = {
             h: sub for h, sub in self.active_submissions.items()
             if sub.get("admitted") or (cancel_unadmitted and sub.get("cancel_requested"))
+            or sub.get("data_owner") is not None or sub.get("data_fragment_index") is not None
         }
         self.tx_queue.clear()
-        self._retire_security_context()
+        self._retire_security_context(out)
         self._retire_delivery_state()
         self.reassembly.retire()
+        self._begin_sample_context()
 
     def _process_core_bytes(self, raw_frame: bytes, out: list[Any]) -> None:
         try:
-            frame = parse_frame(raw_frame, max_frame=self.forward_mtu)
-        except Exception:
-            return  # FrameError: reject frame
+            frame = parse_frame(raw_frame, max_frame=self.return_mtu)
+        except FrameError:
+            return
 
         if self.security_policy == "NONE" and (frame.security is not None or frame.integrity != 1):
             return
@@ -2366,7 +2478,7 @@ class PeerEndpoint:
             for ext in frame.extensions
         )
 
-    def _encode_endpoint_frame(self, frame: CoreFrame) -> bytes:
+    def _with_none_identity(self, frame: CoreFrame) -> CoreFrame:
         if self.security_policy == "NONE" and frame.security is None:
             extensions = list(frame.extensions)
             extension_ids = {extension.extension_id for extension in extensions}
@@ -2383,9 +2495,12 @@ class PeerEndpoint:
             if extensions:
                 options |= 0x80
             frame = replace(frame, options=options, extensions=tuple(extensions), integrity=1)
-        return encode_frame(frame, max_frame=self.forward_mtu)
+        return frame
 
-    def _dispatch_core_frame(self, frame: CoreFrame, out: list[Any]) -> None:
+    def _encode_endpoint_frame(self, frame: CoreFrame) -> bytes:
+        return encode_frame(self._with_none_identity(frame), max_frame=self.forward_mtu)
+
+    def _dispatch_core_frame(self, frame: CoreFrame, out: list[Any], *, data_validated=False) -> None:
         # Resolve service ID
         service_id = self.default_service
         explicit_service = False
@@ -2433,6 +2548,13 @@ class PeerEndpoint:
         seq = frame.sequence if frame.sequence is not None else 0
         sender_key = (namespace, origin, epoch, seq)
 
+        self._expire_receive_assemblies()
+        if frame.message_type == 7:
+            self._receive_data(frame, service_id, sender_key, out, validated=data_validated)
+            return
+        if not self._retained_key_matches(sender_key, frame, service_id):
+            return
+
         # Retained security-layer rejections own their identity before any
         # subsequently supplied opcode or FRESHNESS field can be reconsidered.
         if frame.message_type == 0 and self._replay_retained_rejection(
@@ -2464,7 +2586,7 @@ class PeerEndpoint:
                     if frame.message_type == 0:
                         self._reject_sec1_request(sender_key, frame, service_id, 6, out)
                     return
-                allowed_actions = node_acl.get("actions", [])
+                allowed_actions = self._acl.get((origin, service_id), ())
                 required_action = self._required_acl_action(frame, service_id)
                 if frame.message_type not in (6, 8) and (
                     required_action is None or required_action not in allowed_actions
@@ -2530,7 +2652,7 @@ class PeerEndpoint:
                     sender_key in self.delivery.accepted_messages
                     or sender_key in self.delivery.retained_results
                 )
-                if svc_cfg.get("freshness") and frame.message_type in (0, 7) and not is_duplicate:
+                if svc_cfg.get("freshness") and frame.message_type == 0 and not is_duplicate:
                     ext_fresh = next((e for e in frame.extensions if e.extension_id == 6), None)
                     if (not ext_fresh or len(ext_fresh.value) != 16
                             or self.freshness_manager is None):
@@ -2554,6 +2676,13 @@ class PeerEndpoint:
                     ):
                         self._reject_sec1_request(sender_key, frame, service_id, 7, out)
                         return
+
+        if self.security_policy == "NONE" and service_id in self._data_policy:
+            action = self._required_acl_action(frame, service_id)
+            if frame.message_type not in (6, 8) and action not in self._acl.get((origin, service_id), ()):
+                return
+            if frame.payload_descriptor is not None:
+                return
 
         # Check fragmentation
         frag_geom = None
@@ -2649,16 +2778,6 @@ class PeerEndpoint:
                                 else rej.err_frame_bytes
                             )
                             self._enqueue_tx(err, not_after_ms=None, service_id=service_id, out=out)
-                elif frame.message_type == 7:  # DATA
-                    if sender_key in self.delivery.accepted_messages:
-                        rec = self.delivery.accepted_messages[sender_key]
-                        if rec.ack_frame_bytes and self.delivery.admit_receipt_replay(rec):
-                            ack = (
-                                self._build_ack_frame(sender_key, service_id, own_seq=rec.ack_seq)
-                                if self.association is not None
-                                else rec.ack_frame_bytes
-                            )
-                            self._enqueue_tx(ack, not_after_ms=None, service_id=service_id, out=out)
                 elif frame.message_type in (1, 2) and frame.options & 2:
                     completed = self.reassembly.completed.get(sender_key)
                     if (not completed or not getattr(completed, "endpoint_accepted", False)
@@ -2729,10 +2848,6 @@ class PeerEndpoint:
                 self.reassembly.completed[sender_key].endpoint_accepted = True
         elif frame.message_type == 0:  # REQ
             self._process_req(frame, service_id, sender_key, out, geometry=frag_geom)
-        elif frame.message_type == 5:  # TELEM
-            self._process_telem(frame, service_id, out)
-        elif frame.message_type == 7:  # DATA
-            self._process_data(frame, service_id, sender_key, out, geometry=frag_geom)
 
     def _selective_frame_eligible(self, frame: CoreFrame, service_id: int) -> bool:
         protected = self.security_policy == "SEC-1"
@@ -2768,7 +2883,7 @@ class PeerEndpoint:
                     and result.selective_state is not None):
                 return "result", result
         data_transfer = self.outgoing_data.get((association_h, sequence))
-        if data_transfer is not None:
+        if data_transfer is not None and data_transfer.selective_state is not None:
             return "data", data_transfer
         return None
 
@@ -2868,7 +2983,8 @@ class PeerEndpoint:
                       if item.selective_state is not None)
         owners.extend(("result", item) for item in self.delivery.retained_results.values()
                       if item.selective_state is not None)
-        owners.extend(("data", item) for item in self.outgoing_data.values())
+        owners.extend(("data", item) for item in self.outgoing_data.values()
+                      if item.selective_state is not None)
         for kind, owner in owners:
             self._drive_selective_transfer(kind, owner, out)
 
@@ -2897,9 +3013,7 @@ class PeerEndpoint:
                 owner.state = "failed"
                 self.delivery.active_outgoing.pop(owner.exchange_id, None)
                 self.delivery._release_gate(owner)
-                if owner.service_id == 1 and self.sample_consumer and owner.request_payload == b"\x01":
-                    if self.sample_consumer.designated_request_seq == owner.seq:
-                        self.sample_consumer.designated_request_seq = None
+                self._clear_sample_designation(owner)
                 uncertain = owner.possibly_transmitted or bool(owner.admitted_schedule_handles)
                 out.append(ApplicationEvent(
                     kind="diagnostic" if uncertain else "protocol_rejection",
@@ -2912,11 +3026,11 @@ class PeerEndpoint:
             elif kind == "result":
                 owner.attempts_left = 0
             else:
-                self.outgoing_data.pop((owner.association_h, sequence), None)
+                self._stop_selective_data(owner, out)
                 out.append(ApplicationEvent(
                     kind="diagnostic",
                     service_id=owner.service_id,
-                    exchange_id=0,
+                    exchange_id=owner.transfer_handle,
                     status=0,
                     payload=b"unknown" if owner.possibly_transmitted else b"timeout",
                     at_ms=self.now_ms,
@@ -2954,6 +3068,11 @@ class PeerEndpoint:
             service_id = owner.service_id
             not_after = None
         else:
+            slice_bytes = sum(min(self._data_chunk_bytes, len(owner.payload) - index * self._data_chunk_bytes)
+                              for index in action.indices)
+            if not self._data_protection_available(transfer_assoc, len(action.indices), slice_bytes):
+                self._stop_selective_data(owner, out)
+                return
             with self._use_association(transfer_assoc, allow_draining=allow_drain):
                 frames = self._build_data_frames(
                     owner.service_id,
@@ -2965,7 +3084,7 @@ class PeerEndpoint:
                 )
             exchange_id = None
             service_id = owner.service_id
-            not_after = None
+            not_after = owner.deadline_ms
         if len(frames) != state.frames_remaining:
             state.terminate()
             if kind == "exchange":
@@ -2973,7 +3092,7 @@ class PeerEndpoint:
             elif kind == "result":
                 owner.attempts_left = 0
             else:
-                self.outgoing_data.pop((owner.association_h, sequence), None)
+                self._stop_selective_data(owner, out)
             return
         terminal_result_key = None
         if kind == "result":
@@ -3124,6 +3243,8 @@ class PeerEndpoint:
                     and item.association_h == association_h), None)
         if exc:
             exc.received_ack = True
+            if exc.peer_receipt_key is None:
+                exc.peer_receipt_key = sender_key
             if exc.state == "awaiting_receipt":
                 exc.state = "awaiting_result"
             if exc.selective_state is not None:
@@ -3158,18 +3279,20 @@ class PeerEndpoint:
                 result.result_seq, out, association_h=result.association_h
             )
         data_transfer = self.outgoing_data.get((association_h, ref_seq))
-        if data_transfer is not None and (
+        if data_transfer is not None and data_transfer.ack_req and (
             data_transfer.namespace == ref_ns
             and data_transfer.origin == ref_orig
             and data_transfer.epoch == ref_ep
             and data_transfer.destination == responder
             and data_transfer.service_id == service_id
         ):
-            data_transfer.selective_state.terminate()
-            self._retire_selective_attempts(
-                data_transfer.seq, out, association_h=data_transfer.association_h
-            )
-            self.outgoing_data.pop((data_transfer.association_h, data_transfer.seq), None)
+            if not data_transfer.peer_accepted:
+                data_transfer.peer_accepted = True
+                out.append(ApplicationEvent("data_receipt", service_id, data_transfer.transfer_handle, 0, b"", self.now_ms, responder))
+            if data_transfer.selective_state is None:
+                self._drive_basic_data(data_transfer, out)
+            else:
+                self._stop_selective_data(data_transfer, out)
         self._promote_waiting_requests(out)
 
     def _process_response_or_err(self, frame: CoreFrame, service_id: int, sender_key: tuple, out: list[Any]) -> bool:
@@ -3257,21 +3380,25 @@ class PeerEndpoint:
                     # and must NOT mutate the sample cache or complete exchange
                     return
 
-                assoc_id = 1
-                init_gen = self.sample_consumer.init_generation
-                if frame.message_type == 2 and status == 64:
-                    self.sample_consumer.handle_no_sample(
-                        ref_seq, association_id=assoc_id, generation=init_gen
-                    )
-                elif frame.message_type == 1:
-                    self.sample_consumer.handle_read_result(
-                        ref_seq, frame.payload, association_id=assoc_id, generation=init_gen, now_ms=self.now_ms
-                    )
+                if exc.sample_initialization is not None:
+                    assoc_id = self._sample_context_generation
+                    if frame.message_type == 2 and status == 64:
+                        self.sample_consumer.handle_no_sample(
+                            ref_seq, association_id=assoc_id, generation=exc.sample_initialization
+                        )
+                    elif frame.message_type == 1:
+                        self.sample_consumer.handle_read_result(
+                            ref_seq, frame.payload, association_id=assoc_id,
+                            generation=exc.sample_initialization, now_ms=self.now_ms
+                        )
 
             if exc.service_id == 0 and frame.message_type == 1 and status == 0 and len(frame.payload) == 21 and frame.payload[0] == 0x11:
                 self.active_freshness_token = frame.payload[1:17]
 
             self._complete_outgoing_exchange(exc, out)
+            correlation = self.delivery.caller_tombstones.get(ref_key)
+            if correlation is not None:
+                correlation.peer_result_key = sender_key
             self._promote_waiting_requests(out)
             out.append(ApplicationEvent(
                 kind="request_result",
@@ -3449,11 +3576,11 @@ class PeerEndpoint:
                 if frame.payload == b"\x02":
                     return "status"
                 return None
+            return "req"
+        if frame.message_type == 7:
             return "data"
-        if frame.message_type == 7:  # DATA
-            return "data"
-        if frame.message_type == 5:  # TELEM
-            return "produce"
+        if frame.message_type == 4:
+            return "req"
         if frame.message_type in (1, 2):  # RSP / ERR
             return "result"
         # ACK is authorized by its authenticated association and a matching
@@ -3526,6 +3653,10 @@ class PeerEndpoint:
             supported_services.update(self.test_services.keys())
         for svc in self.manifest.values.get("services", []):
             supported_services.add(svc.get("id", svc.get("service_id")))
+
+        if (not self.test_only_disable_sec1 and service_id in self._data_policy
+                and "result" not in self._acl.get((self.local_node_id, service_id), ())):
+            return
 
         if not self.delivery.admit_history() or not self.delivery.admit_result(sender_key):
             return
@@ -3650,7 +3781,7 @@ class PeerEndpoint:
                 self._enqueue_tx(err_frame, not_after_ms=None, service_id=0, out=out)
                 self._retain_rejection(sender_key, frame, 0, 2, err_frame, geometry=geometry)
                 return
-            if self.remote_node_id not in freshness_cfg.get("grant_nodes", []):
+            if not self._allows_freshness_grant(sender_key[1]):
                 err_frame = self._build_err_frame(sender_key, 0, status=6, payload=b"", is_reliable=False)
                 self._enqueue_tx(err_frame, not_after_ms=None, service_id=0, out=out)
                 self._retain_rejection(sender_key, frame, 0, 6, err_frame, geometry=geometry)
@@ -4030,86 +4161,232 @@ class PeerEndpoint:
             at_ms=self.now_ms,
         ))
 
-    def _process_telem(self, frame: CoreFrame, service_id: int, out: list[Any]) -> None:
-        if service_id == 1 and self.sample_consumer:
-            try:
-                self.sample_consumer.handle_telemetry(frame.payload)
-            except ValueError:
-                # Malformed SAMPLE-1 telemetry is dropped at the application
-                # boundary; it cannot escape Receive as an endpoint exception.
-                return
+    def _expire_receive_assemblies(self) -> None:
+        expired = self.reassembly.advance(self.now_ms)
+        if self.freshness_manager is not None and expired:
+            hashes_by_epoch = {assoc.peer_epoch: assoc.h for assoc in self._all_associations()}
+            for key in expired:
+                association_h = hashes_by_epoch.get(key[2])
+                if association_h is not None:
+                    self.freshness_manager.consume_identity(association_h, key)
 
-    def _process_data(self, frame: CoreFrame, service_id: int, sender_key: tuple, out: list[Any], geometry: tuple[int, int] | None = None) -> None:
-        # Check if rejected
-        if sender_key in self.delivery.rejections:
-            rej = self.delivery.rejections[sender_key]
-            if (rej.service_id != service_id or rej.payload != frame.payload
-                    or rej.immutable_metadata != self._immutable_message_metadata(frame, geometry)):
-                return  # Conflicting metadata
-            if self.delivery.admit_rejection_replay(rej):
-                if self.association is not None:
-                    err_frame = self._build_err_frame(
-                        sender_key, service_id, status=rej.status, payload=b"", is_reliable=False, own_seq=rej.err_seq
-                    )
-                else:
-                    err_frame = rej.err_frame_bytes
-                self._enqueue_tx(err_frame, not_after_ms=None, service_id=service_id, out=out)
-            return
-
-        # Check message type conflict with retained result
-        if sender_key in self.delivery.retained_results:
-            return
-
-        # Deduplication check: accepted DATA identities never re-dispatch or re-run service effects within horizon
-        if sender_key in self.delivery.accepted_messages:
-            rec = self.delivery.accepted_messages[sender_key]
-            if (rec.service_id != service_id or rec.message_type != 7
-                    or rec.immutable_metadata != self._immutable_message_metadata(frame, geometry)
-                    or (frame.security is None and rec.payload != frame.payload)):
-                return  # Conflicting immutable metadata cannot become a new acceptance
-            # Matching duplicate: replay cached ACK without renewing absolute retention
-            if rec.ack_frame_bytes:
-                if not self.delivery.admit_receipt_replay(rec):
-                    return
-                if self.association is not None:
-                    fresh_ack = self._build_ack_frame(sender_key, service_id, own_seq=rec.ack_seq)
-                    self._enqueue_tx(fresh_ack, not_after_ms=None, service_id=service_id, out=out)
-                else:
-                    self._enqueue_tx(rec.ack_frame_bytes, not_after_ms=None, service_id=service_id, out=out)
-            return
-
-        if not self.delivery.admit_history():
-            return
-
-        ack_bytes = b""
-        ack_seq = 0
-        if frame.options & 2:  # ACK_REQ
-            ack_bytes = self._build_ack_frame(sender_key, service_id)
-            self._enqueue_tx(ack_bytes, not_after_ms=None, service_id=service_id, out=out)
-            ack_seq = decode_uleb(ack_bytes, 3)[0] if len(ack_bytes) > 3 else 0
-
-        self.delivery.accepted_messages[sender_key] = AcceptedRecord(
-            message_type=7,
-            service_id=service_id,
-            ack_seq=ack_seq,
-            ack_frame_bytes=ack_bytes,
-            created_at_ms=self.now_ms,
-            expires_at_ms=self.now_ms + self.delivery.dedup_ms,
-            payload=frame.payload,
-            immutable_metadata=self._immutable_message_metadata(frame, geometry),
+    @staticmethod
+    def _fragment_metadata(frame: CoreFrame) -> tuple:
+        return (
+            (frame.route.mode, frame.route.source_id, frame.route.destination_id)
+            if frame.route else None,
+            frame.payload_descriptor,
+            frame.integrity,
+            tuple((e.extension_id, e.critical, e.unsafe, e.value) for e in frame.extensions),
         )
 
-        if self.association is not None and self.freshness_manager is not None:
-            self.freshness_manager.consume_identity(self.association.h, sender_key)
+    def _retained_key_matches(self, key: tuple, frame: CoreFrame, service_id: int) -> bool:
+        if frame.sequence is None:
+            return True
+        if key in self.reassembly.tombstones:
+            return False
+        if frame.message_type == 7 and any(
+            key in (record.peer_receipt_key, record.peer_result_key)
+            for record in self.delivery.caller_tombstones.values()
+            if self.now_ms < record.expires_at_ms
+        ):
+            return False
+        if frame.message_type == 7 and any(
+            key == exchange.peer_receipt_key for exchange in self.delivery.active_outgoing.values()
+        ):
+            return False
+        frag = frame.fragment
+        assembly = self.reassembly.active.get(key) or self.reassembly.completed.get(key)
+        if assembly is not None and (assembly.message_type == 7 or frame.message_type == 7):
+            if (frag is None or frag.chunk_size != assembly.chunk_size
+                    or frag.total_length != assembly.total_length
+                    or frame.message_type != assembly.message_type or service_id != assembly.service_id
+                    or bool(frame.options & 2) != assembly.ack_req
+                    or self._fragment_metadata(frame) != assembly.immutable_metadata):
+                return False
+        accepted = self.delivery.accepted_messages.get(key)
+        if (accepted is not None and self.now_ms < accepted.expires_at_ms
+                and (frame.message_type == 7 or accepted.message_type == 7)):
+            if (frame.message_type != accepted.message_type or service_id != accepted.service_id
+                    or self._immutable_message_metadata(frame) != accepted.immutable_metadata):
+                return False
+        if frame.message_type == 7 and (key in self.delivery.rejections or key in self.delivery.retained_results):
+            return False
+        return True
 
-        out.append(ApplicationEvent(
-            kind="request_accepted",
-            service_id=service_id,
-            exchange_id=self._alloc_exchange_id(),
-            status=0,
-            payload=frame.payload,
-            at_ms=self.now_ms,
-        ))
+    @staticmethod
+    def _data_overhead(frame: CoreFrame) -> int:
+        """Size the one-frame form with maximum sequence, CID, and PN widths."""
+        security = Security(frame.security.cipher, 0xFFFFFFFF, 0xFFFFFF) if frame.security else None
+        worst = replace(frame, fragment=None, payload=b"", security=security,
+                        trailer=bytes(16) if security else b"",
+                        sequence=0xFFFFFFFF if frame.sequence is not None else None)
+        return len(encode_frame(worst))
+
+    def _data_geometry_allowed(self, frame: CoreFrame, service_id: int) -> bool:
+        policy = self._data_policy.get(service_id)
+        if policy is None or frame.payload_descriptor is not None:
+            return False
+        ack_req = bool(frame.options & 2)
+        if ("acknowledged" if ack_req else "best-effort") not in policy.modes:
+            return False
+        if any(e.extension_id == 6 for e in frame.extensions) and not policy.requires_freshness:
+            return False
+        frag = frame.fragment
+        total = frag.total_length if frag else len(frame.payload)
+        if total > policy.max_bytes:
+            return False
+        try:
+            fits_one = total + self._data_overhead(frame) <= self.return_mtu
+        except FrameError:
+            return False
+        if frag is None:
+            return fits_one
+        if fits_one or (not ack_req and not policy.best_effort_fragmentation):
+            return False
+        if frag.chunk_size != self._data_chunk_bytes:
+            return False
+        try:
+            self.reassembly.validate_geometry(frag.index, frag.chunk_size, frag.total_length)
+        except ReassemblyError:
+            return False
+        return len(frame.payload) == min(frag.chunk_size, frag.total_length - frag.index * frag.chunk_size)
+
+    @staticmethod
+    def _valid_data(service_id: int, payload: bytes) -> bool:
+        if service_id != 1:
+            return True
+        try:
+            Sample.decode_telemetry(payload)
+        except ValueError:
+            return False
+        return True
+
+    def _validate_data(self, service_id: int, payload: bytes) -> bool:
+        if not self._valid_data(service_id, payload):
+            return False
+        validator = self._data_validators.get(service_id)
+        valid = validator(payload) if validator is not None else True
+        if self._monotonic_ms is not None:
+            self.now_ms = max(self.now_ms, self._monotonic_ms())
+        return valid is True
+
+    def _data_token_valid(self, frame: CoreFrame, service_id: int, key: tuple, *, bind=False) -> bool:
+        if not self._data_policy[service_id].requires_freshness:
+            return True
+        if self.association is None or self.freshness_manager is None:
+            return False
+        extension = next((e for e in frame.extensions if e.extension_id == 6), None)
+        if extension is None:
+            return False
+        payload_digest = None if frame.fragment else hashlib.sha256(frame.payload).digest()
+        binding_digest = hashlib.sha256(repr(
+            (self._immutable_message_metadata(frame), payload_digest)
+        ).encode("utf-8")).digest()
+        return self.freshness_manager.validate_command_token(
+            extension.value, self.association.h, key[1], key, self.now_ms,
+            service_id=service_id, message_digest=binding_digest, bind=bind,
+        )
+
+    def _queue_data_receipt(self, key: tuple, record: AcceptedRecord, out: list[Any], *, repeat=False) -> None:
+        gap = self._receipt_repeat_gap_ms
+        if len(self.active_submissions) >= self.adapter_slots and len(self.tx_queue) >= self.max_queued_frames:
+            return
+        if repeat and record.ack_seq is not None:
+            if gap and (record.receipt_pending or record.receipt_completed_ms is None
+                        or self.now_ms < record.receipt_completed_ms + gap):
+                return
+            if not self.delivery.admit_receipt_replay(record):
+                return
+        ack = self._build_ack_frame(key, record.service_id, own_seq=record.ack_seq)
+        if record.ack_seq is None:
+            record.ack_seq = parse_frame(ack).sequence
+        record.receipt_pending = True
+        self._enqueue_tx(ack, not_after_ms=None, service_id=record.service_id, receipt_key=key, out=out)
+
+    def _settle_data_receipt(self, key: tuple | None) -> None:
+        if key is not None:
+            record = self.delivery.accepted_messages.get(key)
+            if record is not None:
+                record.receipt_pending = False
+                record.receipt_completed_ms = self.now_ms
+
+    def _receive_data(self, frame: CoreFrame, service_id: int, key: tuple, out: list[Any], *, validated=False) -> None:
+        if ("data" not in self._acl.get((key[1], service_id), ())
+                or not self._data_geometry_allowed(frame, service_id)):
+            return
+        if not self._retained_key_matches(key, frame, service_id):
+            return
+        ack_req = bool(frame.options & 2)
+        record = self.delivery.accepted_messages.get(key)
+        if record is not None and self.now_ms >= record.expires_at_ms:
+            del self.delivery.accepted_messages[key]
+            record = None
+        if record is not None:
+            if frame.fragment is not None or record.payload == frame.payload:
+                self._queue_data_receipt(key, record, out, repeat=True)
+            return
+
+        if not self._data_token_valid(frame, service_id, key):
+            return
+        payload = frame.payload
+        if frame.fragment is not None:
+            frag = frame.fragment
+            try:
+                assembly = self.reassembly.process_fragment(
+                    namespace=key[0], origin=key[1], epoch=key[2], seq=key[3],
+                    fragment_index=frag.index, chunk_size=frag.chunk_size,
+                    total_length=frag.total_length, message_type=7, ack_req=ack_req,
+                    service_id=service_id, slice_payload=frame.payload, at_ms=self.now_ms,
+                    immutable_metadata=self._fragment_metadata(frame),
+                )
+            except ReassemblyError:
+                return
+            if assembly.already_completed:
+                return
+            self._data_token_valid(frame, service_id, key, bind=True)
+            if not assembly.complete:
+                if self._selective_frame_eligible(frame, service_id):
+                    self._schedule_fragment_status(key)
+                return
+            payload = assembly.payload
+
+        completion = self.reassembly.completed.get(key) if frame.fragment is not None else None
+        accepted = ((validated or self._validate_data(service_id, payload))
+                    and (completion is None or self.now_ms < completion.assembly_deadline_ms)
+                    and self._data_token_valid(frame, service_id, key)
+                    and (not ack_req or self.delivery.admit_history()))
+        if accepted and ack_req:
+            self._data_token_valid(frame, service_id, key, bind=True)
+            record = AcceptedRecord(
+                message_type=7, service_id=service_id, ack_seq=None, ack_frame_bytes=b"",
+                created_at_ms=self.now_ms, expires_at_ms=self.now_ms + self.delivery.dedup_ms,
+                payload=payload if frame.fragment is None else b"",
+                immutable_metadata=self._immutable_message_metadata(frame),
+                association_h=self.association.h if self.association is not None else b"",
+            )
+            self.delivery.accepted_messages[key] = record
+        if self.association is not None and self.freshness_manager is not None and (accepted or completion):
+            self.freshness_manager.consume_identity(self.association.h, key)
+        if accepted:
+            if (service_id == 1 and self.sample_consumer is not None
+                    and self.association is self._active_association):
+                self.sample_consumer.handle_telemetry(payload)
+            out.append(ApplicationEvent("data_received", service_id, 0, 0, payload, self.now_ms, key[1]))
+            if record is not None:
+                self._queue_data_receipt(key, record, out)
+        if completion is not None:
+            self.reassembly.finish_data(key, accepted, self.now_ms)
+
+    def _schedule_fragment_status(self, key: tuple) -> None:
+        session = self.reassembly.active[key]
+        timing = self.manifest.values["timing"]
+        due = session.selective_feedback_due_ms
+        if due is not None and self.now_ms > due + timing["feedback_delay_ms"]:
+            session.selective_feedback_due_ms = None
+        if session.selective_feedback_due_ms is None and session.selective_status_count < timing["max_status"]:
+            collection = timing["burst_span_ms"] + timing["forward_delay_ms"] + timing["feedback_guard_ms"]
+            session.selective_feedback_due_ms = self.now_ms + collection
 
     def _handle_application_request(self, req: ApplicationRequest, out: list[Any]) -> None:
         exchange_id = req.exchange_id if req.exchange_id != 0 else self._alloc_exchange_id()
@@ -4141,6 +4418,20 @@ class PeerEndpoint:
                 ))
                 return
 
+        if not self.test_only_disable_sec1:
+            if req.service_id == 0:
+                allowed = self._allows_freshness_grant(self.local_node_id)
+            elif req.service_id == 1:
+                action = {b"\x01": "read", b"\x02": "status"}.get(req.payload)
+                allowed = action in self._acl.get((self.local_node_id, req.service_id), ())
+            else:
+                allowed = "req" in self._acl.get((self.local_node_id, req.service_id), ())
+            if not allowed:
+                out.append(ApplicationEvent(
+                    "protocol_rejection", req.service_id, exchange_id, 6, b"request_not_authorized", self.now_ms
+                ))
+                return
+
         # Check if already expired before admission
         if req.not_after_ms is not None and self.now_ms >= req.not_after_ms:
             out.append(ApplicationEvent(
@@ -4151,6 +4442,11 @@ class PeerEndpoint:
                 payload=b"expired",
                 at_ms=self.now_ms,
             ))
+            return
+
+        if not self._data_sender_available():
+            out.append(ApplicationEvent("protocol_rejection", req.service_id, exchange_id,
+                                        4, b"queue_full", self.now_ms))
             return
 
         freshness_token = None
@@ -4204,12 +4500,11 @@ class PeerEndpoint:
                 and len(frames) > 1):
             exc.selective_state = self._new_selective_transfer(len(frames))
 
-        # If consumer designated READ, record seq
-        if req.service_id == 1 and self.sample_consumer and req.payload == b"\x01":
-            self.sample_consumer.designate_read(seq, at_ms=self.now_ms)
-
         admission = self.delivery.enqueue_outgoing(exc)
         if admission:
+            if (req.service_id == 1 and self.sample_consumer is not None and req.payload == b"\x01"
+                    and self.sample_consumer.designate_read(seq, at_ms=self.now_ms)):
+                exc.sample_initialization = self.sample_consumer.init_generation
             if freshness_token is not None and self.active_freshness_token == freshness_token:
                 self.active_freshness_token = None
             for frame_bytes in frames:
@@ -4234,53 +4529,53 @@ class PeerEndpoint:
                 at_ms=self.now_ms,
             ))
 
+    def _begin_sample_context(self) -> None:
+        self._pending_sample = None
+        self._sample_context_generation += 1
+        if self.sample_consumer is not None:
+            self.sample_consumer.start_initialization(self._sample_context_generation, self.now_ms)
+
+    def _clear_sample_designation(self, exchange: OutgoingExchange) -> None:
+        sampler = self.sample_consumer
+        if (sampler is not None and exchange.sample_initialization is not None
+                and exchange.sample_initialization == sampler.init_generation
+                and exchange.seq == sampler.designated_request_seq):
+            sampler.designated_request_seq = None
+
     def _handle_publish_sample(self, event: PublishSample, out: list[Any]) -> None:
-        if not self.sample_producer:
+        if self.sample_producer is None:
+            return
+        if self.sample_producer._sample_index >= 0xFFFFFFFF and self.is_open:
+            self._handle_disconnect(Disconnect(link=self.link or 0, at_ms=self.now_ms), out)
+        sample = self.sample_producer.publish(event.value)
+        if not self.is_open:
             return
         if self.sec_mode is not None and not self.test_only_disable_sec1:
             assoc = self.association
             if assoc is not None and assoc.is_expired(self.now_ms):
                 self._expire_security_context(out)
-                # PublishSample is best effort; no insecure or candidate-state frame is emitted.
-                self.sample_dropped_count += 1
-                self.counters["dropped_samples"] += 1
-                return
             if assoc is None or assoc.status != "active":
                 self.sample_dropped_count += 1
                 self.counters["dropped_samples"] += 1
                 return
-        if self.sample_producer._sample_index >= 0xFFFFFFFF and self.is_open:
-            # Retire the association before advancing the producer epoch.
-            self._handle_disconnect(Disconnect(link=self.link or 0, at_ms=self.now_ms), out)
-        sample = self.sample_producer.publish(event.value)
-        if not self.is_open:
+        if self._pending_sample is not None:
+            self.sample_coalesced_count += 1
+            self.counters["coalesced_samples"] += 1
+            out.append(ApplicationEvent("diagnostic", 1, 0, 0, b"sample_coalesced", self.now_ms))
+        self._pending_sample = sample
+        self._offer_pending_sample(out)
+
+    def _offer_pending_sample(self, out: list[Any]) -> None:
+        sample = self._pending_sample
+        if (sample is None or not self.is_open or len(self.active_submissions) >= self.adapter_slots
+                or any(transfer.service_id == 1 for transfer in self.outgoing_data.values())):
             return
-        # Construct TELEM frame (16 bytes payload)
-        payload = sample.encode_telemetry()
-        if self.association is not None:
-            seq = self._alloc_seq()
-            route, context = self._routed_fields()
-            frame = CoreFrame(
-                message_type=5,
-                options=1 | (4 if route else 0) | (0x80 if context else 0),
-                sequence=seq,
-                route=route,
-                extensions=(context,) if context else (),
-                payload=b"",
-            )
-            frame_bytes = self._encrypt_and_encode(frame, plaintext=payload)
-        else:
-            route, context = self._routed_fields()
-            frame = CoreFrame(
-                message_type=5,
-                options=(1 if route else 0) | (4 if route else 0) | (0x80 if context else 0),
-                sequence=self._alloc_seq() if route else None,
-                route=route,
-                extensions=(context,) if context else (),
-                payload=payload,
-            )
-            frame_bytes = self._encode_endpoint_frame(frame)
-        self._enqueue_tx(frame_bytes, not_after_ms=None, service_id=1, is_sample_telemetry=True, out=out)
+        try:
+            self._queue_data_transfer(1, sample.encode_telemetry(), ack_req=False, out=out)
+        except (ValueError, SecurityError):
+            return
+        if self._pending_sample is sample:
+            self._pending_sample = None
 
     def _enqueue_tx(
         self,
@@ -4289,32 +4584,32 @@ class PeerEndpoint:
         not_after_ms: Optional[int],
         service_id: int = 1,
         exchange_id: Optional[int] = None,
-        is_sample_telemetry: bool = False,
         bootstrap_attempt_id: bytes | None = None,
         recovery_seq: int | None = None,
         is_frag_status: bool = False,
         terminal_result_key: tuple[int, int, int, int] | None = None,
         terminal_result_index: int | None = None,
+        receipt_key: tuple | None = None,
         out: list[Any],
     ) -> None:
         association_h = b""
         try:
-            protected = parse_frame(raw_bytes, max_frame=self.forward_mtu)
-            if protected.security is not None:
-                selected = next((item for item in self._all_associations()
-                                 if item.peer_rx_cid == protected.security.receive_cid), None)
-                association_h = selected.h if selected is not None else b""
-        except Exception:
-            pass
+            core = parse_frame(raw_bytes, max_frame=self.forward_mtu)
+        except FrameError:
+            core = None
+        if core is not None and core.security is not None:
+            selected = next((item for item in self._all_associations()
+                             if item.peer_rx_cid == core.security.receive_cid), None)
+            association_h = selected.h if selected is not None else b""
+        data_fragment_index = (
+            core.fragment.index if core is not None and core.message_type == 7 and core.fragment is not None
+            and recovery_seq is not None else None
+        )
         if recovery_seq is None and exchange_id is not None:
             exchange = self.delivery.active_outgoing.get(exchange_id)
             if exchange is not None and exchange.selective_state is not None:
                 recovery_seq = exchange.seq
         if recovery_seq is None and not is_frag_status:
-            try:
-                core = parse_frame(raw_bytes, max_frame=self.forward_mtu)
-            except Exception:
-                core = None
             if core is not None and core.message_type in (1, 2) and core.fragment is not None:
                 result = next((item for item in self.delivery.retained_results.values()
                                if item.result_seq == core.sequence and item.service_id == service_id), None)
@@ -4349,62 +4644,6 @@ class PeerEndpoint:
                 ))
             return
 
-        if is_sample_telemetry:
-            for item in self.tx_queue:
-                if item.get("is_sample_telemetry"):
-                    item["wire_bytes"] = wire_bytes
-                    item["not_after_ms"] = not_after_ms
-                    item["service_id"] = service_id
-                    item["exchange_id"] = exchange_id
-                    self.sample_coalesced_count += 1
-                    self.counters["coalesced_samples"] += 1
-                    out.append(ApplicationEvent(
-                        kind="diagnostic",
-                        service_id=1,
-                        exchange_id=0,
-                        status=0,
-                        payload=b"sample_coalesced",
-                        at_ms=self.now_ms,
-                    ))
-                    return
-            if len(self.active_submissions) >= self.adapter_slots:
-                if len(self.tx_queue) >= self.max_queued_frames:
-                    self.sample_dropped_count += 1
-                    self.counters["dropped_samples"] += 1
-                    out.append(ApplicationEvent(
-                        kind="diagnostic",
-                        service_id=1,
-                        exchange_id=0,
-                        status=0,
-                        payload=b"sample_dropped",
-                        at_ms=self.now_ms,
-                    ))
-                    return
-                self.tx_queue.append({
-                    "wire_bytes": wire_bytes,
-                    "not_after_ms": not_after_ms,
-                    "service_id": service_id,
-                    "exchange_id": exchange_id,
-                    "is_sample_telemetry": True,
-                    "bootstrap_attempt_id": bootstrap_attempt_id,
-                    "recovery_seq": recovery_seq,
-                    "is_frag_status": is_frag_status,
-                    "association_h": association_h,
-                    "terminal_result_key": terminal_result_key,
-                    "terminal_result_index": terminal_result_index,
-                })
-                return
-            self._submit_wire(
-                wire_bytes, not_after_ms, service_id, exchange_id, out,
-                bootstrap_attempt_id=bootstrap_attempt_id,
-                recovery_seq=recovery_seq,
-                is_frag_status=is_frag_status,
-                association_h=association_h,
-                terminal_result_key=terminal_result_key,
-                terminal_result_index=terminal_result_index,
-            )
-            return
-
         if len(self.active_submissions) >= self.adapter_slots:
             if len(self.tx_queue) >= self.max_queued_frames:
                 raise RuntimeError("manifest-backed pending transmission capacity exhausted")
@@ -4419,6 +4658,8 @@ class PeerEndpoint:
                 "association_h": association_h,
                 "terminal_result_key": terminal_result_key,
                 "terminal_result_index": terminal_result_index,
+                "receipt_key": receipt_key,
+                "data_fragment_index": data_fragment_index,
             })
             if exchange_id is not None and exchange_id in self.delivery.active_outgoing:
                 self.delivery.active_outgoing[exchange_id].queued_schedule_frames += 1
@@ -4431,6 +4672,8 @@ class PeerEndpoint:
             association_h=association_h,
             terminal_result_key=terminal_result_key,
             terminal_result_index=terminal_result_index,
+            receipt_key=receipt_key,
+            data_fragment_index=data_fragment_index,
         )
 
     def _submit_wire(
@@ -4447,6 +4690,9 @@ class PeerEndpoint:
         association_h: bytes = b"",
         terminal_result_key: tuple[int, int, int, int] | None = None,
         terminal_result_index: int | None = None,
+        receipt_key: tuple | None = None,
+        data_owner: _OutgoingDataTransfer | None = None,
+        data_fragment_index: int | None = None,
     ):
         if not self.is_open:
             return
@@ -4475,6 +4721,9 @@ class PeerEndpoint:
             "association_h": association_h,
             "terminal_result_key": terminal_result_key,
             "terminal_result_index": terminal_result_index,
+            "receipt_key": receipt_key,
+            "data_owner": data_owner,
+            "data_fragment_index": data_fragment_index,
             "admitted": False,
             "cancel_requested": False,
             "cancel_emitted": False,
@@ -4528,6 +4777,8 @@ class PeerEndpoint:
                 association_h=item.get("association_h", b""),
                 terminal_result_key=item.get("terminal_result_key"),
                 terminal_result_index=item.get("terminal_result_index"),
+                receipt_key=item.get("receipt_key"),
+                data_fragment_index=item.get("data_fragment_index"),
             )
 
     def _extract_reply_to(self, frame: CoreFrame) -> Optional[tuple[int, int, int, int]]:
@@ -4682,136 +4933,244 @@ class PeerEndpoint:
                 return [self._encrypt_and_encode(frame, plaintext=payload)], own_seq
             return [self._encode_endpoint_frame(frame)], own_seq
 
+    @staticmethod
+    def _data_protection_available(assoc: SecurityAssociation | None, frames: int, plaintext: int) -> bool:
+        return assoc is None or (
+            assoc.next_send_pn + frames - 1 <= MAX_PN
+            and assoc.total_plaintext_bytes_sent + plaintext <= MAX_PLAINTEXT_BYTES
+        )
+
+    def _data_sender_available(self) -> bool:
+        limit = self.delivery.sender_slots
+        used = len(self.delivery.active_outgoing) + len(self.delivery.queue) + len(self.outgoing_data)
+        return limit is None or used < limit
+
     def _queue_data_transfer(
-        self,
-        service_id: int,
-        payload: bytes,
-        *,
-        ack_req: bool,
-        out: list[Any],
+        self, service_id: int, payload: bytes, *, ack_req: bool, out: list[Any],
+        freshness_token: bytes | None = None,
     ) -> int:
-        """Queue one locally originated DATA transfer through SELECTIVE-32 recovery."""
+        """Admit one typed logical DATA transfer before consuming sequence space."""
         assoc = self.association
-        if assoc is None or assoc.status != "active":
-            raise SecurityError("protected DATA requires an active association")
+        if not self.is_open or (self.security_policy == "SEC-1" and not self.test_only_disable_sec1
+                                and (assoc is None or assoc.status != "active" or assoc.is_expired(self.now_ms))):
+            raise SecurityError("DATA requires a live endpoint context")
         if isinstance(service_id, bool) or not isinstance(service_id, int) or service_id == 0:
             raise ValueError("DATA service_id must be a nonzero integer")
-        if not isinstance(payload, bytes):
-            raise TypeError("DATA payload must be bytes")
-        if len(payload) > self.manifest.values["limits"]["message_bytes"]:
-            raise ValueError("DATA payload exceeds the manifest message limit")
-        service = next((item for item in self.manifest.values.get("services", [])
-                        if item.get("id") == service_id), None)
-        acl = next((item for item in service.get("acl", [])
-                    if item.get("node") == self.remote_node_id), None) if service else None
-        if service is None or acl is None or "data" not in acl.get("actions", []):
-            raise AuthorizationError("peer is not authorized for DATA on this service")
-        freshness_token = None
-        if self.association is not None and service.get("freshness"):
-            freshness_token = self.active_freshness_token
+        if not isinstance(payload, bytes) or not isinstance(ack_req, bool):
+            raise TypeError("DATA requires byte payload and explicit boolean acknowledgement")
+        policy = self._data_policy.get(service_id)
+        if policy is None or "data" not in self._acl.get((self.local_node_id, service_id), ()):
+            raise AuthorizationError("local principal is not authorized to send DATA on this service")
+        if ("acknowledged" if ack_req else "best-effort") not in policy.modes:
+            raise ValueError("DATA delivery mode is not admitted on this service")
+        if len(payload) > policy.max_bytes or not self._valid_data(service_id, payload):
+            raise ValueError("DATA payload violates the admitted service schema or byte limit")
+        if policy.requires_freshness:
+            freshness_token = freshness_token or self.active_freshness_token
             if freshness_token is None:
                 raise SecurityError("freshness token required for DATA")
             if not isinstance(freshness_token, bytes) or len(freshness_token) != 16:
                 raise SecurityError("freshness token must be exactly 16 bytes")
-        sender_slots = self.delivery.sender_slots
-        active_slots = (len(self.delivery.active_outgoing) + len(self.delivery.queue)
-                        + len(self.outgoing_data))
-        if sender_slots is not None and active_slots >= sender_slots:
+        elif freshness_token is not None:
+            raise ValueError("service does not admit a DATA freshness token")
+        if not self._data_sender_available():
+            self._data_waiting_credit = True
             raise ValueError("manifest sender slots are exhausted")
-
-        chunk = self.manifest.values["limits"]["chunk_bytes"]
-        count = max(1, (len(payload) + chunk - 1) // chunk)
-        if count > self.manifest.values["limits"]["fragments"]:
-            raise ValueError("DATA payload exceeds the manifest fragment limit")
+        template = self._data_template(service_id, self.next_seq, ack_req, freshness_token)
+        count = self._data_slice_count(template, len(payload))
+        if count > self._data_fragment_limit or (
+            count > 1 and not ack_req and not policy.best_effort_fragmentation
+        ):
+            raise ValueError("DATA fragmentation exceeds the admitted service geometry")
+        if not self._data_protection_available(assoc, count, len(payload)):
+            raise SecurityError("SEC-1 record budget cannot cover the initial DATA transfer")
         seq = self._alloc_seq()
-        frames = self._build_data_frames(
-            service_id,
-            seq,
-            payload,
-            ack_req=ack_req,
-            freshness_token=freshness_token,
+        state = self._new_selective_transfer(count) if (
+            ack_req and count > 1 and self._selective_enabled(service_id)
+        ) else None
+        h = assoc.h if assoc is not None else b""
+        timing = self.manifest.values["timing"]
+        lifetime = (timing["queue_ms"] + timing["send_horizon_ms"]
+                    if ack_req else self._data_local_lifetime_ms)
+        owner = _OutgoingDataTransfer(
+            service_id, seq, self.namespace, self.local_node_id, self.local_epoch,
+            self.remote_node_id, payload, ack_req, state, freshness_token, h,
+            admitted_at_ms=self.now_ms, deadline_ms=self.now_ms + lifetime,
+            transfer_handle=self._next_data_handle, slice_count=count,
         )
-        state = (
-            self._new_selective_transfer(len(frames))
-            if ack_req and self._selective_enabled(service_id) and len(frames) > 1
-            else None
-        )
-        if state is not None:
-            self.outgoing_data[(assoc.h, seq)] = _OutgoingDataTransfer(
-                service_id=service_id,
-                seq=seq,
-                namespace=self.namespace,
-                origin=self.local_node_id,
-                epoch=assoc.local_epoch,
-                destination=self.remote_node_id,
-                payload=bytes(payload),
-                ack_req=ack_req,
-                selective_state=state,
-                freshness_token=freshness_token,
-                association_h=assoc.h,
-            )
+        self._next_data_handle += 1
+        self.outgoing_data[(h, seq)] = owner
+        out.append(ApplicationEvent("data_admitted", service_id, owner.transfer_handle, 0, b"", self.now_ms))
         if freshness_token is not None and self.active_freshness_token == freshness_token:
             self.active_freshness_token = None
-        for frame in frames:
-            self._enqueue_tx(
-                frame,
-                not_after_ms=None,
-                service_id=service_id,
-                recovery_seq=seq if state is not None else None,
-                out=out,
-            )
+        if state is None:
+            self._drive_basic_data(owner, out)
+        else:
+            for wire in self._build_data_frames(service_id, seq, payload, ack_req=ack_req,
+                                                freshness_token=freshness_token):
+                self._enqueue_tx(wire, not_after_ms=owner.deadline_ms, service_id=service_id,
+                                 recovery_seq=seq, out=out)
         return seq
 
-    def _build_data_frames(
-        self,
-        service_id: int,
-        seq: int,
-        payload: bytes,
-        *,
-        ack_req: bool = True,
-        freshness_token: bytes | None = None,
-        selected_indices: tuple[int, ...] | None = None,
-    ) -> list[bytes]:
-        """Build DATA logical transfers for independent peer recovery scenarios."""
-        exts: list[Extension] = []
+    def _data_template(self, service_id: int, seq: int, ack_req: bool,
+                       freshness_token: bytes | None) -> CoreFrame:
         route, context = self._routed_fields()
-        if context is not None:
-            exts.append(context)
-        if service_id != self.default_service or service_id == 0:
+        exts = [context] if context is not None else []
+        if service_id != self.default_service:
             exts.append(Extension(4, True, False, encode_uleb(service_id)))
-        svc_cfg = next((item for item in self.manifest.values.get("services", [])
-                        if item.get("id") == service_id), None)
-        if (self.association is not None and svc_cfg and svc_cfg.get("freshness")
-                and freshness_token is not None):
-            if not isinstance(freshness_token, bytes) or len(freshness_token) != 16:
+        if freshness_token is not None:
+            if len(freshness_token) != 16:
                 raise ValueError("S7 freshness tokens must be exactly 16 bytes")
             exts.append(Extension(6, True, False, freshness_token))
-        exts.sort(key=lambda e: e.extension_id)
-        options = 1 | (2 if ack_req else 0) | (0x80 if exts else 0) | (4 if route else 0)
-        chunk = self.manifest.values["limits"]["chunk_bytes"]
-        if len(payload) > chunk:
-            count = (len(payload) + chunk - 1) // chunk
-            frames = []
-            for index in range(count):
-                if selected_indices is not None and index not in selected_indices:
-                    continue
-                part = payload[index * chunk : (index + 1) * chunk]
-                frame = CoreFrame(
-                    7, options | 8, seq, route=route,
-                    fragment=Fragment(index, chunk, len(payload)),
-                    extensions=tuple(exts), payload=part if self.association is None else b"",
-                )
-                frames.append(self._encrypt_and_encode(frame, plaintext=part)
-                              if self.association is not None
-                              else self._encode_endpoint_frame(frame))
-            return frames
-        frame = CoreFrame(
-            7, options, seq, route=route, extensions=tuple(exts),
-            payload=payload if self.association is None else b"",
+        return self._with_none_identity(CoreFrame(
+            7, 2 if ack_req else 0, seq, route=route, extensions=tuple(exts),
+        ))
+
+    def _data_slice_count(self, template: CoreFrame, payload_length: int) -> int:
+        assoc = self.association
+        if assoc is not None:
+            template = replace(template, security=Security(self.sec_cipher, assoc.peer_rx_cid, 0))
+        if payload_length + self._data_overhead(template) <= self.forward_mtu:
+            return 1
+        chunk = self._data_chunk_bytes
+        return (payload_length + chunk - 1) // chunk
+
+    def _data_wire(self, template: CoreFrame, payload: bytes, count: int, index: int) -> bytes:
+        if count > 1:
+            chunk = self._data_chunk_bytes
+            template = replace(template, fragment=Fragment(index, chunk, len(payload)))
+            payload = payload[index * chunk : (index + 1) * chunk]
+        if self.association is not None:
+            return self._encrypt_and_encode(template, plaintext=payload)
+        return encode_frame(replace(template, payload=payload), max_frame=self.forward_mtu)
+
+    def _build_data_frames(
+        self, service_id: int, seq: int, payload: bytes, *, ack_req: bool = True,
+        freshness_token: bytes | None = None, selected_indices: tuple[int, ...] | None = None,
+    ) -> list[bytes]:
+        template = self._data_template(service_id, seq, ack_req, freshness_token)
+        count = self._data_slice_count(template, len(payload))
+        return [self._data_wire(template, payload, count, index)
+                for index in range(count) if selected_indices is None or index in selected_indices]
+
+    def _release_data(self, owner: _OutgoingDataTransfer, out: list[Any]) -> None:
+        key = (owner.association_h, owner.seq)
+        if self.outgoing_data.get(key) is owner:
+            del self.outgoing_data[key]
+            out.append(ApplicationEvent("data_credit", owner.service_id, owner.transfer_handle, 0, b"", self.now_ms))
+
+    def _report_data_tx(self, owner: _OutgoingDataTransfer, outcome: bytes, out: list[Any]) -> None:
+        if not owner.local_reported:
+            owner.local_reported = True
+            out.append(ApplicationEvent("data_tx", owner.service_id, owner.transfer_handle, 0, outcome, self.now_ms))
+
+    def _drive_basic_data(self, owner: _OutgoingDataTransfer, out: list[Any]) -> None:
+        assoc = self.association
+        context = assoc.h if assoc is not None else b""
+        if (self.now_ms >= owner.deadline_ms or context != owner.association_h or not self.is_open):
+            owner.stopped = True
+        if owner.submitted_handle is not None:
+            if owner.stopped:
+                sub = self.active_submissions.get(owner.submitted_handle)
+                if sub is not None and not sub["cancel_requested"]:
+                    sub["cancel_requested"] = True
+                    sub["settle_by_ms"] = self.now_ms + self._data_settle_ms
+                    if sub["admitted"]:
+                        out.append(Cancel(owner.submitted_handle, sub["generation"], self.now_ms))
+                        sub["cancel_emitted"] = True
+                if (sub is not None and sub.get("settle_by_ms") is not None
+                        and self.now_ms > sub["settle_by_ms"] and not sub.get("settle_reported")):
+                    sub["settle_reported"] = True
+                    out.append(ApplicationEvent("diagnostic", owner.service_id, owner.transfer_handle,
+                                                0, b"data_settlement_overdue", self.now_ms))
+            return
+        if owner.stopped or owner.peer_accepted:
+            self._report_data_tx(owner, b"possible" if owner.possibly_transmitted else b"unsent", out)
+            self._release_data(owner, out)
+            return
+        if len(self.active_submissions) >= self.adapter_slots:
+            return
+        if owner.retry_after_ms is not None:
+            if self.now_ms < owner.retry_after_ms:
+                return
+            owner.retry_after_ms = None
+        template = self._data_template(owner.service_id, owner.seq, owner.ack_req, owner.freshness_token)
+        count = owner.slice_count
+        if owner.next_slice >= count:
+            return
+        slice_length = len(owner.payload) if count == 1 else min(
+            self._data_chunk_bytes, len(owner.payload) - owner.next_slice * self._data_chunk_bytes
         )
-        return [self._encrypt_and_encode(frame, plaintext=payload)
-                if self.association is not None
-                else self._encode_endpoint_frame(frame)]
+        if not self._data_protection_available(assoc, 1, slice_length):
+            owner.stopped = True
+            self._report_data_tx(owner, b"possible" if owner.possibly_transmitted else b"unsent", out)
+            self._release_data(owner, out)
+            return
+        wire = self._data_wire(template, owner.payload, count, owner.next_slice)
+        if self.binding_kind == "stream-r":
+            wire = encode_stream_r(wire, max_core=self.forward_mtu, max_encoded=self.encoded_mtu)
+        owner.slice_attempts += 1
+        owner.submitted_handle = self.next_handle
+        self._submit_wire(wire, owner.deadline_ms, owner.service_id, None, out,
+                          association_h=owner.association_h, data_owner=owner)
+
+    def _settle_basic_data(self, owner: _OutgoingDataTransfer, outcome: str, out: list[Any]) -> None:
+        owner.submitted_handle = None
+        if outcome in {"transmitted", "possibly_transmitted"}:
+            owner.possibly_transmitted = True
+        if outcome == "transmitted" or (owner.ack_req and outcome == "possibly_transmitted"):
+            if outcome == "transmitted":
+                owner.confirmed_slices.add(owner.next_slice)
+            owner.next_slice += 1
+            owner.slice_attempts = 0
+            if owner.next_slice == owner.slice_count:
+                if len(owner.confirmed_slices) == owner.slice_count:
+                    self._report_data_tx(owner, b"transmitted", out)
+                starts = self.manifest.values["timing"]["burst_starts_ms"]
+                owner.burst_index += 1
+                if owner.ack_req and owner.burst_index < len(starts) and not owner.peer_accepted:
+                    owner.next_slice = 0
+                    owner.retry_after_ms = max(self.now_ms + 1, owner.admitted_at_ms + starts[owner.burst_index])
+                elif not owner.ack_req:
+                    owner.stopped = True
+        elif (outcome in {"busy", "failed_unsent"} and not owner.stopped
+                and owner.slice_attempts < self._data_local_attempts):
+            owner.retry_after_ms = self.now_ms + 1
+        else:
+            owner.stopped = True
+        self._drive_basic_data(owner, out)
+
+    def _selective_data_owner(self, submission: dict) -> _OutgoingDataTransfer | None:
+        if submission.get("data_fragment_index") is None:
+            return None
+        return self.outgoing_data.get((submission["association_h"], submission["recovery_seq"]))
+
+    def _stop_selective_data(self, owner: _OutgoingDataTransfer, out: list[Any]) -> None:
+        owner.selective_state.terminate()
+        self._retire_selective_attempts(owner.seq, out, association_h=owner.association_h)
+        if any(self._selective_data_owner(item) is owner for item in self.active_submissions.values()):
+            return
+        self._report_data_tx(owner, b"possible" if owner.possibly_transmitted else b"unsent", out)
+        self._release_data(owner, out)
+
+    def _settle_selective_data(self, owner: _OutgoingDataTransfer, index: int,
+                               outcome: str, out: list[Any]) -> None:
+        if outcome in {"transmitted", "possibly_transmitted"}:
+            owner.possibly_transmitted = True
+            if outcome == "transmitted":
+                owner.confirmed_slices.add(index)
+            if len(owner.confirmed_slices) == owner.slice_count:
+                self._report_data_tx(owner, b"transmitted", out)
+            if not owner.selective_state.terminal:
+                self._settle_selective_frame(owner.seq, owner.association_h, out)
+                return
+        self._stop_selective_data(owner, out)
+
+    def _pump_basic_data(self, out: list[Any]) -> None:
+        for owner in tuple(self.outgoing_data.values()):
+            if owner.selective_state is None:
+                self._drive_basic_data(owner, out)
+        self._offer_pending_sample(out)
 
     def _build_err_frame(
         self,

@@ -9,17 +9,17 @@ from dmp_peer.frame import (
 class FrameTests(unittest.TestCase):
     def test_minimal_packet_and_golden_crc(self):
         self.assertEqual(crc32c(b"123456789"), 0xE3069283)
-        raw = bytes.fromhex("45 04 10 01 AA BB A3 D5 0E BD")
+        raw = bytes.fromhex("47 04 10 01 AA BB 60 75 82 66")
         parsed = parse_frame(raw)
-        self.assertEqual(parsed.message_type, 5)
+        self.assertEqual(parsed.message_type, 7)
         self.assertIsNone(parsed.sequence)
         self.assertEqual(parsed.payload, b"\xaa\xbb")
         self.assertEqual(encode_frame(parsed), raw)
 
-    def test_published_minimal_telemetry_bytes(self):
-        raw = bytes.fromhex("45 02 AA BB")
+    def test_published_minimal_best_effort_data_bytes(self):
+        raw = bytes.fromhex("47 02 AA BB")
         parsed = parse_frame(raw)
-        self.assertEqual(parsed.message_type, 5)
+        self.assertEqual(parsed.message_type, 7)
         self.assertIsNone(parsed.sequence)
         self.assertEqual(parsed.payload, bytes.fromhex("AA BB"))
         self.assertEqual(encode_frame(parsed), raw)
@@ -50,7 +50,7 @@ class FrameTests(unittest.TestCase):
         malformed = (
             bytes.fromhex("47 05 20 04 00"),  # reserved descriptor flags
             bytes.fromhex("47 05 20 02 00"),  # schema version without schema
-            bytes.fromhex("45 04 10 02"),  # unsupported core integrity descriptor
+            bytes.fromhex("47 04 10 02"),  # unsupported core integrity descriptor
         )
         for raw in malformed:
             with self.subTest(raw=raw), self.assertRaises(FrameError):
@@ -73,8 +73,8 @@ class FrameTests(unittest.TestCase):
                 decode_uleb(invalid)
 
     def test_bad_header_lengths_types_and_options(self):
-        for raw in (b"", b"\x00\x02", b"\x45\x01", b"\x45\x03\x00", b"\x45\x03\x00",
-                    b"\x49\x02", b"\x40\x02", b"\x45\x03\x08"):
+        for raw in (b"", b"\x00\x02", b"\x47\x01", b"\x47\x03\x00", b"\x47\x03\x00",
+                    b"\x49\x02", b"\x40\x02", b"\x47\x03\x08"):
             with self.subTest(raw=raw), self.assertRaises(FrameError):
                 parse_frame(raw)
 
@@ -131,7 +131,7 @@ class FrameTests(unittest.TestCase):
             encode_frame(malformed)
 
     def test_core_crc_is_verified(self):
-        wire = encode_frame(CoreFrame(5, sequence=1, integrity=1, payload=b"\xaa"))
+        wire = encode_frame(CoreFrame(7, sequence=1, integrity=1, payload=b"\xaa"))
         self.assertEqual(parse_frame(wire).payload, b"\xaa")
         with self.assertRaisesRegex(FrameError, "CRC32C"):
             parse_frame(wire[:-1] + bytes((wire[-1] ^ 1,)))
