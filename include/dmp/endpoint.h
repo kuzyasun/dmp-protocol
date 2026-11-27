@@ -29,7 +29,7 @@ struct dmp_hs_admission;
 
 typedef enum {
     DMP_ENDPOINT_REQUEST = 1,
-    DMP_ENDPOINT_RESULT = 2,
+    DMP_ENDPOINT_RESULT = 2, /* Terminal RSP, including application-defined STATUS. */
     DMP_ENDPOINT_ASSEMBLED = 4,
     /* Local reliable REQ ended without a result. possibly-sent is unknown. */
     DMP_ENDPOINT_UNKNOWN = 5,
@@ -47,7 +47,9 @@ typedef enum {
     DMP_ENDPOINT_DATA_CREDIT = 12,
     /* A best-effort DATA submission exceeded its adapter settlement bound.
      * Identifies the original transfer. The adapter still owns the frame. */
-    DMP_ENDPOINT_DATA_SETTLEMENT_OVERDUE = 13
+    DMP_ENDPOINT_DATA_SETTLEMENT_OVERDUE = 13,
+    DMP_ENDPOINT_APPLICATION_ERROR = 14, /* Terminal application ERR, STATUS >= 64. */
+    DMP_ENDPOINT_REJECTED = 15           /* Protocol rejection ERR, STATUS 1..7. */
 } dmp_endpoint_event;
 
 typedef enum {
@@ -64,8 +66,8 @@ typedef struct {
     uint32_t service_id;
     uint32_t wire_status;
     dmp_data_local_outcome data_local_outcome;
-    /* Peer source for REQUEST, RESULT and DATA. Own request key for UNKNOWN.
-     * Association identity is this origin, not a CID. */
+    /* Peer source for REQUEST, RESULT, APPLICATION_ERROR and DATA. Own
+     * request key for REJECTED, UNKNOWN and LOCAL_UNSENT. */
     dmp_message_key source;
     /* Borrows the input packet, decoder, opened plaintext or assembly
      * until this callback returns. Copy the bytes here to retain them. */
@@ -436,16 +438,21 @@ dmp_status dmp_endpoint_validate_association(const dmp_endpoint *endpoint,
                                              dmp_identity_handle association,
                                              uint32_t namespace_id, uint32_t origin_id);
 
-/* Unfragmented reliable REQ. Payload must fit in one core frame. Copies on
- * success. A second live operation that exceeds the admitted queue returns the
- * reliability status (DMP_BUSY or DMP_QUOTA_EXHAUSTED) and changes nothing. */
+/* Submit a reliable REQ with a payload that fits the admitted frame or fragment
+ * geometry. DMP_OK copies the payload and assigns a handle. Each admitted REQ
+ * produces one terminal notice with that handle, peer generation and service:
+ * RESULT, APPLICATION_ERROR, REJECTED, UNKNOWN or LOCAL_UNSENT. Remote outcomes
+ * preserve wire_status. RESULT and APPLICATION_ERROR borrow the result body;
+ * the other outcomes have an empty payload. ACK receipts and late results
+ * do not produce a terminal notice. Local outcomes may wait for a pending
+ * transport completion. A failed submit creates no request or notice. */
 dmp_status dmp_endpoint_submit_req(dmp_endpoint *endpoint, uint32_t service_id,
                                    dmp_bytes payload, dmp_time_ms now,
                                    dmp_reliability_handle *out);
 dmp_status dmp_endpoint_submit_req_to(dmp_endpoint *endpoint, dmp_peer_handle peer,
                                       uint32_t service_id, dmp_bytes payload,
                                       dmp_time_ms now, dmp_reliability_handle *out);
-/* Freshness-bearing reliable REQ. token must be exactly 16 bytes. */
+/* Freshness-bearing variant of the same reliable REQ. token must be 16 bytes. */
 dmp_status dmp_endpoint_submit_req_fresh(dmp_endpoint *endpoint, uint32_t service_id,
                                          dmp_bytes payload, dmp_bytes token,
                                          dmp_time_ms now,

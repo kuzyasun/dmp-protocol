@@ -161,6 +161,9 @@ typedef struct {
     int accepts;
     int results;
     uint32_t last_status;
+    dmp_endpoint_event last_result_event;
+    uint32_t request_rejections;
+    dmp_endpoint_notice last_rejection;
     dmp_reliability_handle result_request;
     unsigned sample_update_attempts;
     int sample_update_status;
@@ -522,9 +525,11 @@ static void on_notice(void *user, const dmp_endpoint_notice *notice) {
     }
     return;
   }
-  if (notice->event == DMP_ENDPOINT_RESULT) {
+  if (notice->event == DMP_ENDPOINT_RESULT ||
+      notice->event == DMP_ENDPOINT_APPLICATION_ERROR) {
     self->app.results++;
     self->app.last_status = notice->wire_status;
+    self->app.last_result_event = notice->event;
     self->app.result_request = notice->request;
     self->app.result_n = notice->payload.size <= sizeof self->app.result
                              ? notice->payload.size
@@ -532,7 +537,7 @@ static void on_notice(void *user, const dmp_endpoint_notice *notice) {
     if (self->app.result_n != 0U && notice->payload.data != NULL) {
       memcpy(self->app.result, notice->payload.data, self->app.result_n);
     }
-    if (self->sample_state != NULL) {
+    if (notice->event == DMP_ENDPOINT_RESULT && self->sample_state != NULL) {
       self->app.sample_update_attempts++;
       self->app.sample_update_status =
           sample_accept_read_result(self->sample_state, &self->app,
@@ -542,6 +547,12 @@ static void on_notice(void *user, const dmp_endpoint_notice *notice) {
       self->app.drop_result_receipt = 0;
       self->wire.drop_remaining = 1;
     }
+    return;
+  }
+  if (notice->event == DMP_ENDPOINT_REJECTED) {
+    self->app.request_rejections++;
+    self->app.last_rejection = *notice;
+    self->app.last_rejection.payload.data = NULL;
     return;
   }
   if ((notice->event == DMP_ENDPOINT_DATA && notice->service_id == 1U)) {
@@ -3709,6 +3720,7 @@ static int test_protected_sample_no_sample(void)
     CHECK(deliver_all(&left, &right, now) == 0);
     CHECK(right.app.results == 1);
     CHECK(right.app.last_status == 64U);
+    CHECK(right.app.last_result_event == DMP_ENDPOINT_APPLICATION_ERROR);
     CHECK(right.app.result_n == 0U);
     right.wire.now = now;
     CHECK(dmp_endpoint_poll(&right.endpoint, now) == DMP_OK);
@@ -3723,6 +3735,7 @@ static int test_protected_sample_no_sample(void)
     CHECK(left.app.accepts == 2);
     CHECK(right.app.results == 2);
     CHECK(right.app.last_status == 0U);
+    CHECK(right.app.last_result_event == DMP_ENDPOINT_RESULT);
     CHECK(right.app.result_n == sizeof READ_RSP);
     CHECK(memcmp(right.app.result, READ_RSP, sizeof READ_RSP) == 0);
     close_session(&env);
@@ -7119,9 +7132,84 @@ static int test_protected_err_status_contract(void)
     CHECK(wire_status == 64U);
     CHECK(deliver_all(&left, &right, now) == 0);
     CHECK(right.app.results == 1 && right.app.last_status == 64U && right.app.result_n == 0U);
+    CHECK(right.app.last_result_event == DMP_ENDPOINT_APPLICATION_ERROR);
     right.wire.now = now;
     CHECK(dmp_endpoint_poll(&right.endpoint, now) == DMP_OK);
     CHECK(deliver_all(&right, &left, now) == 0);
+    close_session(&env);
+    return 0;
+}
+
+static int test_protected_request_rejection_outcomes(void)
+{
+    const noise_fixture_probe_fixture_t *fixture = find_fixture("nnpsk0");
+    session env;
+    port_ctx port;
+    uint32_t index = 0U;
+    const uint8_t read = SAMPLE1_READ;
+    dmp_time_ms now = 20000U;
+
+    if (fixture == NULL || !make_pair(&env, &port, fixture, NULL, NULL, 0) ||
+        !drive_nn(&env, &index) || !activate(&env, index)) {
+        close_session(&env);
+        return 1;
+    }
+    g_validate_sample1_requests = 1;
+    if (boot_node(&left, 1, 64U, 16U, now) != 0 ||
+        boot_node(&right, 0, 64U, 16U, now) != 0) {
+        g_validate_sample1_requests = 0;
+        close_session(&env);
+        return 1;
+    }
+    g_validate_sample1_requests = 0;
+    CHECK(bind_pair(&env, index) == 0);
+
+    for (uint32_t reason = 1U; reason <= 7U; reason++) {
+        const dmp_endpoint_notice *notice = &right.app.last_rejection;
+        dmp_reliability_handle request;
+        dmp_message_key key;
+        int delivered;
+
+        right.wire.now = now;
+        right.wire.synchronous_completion = reason == 1U;
+        CHECK(dmp_endpoint_submit_req(&right.endpoint, 1U, span(&read, sizeof read), now,
+                                      &request) == DMP_OK);
+        key = right.senders[request.slot].own;
+        CHECK(dmp_endpoint_poll(&right.endpoint, now) == DMP_OK && right.wire.n == 1);
+        g_sample1_forced_status = reason;
+        delivered = deliver_all(&right, &left, now);
+        g_sample1_forced_status = 0U;
+        CHECK(delivered == 0 && left.app.accepts == 0);
+        left.wire.now = now;
+        CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK && left.wire.n == 1);
+
+        if (reason == 1U) {
+            /* Hold the first ERR so the requester retries. The retained
+             * rejection sends a second ERR with fresh security metadata. */
+            now += right.endpoint.profile.response_timeout_ms;
+            right.wire.now = now;
+            right.wire.synchronous_completion = 0;
+            CHECK(dmp_endpoint_poll(&right.endpoint, now) == DMP_OK && right.wire.n == 1);
+            CHECK(deliver_all(&right, &left, now) == 0 && left.app.accepts == 0);
+            left.wire.now = now;
+            CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK && left.wire.n == 2);
+        }
+
+        CHECK(right.wire.pending_count == 1U);
+        CHECK(deliver_all(&left, &right, now) == 0);
+        CHECK(right.app.request_rejections == reason && right.app.results == 0);
+        CHECK(notice->service_id == 1U && notice->wire_status == reason && notice->payload.size == 0U);
+        CHECK(same_handle(notice->request, request) && message_key_equal(notice->source, key));
+        CHECK(notice->peer.slot == request.peer.slot && notice->peer.generation == request.peer.generation);
+        CHECK(notice->request.peer.slot == request.peer.slot &&
+              notice->request.peer.generation == request.peer.generation);
+        CHECK(right.wire.pending_count == 1U);
+        CHECK(complete_pending_completions(&right.wire, now) == 0);
+        CHECK(dmp_endpoint_poll(&right.endpoint, now) == DMP_OK && right.wire.n == 0);
+        CHECK(right.app.request_rejections == reason && right.app.unknowns == 0 &&
+              right.app.local_unsent == 0);
+        now++;
+    }
     close_session(&env);
     return 0;
 }
@@ -9902,6 +9990,7 @@ int main(int argc, char **argv) {
   }
   if (strcmp(name, "err_status_contract") == 0 || strcmp(name, "all") == 0) {
     failed |= test_protected_err_status_contract();
+    failed |= test_protected_request_rejection_outcomes();
   }
   if (strcmp(name, "validator_duplicate_skipped") == 0 || strcmp(name, "all") == 0) {
     failed |= test_validator_duplicate_skipped();

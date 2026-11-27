@@ -815,8 +815,11 @@ static void on_endpoint_notice(void *user, const dmp_endpoint_notice *notice)
                (unsigned)notice->payload.size);
     } else if (notice->event == DMP_ENDPOINT_RESULT) {
         printf("{\"event\":\"rx_result\",\"session\":\"%s\",\"peer_handle\":%u,"
-               "\"service_id\":%" PRIu32 ",\"wire_status\":%" PRIu32 ",\"bytes\":%u}\n",
-               session, (unsigned)notice->peer.slot, notice->service_id,
+               "\"peer_generation\":%" PRIu64 ",\"service_id\":%" PRIu32 ","
+               "\"request_slot\":%" PRIu32 ",\"request_generation\":%" PRIu64 ","
+               "\"wire_status\":%" PRIu32 ",\"bytes\":%u}\n",
+               session, (unsigned)notice->peer.slot, notice->peer.generation,
+               notice->service_id, notice->request.slot, notice->request.generation,
                notice->wire_status, (unsigned)notice->payload.size);
         if (notice->service_id == QUAL_SERVICE_SAMPLE1 &&
             notice->wire_status == 0U && notice->payload.data != NULL &&
@@ -830,6 +833,23 @@ static void on_endpoint_notice(void *user, const dmp_endpoint_notice *notice)
                    load_u32_le(notice->payload.data + 9U),
                    load_u32_le(notice->payload.data + 13U));
         }
+    } else if (notice->event == DMP_ENDPOINT_APPLICATION_ERROR ||
+               notice->event == DMP_ENDPOINT_REJECTED || notice->event == DMP_ENDPOINT_UNKNOWN ||
+               notice->event == DMP_ENDPOINT_LOCAL_UNSENT) {
+        const char *event;
+        switch (notice->event) {
+        case DMP_ENDPOINT_APPLICATION_ERROR: event = "rx_application_error"; break;
+        case DMP_ENDPOINT_REJECTED: event = "rx_request_rejected"; break;
+        case DMP_ENDPOINT_UNKNOWN: event = "request_unknown"; break;
+        default: event = "request_local_unsent"; break;
+        }
+        printf("{\"event\":\"%s\",\"session\":\"%s\",\"peer_handle\":%u,"
+               "\"peer_generation\":%" PRIu64 ",\"service_id\":%" PRIu32 ","
+               "\"request_slot\":%" PRIu32 ",\"request_generation\":%" PRIu64 ","
+               "\"wire_status\":%" PRIu32 ",\"bytes\":%u}\n",
+               event, session, (unsigned)notice->peer.slot, notice->peer.generation,
+               notice->service_id, notice->request.slot, notice->request.generation,
+               notice->wire_status, (unsigned)notice->payload.size);
     } else if (notice->event == DMP_ENDPOINT_DATA && notice->service_id == QUAL_SERVICE_SAMPLE1) {
         printf("{\"event\":\"sample1_data\",\"session\":\"%s\",\"peer_handle\":%u,"
                "\"service_id\":%" PRIu32 ",\"bytes\":%u}\n",
@@ -2502,7 +2522,9 @@ static void handle_command(const char *line)
                                                  (dmp_bytes){ req_body, 1U },
                                                  now, &req_h);
         printf("{\"event\":\"sample_read_submitted\",\"session\":\"%s\",\"peer_handle\":%u,"
-               "\"status\":%d}\n", session, h, (int)s);
+               "\"peer_generation\":%" PRIu64 ",\"request_slot\":%" PRIu32 ","
+               "\"request_generation\":%" PRIu64 ",\"status\":%d}\n",
+               session, h, req_h.peer.generation, req_h.slot, req_h.generation, (int)s);
     } else if (strncmp(line, "V2_FRAME ", 9U) == 0) {
         unsigned int h = 0;
         if (sscanf(line, "V2_FRAME %u %c", &h, &extra) != 1) {

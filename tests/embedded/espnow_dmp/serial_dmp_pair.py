@@ -34,6 +34,9 @@ from serial_dmp_common import (
     SerialDeviceSession,
     create_evidence_dir,
     default_serial_factory,
+    matches_sample_read_outcome,
+    require_sample_read_identity,
+    require_sample_read_response,
     service2_frame_count,
     validate_nvs_check,
     validate_resources_event,
@@ -211,13 +214,18 @@ def validate_dmp_pair_events(
             "C3 SAMPLE-1 READ submission failed with DMP status "
             f"{sample_submits[-1].get('status')!r}"
         )
+    require_sample_read_identity(sample_submits[-1], "C3")
 
-    sample_results = [e for e in by_side["c3"] if e.get("event") == "rx_result" and e.get("service_id") == 1]
-    if not sample_results or sample_results[-1].get("wire_status") != 0:
+    sample_results = [e for e in by_side["c3"] if matches_sample_read_outcome(e, sample_submits[-1])]
+    for outcome in sample_results:
+        require_sample_read_response(outcome, "C3")
+    if len(sample_results) > 1:
+        raise DmpTestError("C3 reader must receive exactly one SAMPLE-1 outcome per READ")
+    if not sample_results or sample_results[0].get("wire_status") != 0:
         raise DmpTestError("C3 reader did not receive successful SAMPLE-1 result")
-    if sample_results[-1].get("bytes") != 17:
+    if sample_results[0].get("bytes") != 17:
         raise DmpTestError(
-            f"SAMPLE-1 READ result bytes mismatch: expected 17 (DMP_SAMPLE1_READ_BYTES), got {sample_results[-1].get('bytes')}"
+            f"SAMPLE-1 READ result bytes mismatch: expected 17 (DMP_SAMPLE1_READ_BYTES), got {sample_results[0].get('bytes')}"
         )
     decoded_sample_results = [
         e for e in by_side["c3"]
@@ -586,17 +594,29 @@ def run_dmp_pair(
 
         # 7. SAMPLE_READ on C3 reader
         s3_sample_start = s3_dev.event_count
+        c3_sample_start = c3_dev.event_count
         c3_dev.send_command("SAMPLE_READ 0")
         sample_submit = c3_dev.wait_for_event(
             lambda e: e.get("event") == "sample_read_submitted" and e.get("session") == session,
             timeout=timeout,
             desc="sample_read_submitted on C3",
+            start_index=c3_sample_start,
         )
         if sample_submit.get("status") != 0:
             raise DmpTestError(
                 "C3 SAMPLE-1 READ submission failed with DMP status "
                 f"{sample_submit.get('status')!r}"
             )
+        require_sample_read_identity(sample_submit, "C3")
+        sample_result = c3_dev.wait_for_event(
+            lambda e: matches_sample_read_outcome(e, sample_submit),
+            timeout=timeout,
+            desc="SAMPLE-1 READ outcome on C3",
+            start_index=c3_sample_start,
+        )
+        require_sample_read_response(sample_result, "C3")
+        if sample_result.get("wire_status") != 0 or sample_result.get("bytes") != 17:
+            raise DmpTestError("C3 SAMPLE-1 READ returned an unsuccessful or malformed result")
         s3_sample_request = s3_dev.wait_for_event(
             lambda e: (
                 e.get("event") == "rx_request"
@@ -613,17 +633,6 @@ def run_dmp_pair(
             index for index in range(s3_sample_start, len(s3_events_after_request))
             if s3_events_after_request[index] is s3_sample_request
         )
-        sample_result = c3_dev.wait_for_event(
-            lambda e: (
-                e.get("event") == "rx_result"
-                and e.get("session") == session
-                and e.get("service_id") == 1
-            ),
-            timeout=timeout,
-            desc="rx_result on C3",
-        )
-        if sample_result.get("wire_status") != 0 or sample_result.get("bytes") != 17:
-            raise DmpTestError("C3 SAMPLE-1 READ returned an unsuccessful or malformed result")
         s3_sample_tx = s3_dev.wait_for_event(
             lambda e: (
                 e.get("event") == "tx_done"

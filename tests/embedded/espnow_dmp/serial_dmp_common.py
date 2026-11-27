@@ -56,6 +56,52 @@ class DmpTestError(RuntimeError):
     """Firmware qualification failed or produced invalid/inconclusive evidence."""
 
 
+def _sample_read_identity(event: dict[str, Any]) -> tuple[int, int, int, int] | None:
+    peer_handle = event.get("peer_handle")
+    peer_generation = event.get("peer_generation")
+    request_slot = event.get("request_slot")
+    request_generation = event.get("request_generation")
+    if (
+        type(peer_handle) is int and peer_handle >= 0
+        and type(peer_generation) is int and peer_generation > 0
+        and type(request_slot) is int and request_slot >= 0
+        and type(request_generation) is int and request_generation > 0
+    ):
+        return peer_handle, peer_generation, request_slot, request_generation
+    return None
+
+
+def require_sample_read_identity(submission: dict[str, Any], side: str) -> None:
+    if _sample_read_identity(submission) is None:
+        raise DmpTestError(f"{side} SAMPLE-1 READ submission is missing a valid request identity")
+
+
+def matches_sample_read_outcome(event: dict[str, Any], submission: dict[str, Any]) -> bool:
+    if event.get("event") not in (
+        "rx_result", "rx_application_error", "rx_request_rejected",
+        "request_unknown", "request_local_unsent",
+    ) or event.get("service_id") != 1:
+        return False
+    if event.get("session") != submission.get("session"):
+        return False
+    identity = _sample_read_identity(submission)
+    return identity is not None and _sample_read_identity(event) == identity
+
+
+def require_sample_read_response(event: dict[str, Any], side: str) -> None:
+    outcome = event.get("event")
+    if outcome == "rx_result":
+        return
+    reason = (
+        f" (wire_status={event.get('wire_status')})"
+        if outcome in ("rx_application_error", "rx_request_rejected") else ""
+    )
+    raise DmpTestError(
+        f"{side} SAMPLE-1 READ ended with {outcome}{reason} "
+        f"on peer handle {event.get('peer_handle')}"
+    )
+
+
 @dataclass(frozen=True)
 class DeviceSpec:
     side: str

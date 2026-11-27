@@ -69,6 +69,9 @@ def append_passing_sample1_reads(
                 "event": "sample_read_submitted",
                 "session": session,
                 "peer_handle": 0,
+                "peer_generation": 1,
+                "request_slot": 0,
+                "request_generation": 1,
                 "status": 0,
             }),
             ("s3", {
@@ -82,6 +85,9 @@ def append_passing_sample1_reads(
                 "event": "rx_result",
                 "session": session,
                 "peer_handle": 0,
+                "peer_generation": 1,
+                "request_slot": 0,
+                "request_generation": 1,
                 "service_id": 1,
                 "wire_status": 0,
                 "bytes": 17,
@@ -794,6 +800,17 @@ class TestDmpThreePeer(unittest.TestCase):
             for side, event in make_passing_three_peer_events()
         ]
         with self.assertRaisesRegex(DmpTestError, "SAMPLE-1 READ requests were not mapped one-to-one"):
+            validate_dmp_four_events(events, "three_peer_serial", 3, 4096, SESSION)
+
+    def test_reports_reader_rejection_before_missing_producer_acceptance(self):
+        events = []
+        for side, event in make_passing_three_peer_events():
+            if side == "s3" and event.get("event") == "rx_request" and event.get("peer_handle") == 1:
+                continue
+            if side == "c3_1" and event.get("event") == "rx_result":
+                event = {**event, "event": "rx_request_rejected", "wire_status": 7, "bytes": 0}
+            events.append((side, event))
+        with self.assertRaisesRegex(DmpTestError, "c3_1.*rx_request_rejected.*wire_status=7"):
             validate_dmp_four_events(events, "three_peer_serial", 3, 4096, SESSION)
 
     def test_rejects_failed_sample1_response_transport(self):

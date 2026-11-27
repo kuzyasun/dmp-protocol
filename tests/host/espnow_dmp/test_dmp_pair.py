@@ -15,6 +15,7 @@ from serial_dmp_common import (
     PAIR_PEER_NODE_ID,
     DmpTestError,
     RETRY_2_PROFILE_HASH,
+    matches_sample_read_outcome,
     validate_entropy_diagnostic_event,
     validate_ready_event,
     validate_resources_event,
@@ -24,6 +25,9 @@ from serial_dmp_pair import run_dmp_pair, validate_dmp_pair_events
 S3_MAC = "28:37:2f:75:5d:64"
 C3_MAC = "20:6e:f1:b0:f0:2c"
 SESSION = "0123456789abcdef"
+SAMPLE_READ_IDENTITY = {
+    "peer_handle": 0, "peer_generation": 2, "request_slot": 0, "request_generation": 3,
+}
 
 
 def make_ready(target: str, mac: str, espnow_version: int = 2) -> dict:
@@ -128,8 +132,10 @@ def make_passing_pair_events(
         ("s3", {"event": "handshake_done", "session": session, "peer_mac": C3_MAC, "peer_handle": 0, "status": "success", "elapsed_us": 50000}),
         ("c3", {"event": "handshake_ready_submit", "session": session, "peer_mac": S3_MAC, "peer_handle": 0, "accepted": True, "status": 0, "status_name": "accepted"}),
         ("c3", {"event": "handshake_done", "session": session, "peer_mac": S3_MAC, "peer_handle": 0, "status": "success", "elapsed_us": 51000}),
-        ("c3", {"event": "sample_read_submitted", "session": session, "peer_handle": 0, "status": 0}),
-        ("c3", {"event": "rx_result", "session": session, "peer_handle": 0, "service_id": 1, "wire_status": 0, "bytes": 17}),
+        ("c3", {"event": "sample_read_submitted", "session": session, "status": 0,
+                **SAMPLE_READ_IDENTITY}),
+        ("c3", {"event": "rx_result", "session": session, "service_id": 1,
+                "wire_status": 0, "bytes": 17, **SAMPLE_READ_IDENTITY}),
         ("c3", {"event": "sample1_read_result", "session": session, "peer_handle": 0, "epoch": 1, "sample_index": 1, "sample_value": 0x11223344}),
         ("s3", {"event": "v2_frame_emitted", "session": session, "peer_handle": 0, "decoded_bytes": 256, "encoded_bytes": 258, "authenticated": False}),
         ("c3", {"event": "v2_frame_received", "session": session, "peer_handle": 0, "decoded_bytes": 256, "encoded_bytes": 258, "authenticated": False, "classification": "raw-v2-capability-probe"}),
@@ -507,11 +513,60 @@ class TestDmpPair(unittest.TestCase):
         ):
             validate_dmp_pair_events(events, 1024, SESSION)
 
+    def test_rejects_second_terminal_response_for_one_read(self):
+        events = make_passing_pair_events()
+        response = next(event for side, event in events if side == "c3" and event["event"] == "rx_result")
+        events.append(("c3", response.copy()))
+        with self.assertRaisesRegex(DmpTestError, "exactly one SAMPLE-1 outcome per READ"):
+            validate_dmp_pair_events(events, 1024, SESSION)
+
+    def test_successful_submission_requires_request_identity(self):
+        events = make_passing_pair_events()
+        submission = next(event for _, event in events if event["event"] == "sample_read_submitted")
+        for field in ("peer_handle", "peer_generation", "request_slot", "request_generation"):
+            with self.subTest(field=field):
+                value = submission.pop(field)
+                with self.assertRaisesRegex(DmpTestError, "missing a valid request identity"):
+                    validate_dmp_pair_events(events, 1024, SESSION)
+                submission[field] = value
+        submission["request_generation"] = 0
+        with self.assertRaisesRegex(DmpTestError, "missing a valid request identity"):
+            validate_dmp_pair_events(events, 1024, SESSION)
+
+    def test_outcome_requires_every_identity_field_and_exact_match(self):
+        submission = {"session": SESSION, **SAMPLE_READ_IDENTITY}
+        outcome = {**submission, "event": "rx_result", "service_id": 1}
+        self.assertTrue(matches_sample_read_outcome(outcome, submission))
+        for field in SAMPLE_READ_IDENTITY:
+            with self.subTest(field=field):
+                incomplete = outcome.copy()
+                incomplete.pop(field)
+                self.assertFalse(matches_sample_read_outcome(incomplete, submission))
+                self.assertFalse(matches_sample_read_outcome(
+                    {**outcome, field: outcome[field] + 1}, submission
+                ))
+
     def test_rejects_sample_read_wrong_bytes(self):
         events = make_passing_pair_events()
         events = [(side, {**ev, "bytes": 8} if ev.get("event") == "rx_result" else ev) for side, ev in events]
         with self.assertRaisesRegex(DmpTestError, "SAMPLE-1 READ result bytes mismatch: expected 17"):
             validate_dmp_pair_events(events, 1024, SESSION)
+
+    def test_sample_read_failure_evidence_preserves_outcome_and_wire_status(self):
+        for outcome, wire_status, reason in (
+            ("rx_application_error", 64, "rx_application_error.*wire_status=64"),
+            ("rx_request_rejected", 6, "rx_request_rejected.*wire_status=6"),
+            ("request_unknown", 0, "request_unknown"),
+            ("request_local_unsent", 0, "request_local_unsent"),
+        ):
+            with self.subTest(outcome=outcome):
+                events = [
+                    (side, {**event, "event": outcome, "wire_status": wire_status, "bytes": 0}
+                     if event.get("event") == "rx_result" else event)
+                    for side, event in make_passing_pair_events()
+                ]
+                with self.assertRaisesRegex(DmpTestError, reason):
+                    validate_dmp_pair_events(events, 1024, SESSION)
 
     def test_rejects_sample_read_failed_wire_status(self):
         events = make_passing_pair_events()

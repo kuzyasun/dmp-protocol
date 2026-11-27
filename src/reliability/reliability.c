@@ -748,6 +748,10 @@ static void apply_tx(dmp_reliability *engine, dmp_reliability_sender_slot *sende
         settle_sender(engine, sender);
         return;
     }
+    if (sender->kind == KIND_REQ && sender->receipt_seen) {
+        /* A matching receipt can arrive before this local TX completion. */
+        return;
+    }
     if (sender->kind == KIND_REJECT) {
         if (outcome == DMP_TX_FAILED_UNSENT) {
             sender->phase = DMP_REL_PHASE_QUEUED;
@@ -2071,12 +2075,14 @@ static dmp_status handle_ack(dmp_reliability *engine, dmp_message_key reply, uin
             finish_terminal_sender(engine, sender);
             return DMP_OK;
         }
-        if (!sender->receipt_seen && !sender->result_seen) {
-            sender->receipt_seen = true;
-            sender->phase = DMP_REL_PHASE_AWAIT_RESULT;
-            emit(engine, DMP_REL_EVENT_RECEIPT, sender_handle(engine, sender), sender->context,
-                 sender->own,
-                 service, 0U, empty);
+        if (!sender->result_seen) {
+            sender->possibly_sent = 1U;
+            if (!sender->receipt_seen && sender->phase != DMP_REL_PHASE_TERMINAL) {
+                sender->receipt_seen = true;
+                sender->phase = DMP_REL_PHASE_AWAIT_RESULT;
+                emit(engine, DMP_REL_EVENT_RECEIPT, sender_handle(engine, sender),
+                     sender->context, sender->own, service, 0U, empty);
+            }
         }
         return DMP_OK;
     }
@@ -2146,6 +2152,10 @@ static dmp_status handle_reply(dmp_reliability *engine, const dmp_frame_view *fr
         if (sender == NULL) {
             return DMP_OK;
         }
+        if (sender->phase == DMP_REL_PHASE_TERMINAL) {
+            sender->possibly_sent = 1U;
+            return DMP_OK;
+        }
         emit(engine, DMP_REL_EVENT_REJECTED, correlation->request, correlation->context,
              correlation->request_key,
              service, wire_status, (dmp_bytes){0});
@@ -2164,14 +2174,23 @@ static dmp_status handle_reply(dmp_reliability *engine, const dmp_frame_view *fr
             if (sender == NULL) {
                 return DMP_OK;
             }
+            if (sender->phase == DMP_REL_PHASE_TERMINAL) {
+                /* The local outcome is pending TX settlement. Keep the late
+                 * result receipt, and use the reply as evidence of sending. */
+                sender->possibly_sent = 1U;
+                sender = NULL;
+            }
         }
         correlation->result_key = source;
         store_result_meta(engine, correlation, frame, metadata);
         correlation->result_delivered = 1U;
     }
     if (sender != NULL) {
-        emit(engine, DMP_REL_EVENT_RESULT, correlation->request, correlation->context, source,
-             service, wire_status, plaintext);
+        const dmp_reliability_event event = frame->fields.type == DMP_TYPE_ERR
+                                               ? DMP_REL_EVENT_APPLICATION_ERROR
+                                               : DMP_REL_EVENT_RESULT;
+        emit(engine, event, correlation->request, correlation->context, source, service,
+             wire_status, plaintext);
         sender->receipt_seen = true;
         confirm_sender(engine, sender);
     } else if ((!already_delivered || correlation->reserved == 0U) &&
@@ -2706,9 +2725,13 @@ static dmp_status submit_outbound(dmp_reliability *engine, uint32_t service_id,
     } else {
         status = arm_saved_fragments(engine, sender, payload.size);
         if (status != DMP_OK) {
-            /* Nothing was submitted. Report the original outcome, then free it. */
-            sender->phase = DMP_REL_PHASE_TERMINAL;
-            settle_sender(engine, sender);
+            if (kind == KIND_REQ) {
+                /* Admission failed before the request handle was published. */
+                reset_slot(sender, sizeof *sender, sender_gen);
+            } else {
+                sender->phase = DMP_REL_PHASE_TERMINAL;
+                settle_sender(engine, sender);
+            }
             return status;
         }
     }

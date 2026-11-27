@@ -21,6 +21,8 @@ from serial_dmp_common import (
     SerialDeviceSession,
     create_evidence_dir,
     default_serial_factory,
+    matches_sample_read_outcome,
+    require_sample_read_identity,
     validate_nvs_check,
     validate_ready_event,
 )
@@ -173,7 +175,9 @@ def stale_read_violation(
         if event.get("session") == session and event.get("event") == "rx_request" and event.get("service_id") == 1:
             return "S3 accepted a SAMPLE-1 request after fencing the old epoch"
     for event in c3_events:
-        if event.get("session") == session and event.get("event") in ("rx_result", "sample1_read_result"):
+        if event.get("session") == session and event.get("event") in (
+            "rx_result", "rx_application_error", "sample1_read_result",
+        ):
             if event.get("event") == "sample1_read_result" or event.get("service_id") == 1:
                 return "C3 received a SAMPLE-1 result over the stale association"
     return None
@@ -350,6 +354,7 @@ def run_live_epoch_transition(
             raise DmpTestError(
                 f"C3 could not submit stale-association SAMPLE-1 READ: {stale_submit.get('status')!r}"
             )
+        require_sample_read_identity(stale_submit, "C3")
 
         observe_until = time.monotonic() + observer_window_ms / 1000.0
         while time.monotonic() < observe_until:
@@ -371,7 +376,11 @@ def run_live_epoch_transition(
             "observed_ms": observer_window_ms,
             "producer_rx_request_count": 0,
             "reader_rx_result_count": 0,
-            "client_timeout_event_available": False,
+            "client_timeout_event_available": any(
+                event.get("event") == "request_unknown"
+                and matches_sample_read_outcome(event, stale_submit)
+                for event in c3.get_events()[c3_stale_start:]
+            ),
         }
 
         # Reboot and reinitialize only S3 to prove the transition's NVS state

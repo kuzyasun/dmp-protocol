@@ -201,21 +201,17 @@ static dmp_identity_context_config context_for(uint32_t peer_origin)
     return context;
 }
 
-static int boot_with_transport(fixture *f, uint32_t peers, dmp_tx_submission *held)
+static int boot_with_ports(fixture *f, uint32_t peers, dmp_transport transport,
+                           dmp_endpoint_notice_fn notice, void *notice_user)
 {
     dmp_config input;
     dmp_endpoint_storage storage;
     dmp_identity_context_config initial = context_for(20U);
     (void)memset(f, 0, sizeof *f);
     make_profile(&input, peers);
-    input.synchronous_completion = held == NULL;
+    input.synchronous_completion = transport.caps.synchronous_completion;
     CHECK(dmp_config_admit(&input, &f->profile) == DMP_OK);
-    f->transport.submit = held == NULL ? discard_submit : hold_submit;
-    f->transport.context = held;
-    f->transport.cancel = discard_cancel;
-    f->transport.caps.max_frame_bytes = ENCODED_MTU;
-    f->transport.caps.ownership = DMP_TX_BORROW;
-    f->transport.caps.synchronous_completion = input.synchronous_completion;
+    f->transport = transport;
     (void)memset(&storage, 0, sizeof storage);
     storage.profile = &f->profile;
     storage.framing_mode = DMP_ENDPOINT_FRAMING_PACKET;
@@ -225,7 +221,8 @@ static int boot_with_transport(fixture *f, uint32_t peers, dmp_tx_submission *he
     storage.identity_capacity = peers * 2U;
     storage.context = initial;
     storage.transport = &f->transport;
-    storage.notice = discard_notice;
+    storage.notice = notice;
+    storage.notice_user = notice_user;
     for (uint32_t i = 0U; i <= peers; i++) {
         uint32_t principal = i == 0U ? 10U : (i == 1U ? 20U : 99U + i);
         f->grants[2U * i] = (dmp_endpoint_grant){principal, 1U,
@@ -277,6 +274,17 @@ static int boot_with_transport(fixture *f, uint32_t peers, dmp_tx_submission *he
 
     CHECK(dmp_endpoint_init(&f->endpoint, &storage, 100U) == DMP_OK);
     return 0;
+}
+
+static int boot_with_transport(fixture *f, uint32_t peers, dmp_tx_submission *held)
+{
+    const dmp_transport transport = {
+        .context = held,
+        .caps = {ENCODED_MTU, DMP_TX_BORROW, held == NULL},
+        .submit = held == NULL ? discard_submit : hold_submit,
+        .cancel = discard_cancel
+    };
+    return boot_with_ports(f, peers, transport, discard_notice, NULL);
 }
 
 static int boot(fixture *f, uint32_t peers)
@@ -606,6 +614,144 @@ static int test_borrowed_fragment_probes(void)
     return 0;
 }
 
+typedef struct {
+    dmp_tx_submission held;
+    dmp_time_ms now;
+    bool first_blocked;
+    uint32_t cancellations;
+    size_t outcomes;
+    dmp_endpoint_notice notices[2];
+    uint8_t result_byte;
+} request_wire;
+
+static dmp_status request_submit(void *user, const dmp_tx_submission *submission)
+{
+    request_wire *wire = user;
+    if (wire->first_blocked && submission->peer.slot == 0U) {
+        return DMP_BUSY;
+    }
+    return hold_submit(&wire->held, submission);
+}
+
+static void complete_request_wire(request_wire *wire, dmp_tx_outcome outcome)
+{
+    const dmp_tx_submission held = wire->held;
+    memset(&wire->held, 0, sizeof wire->held);
+    held.complete(held.owner, held.token, outcome, wire->now);
+}
+
+static dmp_status request_cancel(void *user, dmp_tx_token token)
+{
+    request_wire *wire = user;
+    if (wire->held.complete == NULL || wire->held.token.slot != token.slot ||
+        wire->held.token.generation != token.generation) {
+        return DMP_STALE_HANDLE;
+    }
+    wire->cancellations++;
+    complete_request_wire(wire, DMP_TX_POSSIBLY_TRANSMITTED);
+    return DMP_OK;
+}
+
+static void capture_request_outcome(void *user, const dmp_endpoint_notice *notice)
+{
+    request_wire *wire = user;
+    if (notice->event != DMP_ENDPOINT_UNKNOWN && notice->event != DMP_ENDPOINT_RESULT &&
+        notice->event != DMP_ENDPOINT_LOCAL_UNSENT &&
+        notice->event != DMP_ENDPOINT_REJECTED && notice->event != DMP_ENDPOINT_APPLICATION_ERROR) {
+        return;
+    }
+    if (wire->outcomes < 2U) {
+        wire->notices[wire->outcomes] = *notice;
+        wire->notices[wire->outcomes].payload.data = NULL;
+        if (notice->payload.size == 1U) {
+            wire->result_byte = notice->payload.data[0];
+        }
+    }
+    wire->outcomes++;
+}
+
+static int test_request_outcome_route(void)
+{
+    fixture f;
+    request_wire wire = {.first_blocked = true};
+    const dmp_transport transport = {
+        .context = &wire,
+        .caps = {ENCODED_MTU, DMP_TX_BORROW, true},
+        .submit = request_submit,
+        .cancel = request_cancel
+    };
+    dmp_identity_context_config second_context = context_for(101U);
+    dmp_peer_handle first = {0U, 1U};
+    dmp_peer_handle second;
+    dmp_reliability_handle a;
+    dmp_reliability_handle b;
+    dmp_identity_handle a_context;
+    dmp_identity_handle b_context;
+    const uint8_t body = 0x51U;
+    const dmp_bytes payload = {&body, 1U};
+    uint8_t response[ENCODED_MTU];
+    const uint8_t trailer[4] = {0};
+    /* REPLY_TO names the original local sender and B's request sequence.
+     * CONTEXT and ORIGIN_ID name peer B at namespace 1, epoch 1101. */
+    uint8_t extensions[] = {5U, 11U, 1U, 10U, 7U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
+                            11U, 9U, 1U, 0x4DU, 0x04U, 0U, 0U, 0U, 0U, 0U, 0U,
+                            15U, 1U, 101U, 21U, 1U, 64U};
+    dmp_frame_spec spec = {0};
+    dmp_core_limits limits = {ENCODED_MTU, MESSAGE_BYTES, 16U};
+    size_t written = 0U;
+    uint32_t crc = 0U;
+
+    CHECK(boot_with_ports(&f, 2U, transport, capture_request_outcome, &wire) == 0);
+    CHECK(dmp_endpoint_add_peer(&f.endpoint, &second_context, 101U, &second) == DMP_OK);
+    CHECK(dmp_endpoint_peer_association(&f.endpoint, first, &a_context) == DMP_OK);
+    CHECK(dmp_endpoint_peer_association(&f.endpoint, second, &b_context) == DMP_OK);
+    CHECK(dmp_endpoint_submit_req_to(&f.endpoint, first, 1U, payload, 102U, &a) == DMP_OK);
+    CHECK(dmp_endpoint_submit_req_to(&f.endpoint, second, 1U, payload, 103U, &b) == DMP_OK);
+    wire.now = 103U;
+    CHECK(dmp_endpoint_poll(&f.endpoint, wire.now) == DMP_OK);
+    CHECK(wire.held.complete != NULL && wire.held.peer.slot == second.slot);
+    complete_request_wire(&wire, DMP_TX_TRANSMITTED);
+    wire.first_blocked = false;
+    wire.now = 104U;
+    CHECK(dmp_endpoint_poll(&f.endpoint, wire.now) == DMP_OK);
+    CHECK(wire.held.complete != NULL && wire.held.peer.slot == first.slot);
+    CHECK(f.senders[b.slot].own.seq < 128U);
+    extensions[12] = (uint8_t)f.senders[b.slot].own.seq;
+    spec.fields.type = DMP_TYPE_RSP;
+    spec.fields.options = DMP_OPT_SEQ | DMP_OPT_ACK_REQ | DMP_OPT_INTEGRITY | DMP_OPT_EXT;
+    spec.fields.seq = 5U;
+    spec.fields.integrity = 1U;
+    spec.extensions = (dmp_bytes){extensions, sizeof extensions};
+    spec.payload = payload;
+    spec.trailer = (dmp_bytes){trailer, sizeof trailer};
+    CHECK(dmp_core_encode(&spec, &limits, (dmp_buffer){response, sizeof response}, &written) == DMP_OK);
+    CHECK(dmp_crc32c((dmp_bytes){response, written - sizeof trailer}, &crc) == DMP_OK);
+    for (unsigned i = 0U; i < sizeof trailer; i++) {
+        response[written - sizeof trailer + i] = (uint8_t)(crc >> (i * 8U));
+    }
+    wire.now = f.senders[a.slot].result_deadline;
+    CHECK(wire.now < f.senders[b.slot].result_deadline);
+    CHECK(dmp_endpoint_rx_packet_from(&f.endpoint, second,
+                                      (dmp_bytes){response, written}, wire.now) == DMP_OK);
+    CHECK(wire.cancellations == 1U && wire.outcomes == 2U);
+    CHECK(wire.notices[0].event == DMP_ENDPOINT_UNKNOWN && wire.notices[1].event == DMP_ENDPOINT_RESULT);
+    CHECK(wire.notices[0].request.slot == a.slot && wire.notices[0].request.generation == a.generation);
+    CHECK(wire.notices[0].peer.slot == first.slot && wire.notices[0].peer.generation == first.generation);
+    CHECK(wire.notices[0].association.slot == a_context.slot &&
+          wire.notices[0].association.generation == a_context.generation);
+    CHECK(wire.notices[1].request.slot == b.slot && wire.notices[1].request.generation == b.generation);
+    CHECK(wire.notices[1].peer.slot == second.slot && wire.notices[1].peer.generation == second.generation);
+    CHECK(wire.notices[1].association.slot == b_context.slot &&
+          wire.notices[1].association.generation == b_context.generation);
+    CHECK(wire.notices[1].service_id == 1U && wire.notices[1].wire_status == 64U);
+    CHECK(wire.notices[1].source.origin.origin_id == 101U && wire.notices[1].source.seq == 5U);
+    CHECK(wire.notices[1].payload.size == 1U && wire.result_byte == body);
+    CHECK(wire.held.complete != NULL && wire.held.peer.slot == second.slot);
+    complete_request_wire(&wire, DMP_TX_TRANSMITTED);
+    CHECK(dmp_endpoint_poll(&f.endpoint, wire.now + 1U) == DMP_OK && wire.outcomes == 2U);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) {
@@ -632,6 +778,9 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "traffic") == 0) {
         return test_multi_peer_traffic() || test_borrowed_fragment_probes();
+    }
+    if (strcmp(argv[1], "request_outcome_route") == 0) {
+        return test_request_outcome_route();
     }
     return 2;
 }

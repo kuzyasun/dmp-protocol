@@ -205,6 +205,15 @@ class TestDmpEpochTransition(unittest.TestCase):
             SESSION,
         ))
 
+    def test_application_error_counts_as_acceptance_and_rejection_does_not(self):
+        event = {"session": SESSION, "service_id": 1, "bytes": 0}
+        self.assertIn("C3 received", stale_read_violation(
+            [], [{**event, "event": "rx_application_error", "wire_status": 64}], SESSION,
+        ))
+        self.assertIsNone(stale_read_violation(
+            [], [{**event, "event": "rx_request_rejected", "wire_status": 6}], SESSION,
+        ))
+
     def test_post_restart_owner_and_nvs_check_advance_after_rotation(self):
         result = validate_persisted_epoch(
             {"previous_epoch": 56, "reserved_epoch": 58, "sample_value": 0x55667788},

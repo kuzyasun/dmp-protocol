@@ -874,6 +874,21 @@ static void on_reliability_notice(void *user, const dmp_reliability_notice *noti
         endpoint->notice(endpoint->notice_user, &released);
         return;
     }
+    if (notice->event == DMP_REL_EVENT_UNKNOWN || notice->event == DMP_REL_EVENT_LOCAL_UNSENT) {
+        /* A revoked peer may retire before its recorded TX completion settles.
+         * The request's own retained route still identifies the outcome. */
+        const dmp_endpoint_notice settled = {
+            .event = notice->event == DMP_REL_EVENT_UNKNOWN ? DMP_ENDPOINT_UNKNOWN
+                                                            : DMP_ENDPOINT_LOCAL_UNSENT,
+            .peer = notice->peer,
+            .association = notice->context,
+            .request = notice->handle,
+            .service_id = notice->service_id,
+            .source = notice->key
+        };
+        endpoint->notice(endpoint->notice_user, &settled);
+        return;
+    }
     previous_slot = endpoint->active_peer_slot;
     previous_context = endpoint->reliability.selected_context;
     memset(&previous_peer, 0, sizeof previous_peer);
@@ -898,17 +913,17 @@ static void on_reliability_notice(void *user, const dmp_reliability_notice *noti
         event = DMP_ENDPOINT_REQUEST;
     } else if (notice->event == DMP_REL_EVENT_RESULT) {
         event = DMP_ENDPOINT_RESULT;
+    } else if (notice->event == DMP_REL_EVENT_APPLICATION_ERROR) {
+        event = DMP_ENDPOINT_APPLICATION_ERROR;
+    } else if (notice->event == DMP_REL_EVENT_REJECTED) {
+        event = DMP_ENDPOINT_REJECTED;
     } else if (notice->event == DMP_REL_EVENT_DATA_ACCEPTED) {
         freshness_consume_key(endpoint, notice->key, notice->service_id);
         event = DMP_ENDPOINT_DATA;
     } else if (notice->event == DMP_REL_EVENT_DATA_DELIVERED) {
         event = DMP_ENDPOINT_DATA_DELIVERED;
-    } else if (notice->event == DMP_REL_EVENT_UNKNOWN) {
-        event = DMP_ENDPOINT_UNKNOWN;
     } else if (notice->event == DMP_REL_EVENT_DATA_UNKNOWN) {
         event = DMP_ENDPOINT_DATA_UNKNOWN;
-    } else if (notice->event == DMP_REL_EVENT_LOCAL_UNSENT) {
-        event = DMP_ENDPOINT_LOCAL_UNSENT;
     } else if (notice->event == DMP_REL_EVENT_DATA_LOCAL_UNSENT) {
         event = DMP_ENDPOINT_DATA_LOCAL_UNSENT;
     } else {
@@ -1053,8 +1068,7 @@ static void on_wire_complete(void *owner, dmp_tx_token token, dmp_tx_outcome out
     void *complete_owner = NULL;
     dmp_tx_token inner;
     dmp_identity_handle context;
-    dmp_peer_handle peer;
-    bool peer_live;
+    dmp_endpoint_peer_state *peer;
     uint8_t context_retained;
     uint8_t kind;
 
@@ -1072,10 +1086,13 @@ static void on_wire_complete(void *owner, dmp_tx_token token, dmp_tx_outcome out
     inner = tx->inner_token;
     context = tx->context;
     context_retained = tx->context_retained;
-    peer = tx->peer;
-    peer_live = select_peer(endpoint, peer) == DMP_OK;
-    if (kind == KIND_DATA && peer_live) {
-        report_data_settlement(endpoint, tx, &endpoint->peers[peer.slot], when);
+    /* A cancel can complete inline during another peer's receive path. */
+    peer = tx->peer.slot < endpoint->profile.peers ? &endpoint->peers[tx->peer.slot] : NULL;
+    if (peer != NULL && (peer->live == 0U || !dmp_peer_handle_equal(peer->handle, tx->peer))) {
+        peer = NULL;
+    }
+    if (kind == KIND_DATA && peer != NULL) {
+        report_data_settlement(endpoint, tx, peer, when);
     }
     memset(tx, 0, sizeof *tx);
     endpoint->wire_busy = 0U;
@@ -1085,14 +1102,13 @@ static void on_wire_complete(void *owner, dmp_tx_token token, dmp_tx_outcome out
     }
     if (kind == KIND_REL && complete != NULL) {
         complete(complete_owner, inner, outcome, when);
-    } else if (kind == KIND_DATA && peer_live) {
-        unack_data_complete(endpoint, &endpoint->peers[peer.slot], inner.generation,
-                             outcome, when);
+    } else if (kind == KIND_DATA && peer != NULL) {
+        unack_data_complete(endpoint, peer, inner.generation, outcome, when);
 #if DMP_ENABLE_ENDPOINT_STREAM_R
-    } else if (kind == KIND_SYNC && peer_live) {
-        PEER(endpoint, sync_tx) = 0U;
+    } else if (kind == KIND_SYNC && peer != NULL) {
+        peer->sync_tx = 0U;
         if (outcome == DMP_TX_TRANSMITTED) {
-            PEER(endpoint, sync_pending) = 0U;
+            peer->sync_pending = 0U;
         }
 #endif
     }

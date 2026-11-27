@@ -1218,8 +1218,11 @@ static int test_rejection_and_status(void)
         CHECK(deliver_index(&side_b, err, &side_a, 1U, span(META1, sizeof META1), span(NULL, 0), 30U,
                             DMP_OK) == 0);
     }
-    CHECK(event_count(&side_a.notes, DMP_REL_EVENT_RESULT) == 1);
+    CHECK(event_count(&side_a.notes, DMP_REL_EVENT_APPLICATION_ERROR) == 1);
+    CHECK(event_count(&side_a.notes, DMP_REL_EVENT_RESULT) == 0);
     CHECK(side_a.notes.items[0].wire_status == 64U);
+    CHECK(side_a.notes.items[0].handle.generation == req.generation);
+    CHECK(side_a.notes.items[0].payload.size == sizeof PONG);
     CHECK(event_count(&side_a.notes, DMP_REL_EVENT_REJECTED) == 0);
     CHECK(count_type(&side_a, DMP_TYPE_ACK) == 1);
 
@@ -2277,10 +2280,7 @@ static int test_probe_rejection(void)
     CHECK(handle.slot == 99U);
     CHECK(handle.generation == 99U);
     CHECK(side_a.tx.submits == 0);
-    CHECK(event_count(&side_a.notes, DMP_REL_EVENT_LOCAL_UNSENT) == 1);
-    CHECK(side_a.notes.items[0].payload.size == 0U);
-    CHECK(side_a.notes.items[0].key.seq == 0U);
-    CHECK(side_a.notes.items[0].key.origin.origin_id == 10U);
+    CHECK(side_a.notes.count == 0);
     live = 0;
     for (i = 0; i < MAX_SLOTS; i++) {
         live += side_a.senders[i].live != 0U ? 1 : 0;
@@ -2297,6 +2297,78 @@ static int test_probe_rejection(void)
     CHECK(side_a.notes.count == 0);
     CHECK(side_a.table.none_next_seq == 0U);
     CHECK(side_a.senders[0].live == 0U);
+    return 0;
+}
+
+static int test_rejection_after_request_expiry(void)
+{
+    const dmp_bytes empty = {0};
+    dmp_reliability_handle request;
+    dmp_frame_view frame;
+    dmp_reliability_input input = {0};
+    dmp_time_ms deadline;
+
+    CHECK(boot(&side_a, 0, 0) == 0 && boot(&side_b, 1, 0) == 0);
+    CHECK(dmp_reliability_submit_req(&side_a.engine, 1U, span(PING, sizeof PING),
+                                     0U, 0U, &request) == DMP_OK);
+    CHECK(dmp_reliability_poll(&side_a.engine, 0U) == DMP_OK);
+    CHECK(side_a.senders[request.slot].tx_live);
+    CHECK(parse_hold(&side_a, 0, &frame) == 0);
+    input.frame = &frame;
+    input.service_id = 1U;
+    input.plaintext = frame.payload;
+    CHECK(dmp_reliability_reject_req(&side_b.engine, &input, 4U, 0U) == DMP_OK);
+    CHECK(dmp_reliability_poll(&side_b.engine, 0U) == DMP_OK && side_b.tx.n == 1);
+
+    deadline = side_a.senders[request.slot].result_deadline;
+    CHECK(dmp_reliability_maintain(&side_a.engine, deadline) == DMP_OK);
+    CHECK(side_a.senders[request.slot].phase == DMP_REL_PHASE_TERMINAL && side_a.tx.cancels == 1);
+    CHECK(deliver_index(&side_b, 0, &side_a, 1U, empty, empty, deadline, DMP_OK) == 0);
+    CHECK(side_a.senders[request.slot].possibly_sent == 1U);
+    CHECK(side_a.notes.count == 0);
+    finish_all(&side_a, DMP_TX_TRANSMITTED, deadline);
+    CHECK(dmp_reliability_poll(&side_a.engine, deadline) == DMP_OK);
+    CHECK(deliver_index(&side_b, 0, &side_a, 1U, empty, empty, deadline, DMP_OK) == 0);
+    CHECK(side_a.notes.count == 1 && side_a.notes.items[0].event == DMP_REL_EVENT_UNKNOWN);
+    CHECK(side_a.senders[request.slot].live == 0U);
+    return 0;
+}
+
+static int test_request_ack_during_borrow(void)
+{
+    const dmp_bytes empty = {0};
+    dmp_reliability_handle request;
+    for (int cancelled = 0; cancelled < 2; cancelled++) {
+        const dmp_time_ms now = RECEIPT_DELAY;
+        CHECK(boot(&side_a, 0, 0) == 0 && boot(&side_b, 1, 0) == 0);
+        CHECK(dmp_reliability_submit_req(&side_a.engine, 1U, span(PING, sizeof PING),
+                                         0U, 0U, &request) == DMP_OK);
+        CHECK(dmp_reliability_poll(&side_a.engine, 0U) == DMP_OK);
+        CHECK(side_a.senders[request.slot].tx_live);
+        CHECK(deliver_index(&side_a, 0, &side_b, 1U, empty, empty, 0U, DMP_OK) == 0);
+        CHECK(dmp_reliability_poll(&side_b.engine, now) == DMP_OK);
+        CHECK(count_type(&side_b, DMP_TYPE_ACK) == 1);
+        if (cancelled) {
+            CHECK(dmp_reliability_cancel(&side_a.engine, request, now) == DMP_OK);
+        }
+        CHECK(deliver_index(&side_b, 0, &side_a, 1U, empty, empty, now, DMP_OK) == 0);
+        CHECK(deliver_index(&side_b, 0, &side_a, 1U, empty, empty, now, DMP_OK) == 0);
+        CHECK(event_count(&side_a.notes, DMP_REL_EVENT_RECEIPT) == (cancelled ? 0 : 1));
+        CHECK(side_a.senders[request.slot].possibly_sent == 1U);
+        CHECK(side_a.senders[request.slot].phase == (cancelled ? DMP_REL_PHASE_TERMINAL
+                                                             : DMP_REL_PHASE_AWAIT_RESULT));
+        CHECK(event_count(&side_a.notes, DMP_REL_EVENT_UNKNOWN) == 0);
+        finish_all(&side_a, DMP_TX_TRANSMITTED, now);
+        CHECK(dmp_reliability_poll(&side_a.engine, now) == DMP_OK);
+        CHECK(side_a.tx.submits == 1);
+        if (!cancelled) {
+            CHECK(side_a.senders[request.slot].phase == DMP_REL_PHASE_AWAIT_RESULT);
+            CHECK(dmp_reliability_cancel(&side_a.engine, request, now) == DMP_OK);
+        }
+        CHECK(event_count(&side_a.notes, DMP_REL_EVENT_UNKNOWN) == 1);
+        CHECK(event_count(&side_a.notes, DMP_REL_EVENT_LOCAL_UNSENT) == 0);
+        CHECK(side_a.senders[request.slot].live == 0U);
+    }
     return 0;
 }
 
@@ -2740,6 +2812,8 @@ int main(void)
     failed |= test_large_result_slices();
     failed |= test_receive_borrow_and_maintenance();
     failed |= test_probe_rejection();
+    failed |= test_rejection_after_request_expiry();
+    failed |= test_request_ack_during_borrow();
     failed |= test_data_fenced_ack();
     failed |= test_data_early_acceptance_release();
     failed |= test_ack_waits_for_return_slot();

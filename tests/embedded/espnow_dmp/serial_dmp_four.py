@@ -35,6 +35,9 @@ from serial_dmp_common import (
     SerialDeviceSession,
     create_evidence_dir,
     default_serial_factory,
+    matches_sample_read_outcome,
+    require_sample_read_identity,
+    require_sample_read_response,
     service2_frame_count,
     validate_nvs_check,
     validate_resources_event,
@@ -401,6 +404,28 @@ def validate_dmp_four_events(
             raise DmpTestError(f"Peer {side} did not accept protected READY transport submission")
 
     # Exercise one authenticated SAMPLE-1 initialization READ from each peer.
+    for side in peer_sides:
+        submits = [
+            event for event in by_side[side]
+            if event.get("event") == "sample_read_submitted"
+        ]
+        if len(submits) != 1 or submits[0].get("peer_handle") != 0:
+            raise DmpTestError(f"Peer {side} did not submit exactly one SAMPLE-1 READ to handle 0")
+        if submits[0].get("status") != 0:
+            raise DmpTestError(f"Peer {side} SAMPLE-1 READ submission failed")
+        require_sample_read_identity(submits[0], f"Peer {side}")
+
+        results = [
+            event for event in by_side[side]
+            if matches_sample_read_outcome(event, submits[0])
+        ]
+        for outcome in results:
+            require_sample_read_response(outcome, f"Peer {side}")
+        if len(results) != 1:
+            raise DmpTestError(f"Peer {side} did not receive exactly one SAMPLE-1 result")
+        if results[0].get("wire_status") != 0 or results[0].get("bytes") != 17:
+            raise DmpTestError(f"Peer {side} SAMPLE-1 READ result was unsuccessful or malformed")
+
     s3_events = by_side["s3"]
     sample_requests = [
         event for event in s3_events
@@ -419,25 +444,7 @@ def validate_dmp_four_events(
         (index for index, event in enumerate(s3_events) if event.get("event") == "transfer_started"),
         len(s3_events),
     )
-    for peer_idx, side in enumerate(peer_sides):
-        submits = [
-            event for event in by_side[side]
-            if event.get("event") == "sample_read_submitted"
-        ]
-        if len(submits) != 1 or submits[0].get("peer_handle") != 0:
-            raise DmpTestError(f"Peer {side} did not submit exactly one SAMPLE-1 READ to handle 0")
-        if submits[0].get("status") != 0:
-            raise DmpTestError(f"Peer {side} SAMPLE-1 READ submission failed")
-
-        results = [
-            event for event in by_side[side]
-            if event.get("event") == "rx_result" and event.get("service_id") == 1
-        ]
-        if len(results) != 1 or results[0].get("peer_handle") != 0:
-            raise DmpTestError(f"Peer {side} did not receive exactly one SAMPLE-1 result")
-        if results[0].get("wire_status") != 0 or results[0].get("bytes") != 17:
-            raise DmpTestError(f"Peer {side} SAMPLE-1 READ result was unsuccessful or malformed")
-
+    for peer_idx in range(peer_count):
         request = next(
             event for event in sample_requests if event.get("peer_handle") == peer_idx
         )
@@ -814,6 +821,16 @@ def run_dmp_four(
                 raise DmpTestError(
                     f"c3_{i} SAMPLE-1 READ submission failed with DMP status {sample_submit.get('status')!r}"
                 )
+            require_sample_read_identity(sample_submit, f"c3_{i}")
+            sample_result = dev.wait_for_event(
+                lambda e: matches_sample_read_outcome(e, sample_submit),
+                timeout=timeout,
+                desc=f"SAMPLE-1 READ outcome on c3_{i}",
+                start_index=c3_sample_start,
+            )
+            require_sample_read_response(sample_result, f"c3_{i}")
+            if sample_result.get("wire_status") != 0 or sample_result.get("bytes") != 17:
+                raise DmpTestError(f"c3_{i} SAMPLE-1 READ returned an unsuccessful or malformed result")
             s3_sample_request = s3_dev.wait_for_event(
                 lambda e: (
                     e.get("event") == "rx_request"
@@ -830,18 +847,6 @@ def run_dmp_four(
                 index for index in range(s3_sample_start, len(s3_sample_events))
                 if s3_sample_events[index] is s3_sample_request
             )
-            sample_result = dev.wait_for_event(
-                lambda e: (
-                    e.get("event") == "rx_result"
-                    and e.get("session") == session
-                    and e.get("service_id") == 1
-                ),
-                timeout=timeout,
-                desc=f"SAMPLE-1 READ result on c3_{i}",
-                start_index=c3_sample_start,
-            )
-            if sample_result.get("wire_status") != 0 or sample_result.get("bytes") != 17:
-                raise DmpTestError(f"c3_{i} SAMPLE-1 READ returned an unsuccessful or malformed result")
             s3_sample_tx = s3_dev.wait_for_event(
                 lambda e: (
                     e.get("event") == "tx_done"

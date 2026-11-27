@@ -204,7 +204,7 @@ elseif(DMP_BUILD_TESTS)
         target_compile_definitions(dmp_test_endpoint_none PRIVATE _CRT_SECURE_NO_WARNINGS)
     endif()
     foreach(name sample1 packet fragment fragment_replay data_modes data_local_lifetime data_settlement retry result_loss receipt_loss
-                 duplicate quota sample_no_sample sample_init_budget sample_same_epoch
+                 duplicate quota request_outcomes sample_no_sample sample_init_budget sample_same_epoch
                  sample_new_epoch sample_late_assoc sample_superseded sample_invalid
                  sample_epoch_restart sample_epoch_fail sample_epoch_indeterminate
                  sample_epoch_index_exhaustion)
@@ -243,7 +243,9 @@ elseif(DMP_BUILD_TESTS)
     dmp_strict_target(dmp_test_none_multi_peer_traffic)
     add_test(NAME endpoint.none.multi_peer_traffic
         COMMAND dmp_test_none_multi_peer_traffic traffic)
-    set_tests_properties(endpoint.none.multi_peer_traffic PROPERTIES
+    add_test(NAME endpoint.none.request_outcome_route
+        COMMAND dmp_test_none_multi_peer_traffic request_outcome_route)
+    set_tests_properties(endpoint.none.multi_peer_traffic endpoint.none.request_outcome_route PROPERTIES
         TIMEOUT 30 LABELS "endpoint;none;multi-peer;traffic")
 
     add_executable(dmp_test_sample1_none tests/endpoint/test_sample1_none.c)

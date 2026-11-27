@@ -29,13 +29,14 @@ typedef enum {
     DMP_REL_EVENT_UNKNOWN,
     DMP_REL_EVENT_REJECTED,
     DMP_REL_EVENT_RECEIPT,
-    DMP_REL_EVENT_RESULT,
+    DMP_REL_EVENT_RESULT, /* Terminal RSP. */
     DMP_REL_EVENT_LATE_RESULT,
     DMP_REL_EVENT_DATA_ACCEPTED,
     DMP_REL_EVENT_DATA_DELIVERED,
     DMP_REL_EVENT_DATA_UNKNOWN,
     DMP_REL_EVENT_DATA_LOCAL_UNSENT,
-    DMP_REL_EVENT_DATA_RELEASED
+    DMP_REL_EVENT_DATA_RELEASED,
+    DMP_REL_EVENT_APPLICATION_ERROR /* Terminal application ERR, STATUS >= 64. */
 } dmp_reliability_event;
 
 typedef enum {
@@ -370,7 +371,10 @@ dmp_status dmp_reliability_select_route(dmp_reliability *engine,
 
 /* Submit one reliable REQ. Payload is copied on success. jitter_ms is the
  * caller-selected bounded jitter for each admitted schedule; no RNG is used.
- * Failure leaves out and all live slots unchanged. */
+ * Success assigns out and delivers exactly one of RESULT, APPLICATION_ERROR,
+ * REJECTED, UNKNOWN or LOCAL_UNSENT for that handle. RECEIPT and LATE_RESULT
+ * are nonterminal. Failure leaves out and all live slots unchanged and
+ * emits no notice for that submission. */
 dmp_status dmp_reliability_submit_req(dmp_reliability *engine,
                                       uint32_t service_id, dmp_bytes payload,
                                       dmp_time_ms now, uint32_t jitter_ms,
@@ -405,8 +409,8 @@ dmp_status dmp_reliability_submit_event_fresh(dmp_reliability *engine,
  * - If no transport submission has been accepted, settle LOCAL_UNSENT.
  * - DMP_TX_CANCELLED_UNSENT and DMP_TX_FAILED_UNSENT prove that the respective
  *   accepted attempt did not transmit.
- * - If any attempt settles as DMP_TX_TRANSMITTED or
- *   DMP_TX_POSSIBLY_TRANSMITTED, the exchange is UNKNOWN.
+ * - If any attempt settles as DMP_TX_TRANSMITTED or DMP_TX_POSSIBLY_TRANSMITTED,
+ *   or a matching peer reply proves the REQ was sent, the exchange is UNKNOWN.
  * - Once all accepted attempts have settled, if every one is proven unsent,
  *   the exchange is LOCAL_UNSENT.
  * A rejected submit has no callback and did not reach the transport. A

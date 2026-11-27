@@ -130,6 +130,8 @@ typedef struct {
     int synchronized;
     int accepts;
     int results;
+    int request_outcomes;
+    dmp_endpoint_notice last_outcome;
     int drop_result_receipt;
     int telems;
     int discarded;
@@ -408,13 +410,20 @@ static void on_notice(void *user, const dmp_endpoint_notice *notice)
         }
         return;
     }
+    if (notice->event == DMP_ENDPOINT_RESULT || notice->event == DMP_ENDPOINT_APPLICATION_ERROR ||
+        notice->event == DMP_ENDPOINT_REJECTED || notice->event == DMP_ENDPOINT_UNKNOWN ||
+        notice->event == DMP_ENDPOINT_LOCAL_UNSENT) {
+        state->request_outcomes++;
+        state->last_outcome = *notice;
+        state->last_outcome.payload.data = NULL; /* Retain only the length for assertions. */
+    }
     if (notice->event == DMP_ENDPOINT_UNKNOWN) {
         if (!state->producer && designated_request(state, notice->request)) {
             state->init_pending = 1;
         }
         return;
     }
-    if (notice->event == DMP_ENDPOINT_RESULT) {
+    if (notice->event == DMP_ENDPOINT_RESULT || notice->event == DMP_ENDPOINT_APPLICATION_ERROR) {
         int init_match;
         state->results++;
         state->last_status = notice->wire_status;
@@ -431,14 +440,16 @@ static void on_notice(void *user, const dmp_endpoint_notice *notice)
             return;
         }
         init_match = designated_result(state, notice->request, notice->source.origin);
-        if (notice->wire_status == SAMPLE_NO_SAMPLE && notice->payload.size == 0U) {
+        if (notice->event == DMP_ENDPOINT_APPLICATION_ERROR &&
+            notice->wire_status == SAMPLE_NO_SAMPLE && notice->payload.size == 0U) {
             if (init_match) {
                 state->no_samples++;
                 state->init_pending = 1;
             }
             return;
         }
-        if (notice->wire_status == 0U && state->result_n == SAMPLE1_READ_BYTES &&
+        if (notice->event == DMP_ENDPOINT_RESULT &&
+            notice->wire_status == 0U && state->result_n == SAMPLE1_READ_BYTES &&
             state->result[0] == SAMPLE1_READ) {
             if (!state->synchronized && (state->init_failed || !init_match)) {
                 return;
@@ -1924,6 +1935,139 @@ static int test_receipt_loss(void)
     return 0;
 }
 
+static int check_request_outcome(dmp_reliability_handle request, dmp_endpoint_event event,
+                                 uint32_t status, size_t payload_size,
+                                 dmp_message_origin origin, dmp_identity_handle association)
+{
+    const dmp_endpoint_notice *notice = &right.app.last_outcome;
+    CHECK(right.app.request_outcomes == 1 && notice->event == event);
+    CHECK(same_request(notice->request, request));
+    CHECK(notice->request.peer.slot == request.peer.slot &&
+          notice->request.peer.generation == request.peer.generation);
+    CHECK(notice->peer.slot == request.peer.slot && notice->peer.generation == request.peer.generation);
+    CHECK(notice->association.slot == association.slot &&
+          notice->association.generation == association.generation);
+    CHECK(notice->service_id == 1U && notice->wire_status == status);
+    CHECK(notice->payload.size == payload_size && same_origin(notice->source.origin, origin));
+    return 0;
+}
+
+static int test_request_outcomes(void)
+{
+    static const uint8_t request_byte = SAMPLE1_READ;
+    static const uint8_t reply[] = {0x12U, 0x34U};
+    const dmp_bytes request_payload = span(&request_byte, 1U);
+    const dmp_time_ms now = 1000U;
+    dmp_reliability_handle request;
+    dmp_identity_handle association;
+
+    for (unsigned err = 0U; err < 2U; err++) {
+        const dmp_endpoint_event event = err != 0U ? DMP_ENDPOINT_APPLICATION_ERROR
+                                                   : DMP_ENDPOINT_RESULT;
+        CHECK(boot(&left, 1, now) == 0 && boot(&right, 0, now) == 0);
+        CHECK(sync_stream_r_pair(now) == 0);
+        CHECK(dmp_endpoint_peer_association(&right.endpoint, (dmp_peer_handle){0U, 1U},
+                                            &association) == DMP_OK);
+        right.wire.delay = 1;
+        CHECK(dmp_endpoint_submit_req(&right.endpoint, 1U, request_payload, now, &request) == DMP_OK);
+        CHECK(dmp_endpoint_poll(&right.endpoint, now) == DMP_OK);
+        CHECK(right.wire.pending && right.wire.n == 1);
+        CHECK(deliver(&right, &left, now, -1) == 0 && left.app.accepts == 1);
+
+        /* The immediate terminal reply substitutes for the request receipt.
+         * Its duplicate arrives before the original TX hands back its bytes. */
+        CHECK(dmp_endpoint_complete(&left.endpoint, left.app.pending, err != 0U, 64U,
+                                    span(reply, sizeof reply), now) == DMP_OK);
+        left.wire.duplicate_next = 1;
+        CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK && left.wire.n == 2);
+        CHECK(deliver(&left, &right, now, -1) == 0);
+        CHECK(right.wire.pending && right.wire.cancels == 1);
+        CHECK(check_request_outcome(request, event, 64U, sizeof reply,
+                                    right.endpoint.mem.context.peer, association) == 0);
+        CHECK(right.app.result_n == sizeof reply && memcmp(right.app.result, reply, sizeof reply) == 0);
+        right.wire.delay = 0;
+        wire_finish(&right.wire, DMP_TX_TRANSMITTED);
+        CHECK(dmp_endpoint_poll(&right.endpoint, now + 1U) == DMP_OK);
+        CHECK(dmp_endpoint_poll(&right.endpoint, now + right.endpoint.profile.result_deadline_ms) == DMP_OK);
+        CHECK(right.app.request_outcomes == 1);
+    }
+
+    /* Expiry while the adapter owns the request must still be UNKNOWN after
+     * a timely receipt and a late result both reach the caller. */
+    CHECK(boot(&left, 1, now) == 0 && boot(&right, 0, now) == 0);
+    CHECK(sync_stream_r_pair(now) == 0);
+    CHECK(dmp_endpoint_peer_association(&right.endpoint, (dmp_peer_handle){0U, 1U},
+                                        &association) == DMP_OK);
+    right.wire.delay = 1;
+    CHECK(dmp_endpoint_submit_req(&right.endpoint, 1U, request_payload, now, &request) == DMP_OK);
+    CHECK(dmp_endpoint_poll(&right.endpoint, now) == DMP_OK);
+    CHECK(deliver(&right, &left, now, -1) == 0 && left.app.accepts == 1);
+    left.wire.now = now + left.endpoint.profile.receipt_delay_ms;
+    CHECK(dmp_endpoint_poll(&left.endpoint, left.wire.now) == DMP_OK && left.wire.n == 1);
+    CHECK(deliver(&left, &right, left.wire.now, -1) == 0);
+    CHECK(right.app.request_outcomes == 0 && right.wire.pending);
+    CHECK(dmp_endpoint_complete(&left.endpoint, left.app.pending, false, 0U,
+                                span(reply, sizeof reply), left.wire.now) == DMP_OK);
+    CHECK(dmp_endpoint_poll(&left.endpoint, left.wire.now) == DMP_OK && left.wire.n == 1);
+    right.wire.now = now + right.endpoint.profile.result_deadline_ms;
+    CHECK(dmp_endpoint_poll(&right.endpoint, right.wire.now) == DMP_OK);
+    CHECK(right.wire.pending && right.wire.cancels == 1);
+    CHECK(deliver(&left, &right, right.wire.now, -1) == 0 && right.app.request_outcomes == 0);
+    right.wire.delay = 0;
+    wire_finish(&right.wire, DMP_TX_TRANSMITTED);
+    CHECK(dmp_endpoint_poll(&right.endpoint, right.wire.now) == DMP_OK);
+    CHECK(check_request_outcome(request, DMP_ENDPOINT_UNKNOWN, 0U, 0U,
+                                right.endpoint.mem.context.local, association) == 0);
+    CHECK(right.wire.n == 1); /* The late result received its own ACK. */
+
+    /* Revoking a queued request settles it locally. A synchronous refusal
+     * did not assign a handle and cannot add an outcome during revocation. */
+    CHECK(boot(&left, 1, now) == 0 && boot(&right, 0, now) == 0);
+    CHECK(sync_stream_r_pair(now) == 0);
+    CHECK(dmp_endpoint_peer_association(&right.endpoint, (dmp_peer_handle){0U, 1U},
+                                        &association) == DMP_OK);
+    {
+        dmp_reliability_handle refused = {0};
+        CHECK(dmp_endpoint_submit_req(&right.endpoint, 0U, request_payload, now, &refused) == DMP_UNSUPPORTED);
+        CHECK(refused.generation == 0U && right.app.request_outcomes == 0);
+    }
+    CHECK(dmp_endpoint_submit_req(&right.endpoint, 1U, request_payload, now, &request) == DMP_OK);
+    CHECK(dmp_endpoint_revoke(&right.endpoint, now) == DMP_OK);
+    CHECK(check_request_outcome(request, DMP_ENDPOINT_LOCAL_UNSENT, 0U, 0U,
+                                right.endpoint.mem.context.local, association) == 0);
+    CHECK(right.wire.submits == 0);
+
+    /* Expiry has stopped the request. After the delayed outer completion
+     * clears the wire, revocation can retire the peer before reliability
+     * consumes that recorded completion. Notify the original handle once. */
+    for (unsigned sent = 0U; sent < 2U; sent++) {
+        const dmp_tx_outcome outcome = sent != 0U ? DMP_TX_POSSIBLY_TRANSMITTED
+                                                   : DMP_TX_CANCELLED_UNSENT;
+        const dmp_endpoint_event event = sent != 0U ? DMP_ENDPOINT_UNKNOWN
+                                                       : DMP_ENDPOINT_LOCAL_UNSENT;
+        CHECK(boot(&left, 1, now) == 0 && boot(&right, 0, now) == 0);
+        CHECK(sync_stream_r_pair(now) == 0);
+        CHECK(dmp_endpoint_peer_association(&right.endpoint, (dmp_peer_handle){0U, 1U},
+                                            &association) == DMP_OK);
+        right.wire.delay = 1;
+        CHECK(dmp_endpoint_submit_req(&right.endpoint, 1U, request_payload, now, &request) == DMP_OK);
+        CHECK(dmp_endpoint_poll(&right.endpoint, now) == DMP_OK && right.wire.pending);
+        right.wire.now = now + right.endpoint.profile.result_deadline_ms;
+        CHECK(dmp_endpoint_poll(&right.endpoint, right.wire.now) == DMP_OK);
+        CHECK(right.wire.cancels == 1 && right.app.request_outcomes == 0);
+        wire_finish(&right.wire, outcome);
+        CHECK(dmp_endpoint_revoke_peer(&right.endpoint, request.peer, right.wire.now) == DMP_OK);
+        CHECK(dmp_endpoint_peer_fence_status(&right.endpoint, request.peer) == DMP_STALE_HANDLE);
+        CHECK(right.app.request_outcomes == 0);
+        CHECK(dmp_endpoint_poll(&right.endpoint, right.wire.now) == DMP_OK);
+        CHECK(check_request_outcome(request, event, 0U, 0U,
+                                    right.endpoint.mem.context.local, association) == 0);
+        CHECK(dmp_endpoint_poll(&right.endpoint, right.wire.now + 1U) == DMP_OK);
+        CHECK(right.app.request_outcomes == 1);
+    }
+    return 0;
+}
+
 static int test_duplicate(void)
 {
     uint8_t req[1];
@@ -2622,6 +2766,9 @@ int main(int argc, char **argv)
     if (strcmp(name, "receipt_loss") == 0 || strcmp(name, "all") == 0) {
         failed |= test_receipt_loss();
     }
+    if (strcmp(name, "request_outcomes") == 0 || strcmp(name, "all") == 0) {
+        failed |= test_request_outcomes();
+    }
     if (strcmp(name, "duplicate") == 0 || strcmp(name, "all") == 0) {
         failed |= test_duplicate();
     }
@@ -2674,6 +2821,7 @@ int main(int argc, char **argv)
         strcmp(name, "data_settlement") != 0 &&
         strcmp(name, "fragment_tlv") != 0 && strcmp(name, "retry") != 0 &&
         strcmp(name, "result_loss") != 0 && strcmp(name, "receipt_loss") != 0 &&
+        strcmp(name, "request_outcomes") != 0 &&
         strcmp(name, "duplicate") != 0 && strcmp(name, "quota") != 0 &&
         strcmp(name, "sample_no_sample") != 0 && strcmp(name, "sample_init_budget") != 0 &&
         strcmp(name, "sample_init_retry_budget") != 0 &&

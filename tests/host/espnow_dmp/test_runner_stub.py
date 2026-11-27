@@ -74,6 +74,7 @@ class EspNowDmpStub:
         self.fail_schedule = fail_schedule
         self.fail_peer = fail_peer
         self.sample_read_status = sample_read_status
+        self.sample_read_rejection: int | None = None
         self.defer_sample_response_tx_done = defer_sample_response_tx_done
         self.fail_v2_frame = fail_v2_frame
         self.defer_v2_tx_done = defer_v2_tx_done
@@ -424,13 +425,28 @@ class EspNowDmpStub:
                     })
         elif cmd == "SAMPLE_READ" and len(parts) >= 2:
             h = int(parts[1])
+            identity = {"peer_generation": 1, "request_slot": 0, "request_generation": 1}
             self._emit(side, {
                 "event": "sample_read_submitted",
                 "session": self.session,
                 "peer_handle": h,
                 "status": self.sample_read_status,
+                **identity,
             }, event_queue)
             if self.sample_read_status == 0:
+                if self.sample_read_rejection is not None:
+                    rejection = {
+                        "event": "rx_request_rejected",
+                        "session": self.session,
+                        "peer_handle": h,
+                        "service_id": 1,
+                        "wire_status": self.sample_read_rejection,
+                        "bytes": 0,
+                        **identity,
+                    }
+                    self._emit(side, {**rejection, "wire_status": 5, "request_generation": 2}, event_queue)
+                    self._emit(side, rejection, event_queue)
+                    return
                 peer_port = None
                 controller_handle = None
                 if network and h < len(self.peers):
@@ -460,6 +476,7 @@ class EspNowDmpStub:
                     "service_id": 1,
                     "wire_status": 0,
                     "bytes": 17,
+                    **identity,
                 }, event_queue)
                 if peer_port is not None and controller_handle is not None:
                     self._emit(side, {
@@ -1341,6 +1358,24 @@ class TestRunnerStub(unittest.TestCase):
                     serial_factory=net.make_factory(),
                 )
             self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_pair_runner_reports_matching_rejection_before_waiting_for_producer(self):
+        net = SimulatedEspNowNetwork()
+        c3_stub = EspNowDmpStub("esp32c3", C3_MAC)
+        c3_stub.sample_read_rejection = 6
+        net.register("COM37", "s3", EspNowDmpStub("esp32s3", S3_MAC))
+        net.register("COM40", "c3", c3_stub)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with self.assertRaisesRegex(DmpTestError, "rx_request_rejected.*wire_status=6"):
+                run_dmp_pair(
+                    s3_port="COM37",
+                    c3_port="COM40",
+                    transfer_bytes=64,
+                    evidence_dir=tmpdir,
+                    timeout=2.0,
+                    serial_factory=net.make_factory(),
+                )
 
     def test_run_dmp_four_serial_orchestration(self):
         net = SimulatedEspNowNetwork()
