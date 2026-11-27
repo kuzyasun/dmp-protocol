@@ -196,7 +196,6 @@ dmp_status dmp_config_admit(const dmp_config *in, dmp_admitted_profile *out)
 {
     uint64_t tombstones;
     uint64_t assemblies;
-    dmp_config admitted;
 
     if (in == NULL || out == NULL || (const void *)in == (const void *)out) {
         return DMP_INVALID_ARGUMENT;
@@ -271,8 +270,7 @@ dmp_status dmp_config_admit(const dmp_config *in, dmp_admitted_profile *out)
     if (in->origin_ttl > 15U) {
         return DMP_INVALID_ARGUMENT;
     }
-    admitted = *in;
-    *out = admitted;
+    memmove(out, in, sizeof *out);
     return DMP_OK;
 }
 

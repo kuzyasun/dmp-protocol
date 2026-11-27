@@ -1,7 +1,8 @@
 # ESP-NOW DMP Qualification Application
 
-Hardware-only qualification target and host orchestration tools for testing the
-authenticated DMP endpoint over ESP-NOW on ESP32-S3 and ESP32-C3 microcontrollers.
+Qualification target and host orchestration tools for testing the authenticated DMP
+endpoint over ESP-NOW on ESP32-S3 and ESP32-C3 microcontrollers. The optional QEMU
+startup test exercises the firmware's serial setup commands offline.
 
 ## 1. Overview and Architecture
 
@@ -134,11 +135,16 @@ To qualify persistent replay defense and crash recovery:
 The qualification firmware responds to line-oriented ASCII commands over USB Serial/JTAG or UART0:
 - `INFO`: Emit target specifications, MAC, and MTU bounds as a JSON `ready` event.
 - `SESSION <16-hex-chars>`: Lock in a 64-bit session token for subsequent commands.
+- `PROFILE <profile>`: Select a profile before initialization. An explicit `ROLE` can select a different profile.
 - `ROLE <controller|peer> <profile> <local_node_id> <handshake_scratch_slots>`: Select role,
   profile, node identity, and bounded handshake scratch capacity before initializing the endpoint.
   `retry-2` uses one slot; `multi-peer` uses one for `four_serial` and two for `four_parallel`
-  on the S3 controller. Each C3 peer uses one slot.
-- `PEER <mac> [node_id]`: Register a peer station MAC address and node ID.
+  on the S3 controller. Each C3 peer uses one slot. The selection takes effect when
+  initialization succeeds. A failed initialization permits a new `ROLE` attempt.
+- `PEER <mac> [node_id]`: Register a peer station MAC address and node ID after `ROLE` succeeds.
+- `ENTROPY_DIAGNOSTIC`: Report a 4,096-byte histogram diagnostic once Wi-Fi entropy is ready.
+  It samples in two 2,048-byte blocks and clears the shared command workspace before returning.
+  The workspace is counted once in `qualification_static_bytes`.
 - `NVS_CHECK`: Execute the SAMPLE-1 NVS monotonic epoch reservation test.
 - `SAMPLE_ROTATE <sample_value>`: Qualification-only S3 command that starts the existing
   production SAMPLE-1 epoch transition, fences prior peer records, and publishes a sample
@@ -182,6 +188,24 @@ This runner is physical-hardware-only and is not part of host CI. The host suite
 validation using stubs; the hardware result remains separate evidence.
 
 ## 8. CI vs Hardware Separation
+
+### Offline startup regression in QEMU
+
+Run the opt-in ESP32-C3 guest from the repository root with ESP-IDF 6.1 and its
+RISC-V QEMU tools. Use a separate build directory for the UART0 console and test entry point.
+The C3 guest wraps the ADC2 calibration link hook because QEMU cannot complete its
+analog conversion. The regular hardware image uses the ESP-IDF calibration hook.
+
+```text
+eim run "idf.py -C tests/embedded/espnow_dmp -B build/espnow-startup-test -DIDF_TARGET=esp32c3 -DDMP_DMP_C3_UART0_CONSOLE=ON -DDMP_QUAL_STARTUP_TEST=ON build" v6.1
+eim run "idf.py -C tests/embedded/espnow_dmp -B build/espnow-startup-test qemu monitor" v6.1
+```
+
+The guest checks serial command events, provider failure and reuse, rollback after an
+injected initial SAMPLE-1 publish failure, successful peer retry, and balanced and constant
+entropy statistics with complete workspace clearing. A successful run prints
+`DMP_QUAL_STARTUP_TEST PASS`. A failed assertion prints `DMP_QUAL_STARTUP_TEST FAIL` followed
+by the failing check. Exit the monitor after the result. The hardware runner provides RF evidence.
 
 - **Host Tests & CI (No COM ports / No hardware required)**:
   - Located in `tests/host/espnow_dmp/`.

@@ -45,8 +45,9 @@
 #include "nvs_flash.h"
 #include "sdkconfig.h"
 
-#include <inttypes.h>
+#include <ctype.h>
 #include <errno.h>
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -69,6 +70,7 @@
 #define QUAL_COMMAND_QUEUE_LENGTH 8U
 #define QUAL_TIMEOUT_US 5000000LL
 #define QUAL_ENTROPY_DIAGNOSTIC_BYTES 4096U
+#define QUAL_ENTROPY_BLOCK_BYTES (QUAL_ENTROPY_DIAGNOSTIC_BYTES / 2U)
 #define QUAL_ENTROPY_BUCKETS 256U
 
 /* Compile-time check on flash layout and ESP-NOW constants */
@@ -216,12 +218,6 @@ static const qual_profile *lookup_profile(const char *name)
     return NULL;
 }
 
-static uint32_t profile_controller_node_id(const char *profile_name)
-{
-    const qual_profile *profile = lookup_profile(profile_name);
-    return profile != NULL ? profile->producer : 0U;
-}
-
 static const char *profile_sample1_epoch_key(const char *profile_name)
 {
     return strcmp(profile_name, "retry-2") == 0 ? "s1_epoch_test" : "s1_epoch_mp";
@@ -232,26 +228,14 @@ static const char *profile_sample1_anchor_key(const char *profile_name)
     return strcmp(profile_name, "retry-2") == 0 ? "s1_anch_test" : "s1_anch_mp";
 }
 
-static uint32_t profile_peer_capacity(const char *profile_name)
-{
-    const qual_profile *profile = lookup_profile(profile_name);
-    return profile != NULL ? profile->config.peers : 0U;
-}
-
-static uint32_t profile_peer_node_id(const char *profile_name, uint32_t index)
-{
-    const qual_profile *profile = lookup_profile(profile_name);
-    return profile != NULL && index < profile->config.peers ? profile->consumers[index] : 0U;
-}
-
-static bool profile_role_node_id_valid(const char *profile_name, qual_role role,
+static bool profile_role_node_id_valid(const qual_profile *profile, qual_role role,
                                        uint32_t node_id)
 {
     if (role == ROLE_CONTROLLER) {
-        return node_id == profile_controller_node_id(profile_name);
+        return node_id == profile->producer;
     }
-    for (uint32_t i = 0U; i < profile_peer_capacity(profile_name); ++i) {
-        if (node_id == profile_peer_node_id(profile_name, i)) {
+    for (uint32_t i = 0U; i < profile->config.peers; ++i) {
+        if (node_id == profile->consumers[i]) {
             return true;
         }
     }
@@ -296,14 +280,19 @@ static uint32_t g_rx_callback_queue_drops;
 #else
 #define QUAL_RAW_MTU_PROBE_TX_CAPACITY_BYTES 0U
 #endif
-/* The command owner consumes entropy synchronously and DATA admission copies
- * the transfer input. ESP-NOW consumes the raw probe bytes by send return. */
-static uint8_t g_command_scratch[QUAL_MAX_PAYLOAD_BYTES];
-_Static_assert(QUAL_ENTROPY_DIAGNOSTIC_BYTES <= sizeof(g_command_scratch),
-               "Command scratch must fit the entropy diagnostic");
-_Static_assert(QUAL_RAW_MTU_PROBE_TX_CAPACITY_BYTES <= sizeof(g_command_scratch),
+/* The command owner consumes entropy synchronously. DATA admission copies the
+ * transfer input, and ESP-NOW consumes raw probe bytes before send returns. */
+static union {
+    uint8_t bytes[QUAL_MAX_PAYLOAD_BYTES];
+    struct {
+        uint16_t counts[QUAL_ENTROPY_BUCKETS];
+        uint8_t samples[QUAL_ENTROPY_BLOCK_BYTES];
+    } entropy;
+} g_command_scratch;
+_Static_assert(sizeof(g_command_scratch) == QUAL_MAX_PAYLOAD_BYTES,
+               "Diagnostic storage must fit the command workspace");
+_Static_assert(QUAL_RAW_MTU_PROBE_TX_CAPACITY_BYTES <= sizeof(g_command_scratch.bytes),
                "Command scratch must fit the raw ESP-NOW MTU probe");
-static uint16_t g_entropy_bucket_counts[QUAL_ENTROPY_BUCKETS];
 static portMUX_TYPE g_provider_alloc_mux = portMUX_INITIALIZER_UNLOCKED;
 static size_t g_provider_live_requested_bytes;
 static size_t g_provider_peak_requested_bytes;
@@ -534,8 +523,7 @@ static size_t qualification_static_storage_bytes(void)
            sizeof(g_data_staging) + sizeof(g_data_frame) +
            sizeof(g_command_scratch) +
            sizeof(g_sample_endpoint) + sizeof(g_sample_anchor) +
-           sizeof(g_sample_store) +
-           sizeof(g_entropy_bucket_counts);
+           sizeof(g_sample_store);
 }
 
 static size_t qualification_dynamic_object_bytes(void)
@@ -646,13 +634,17 @@ static void report_entropy_diagnostic(void)
                "\"status\":\"fail_closed\",\"entropy_ready\":false}\n", session);
         return;
     }
-    memset(g_entropy_bucket_counts, 0, sizeof(g_entropy_bucket_counts));
-    esp_fill_random(g_command_scratch, QUAL_ENTROPY_DIAGNOSTIC_BYTES);
-    for (size_t i = 0U; i < QUAL_ENTROPY_DIAGNOSTIC_BYTES; ++i) {
-        ++g_entropy_bucket_counts[g_command_scratch[i]];
+    uint16_t *counts = g_command_scratch.entropy.counts;
+    uint8_t *samples = g_command_scratch.entropy.samples;
+    memset(counts, 0, sizeof(g_command_scratch.entropy.counts));
+    for (size_t block = 0U; block < 2U; ++block) {
+        esp_fill_random(samples, QUAL_ENTROPY_BLOCK_BYTES);
+        for (size_t i = 0U; i < QUAL_ENTROPY_BLOCK_BYTES; ++i) {
+            ++counts[samples[i]];
+        }
     }
     for (size_t i = 0U; i < QUAL_ENTROPY_BUCKETS; ++i) {
-        uint16_t count = g_entropy_bucket_counts[i];
+        uint16_t count = counts[i];
         uint32_t delta = count > 16U ? (uint32_t)(count - 16U) : (uint32_t)(16U - count);
         if (count != 0U) {
             ++unique_bytes;
@@ -665,7 +657,7 @@ static void report_entropy_diagnostic(void)
         }
         squared_deviation += (uint64_t)delta * (uint64_t)delta;
     }
-    memset(g_command_scratch, 0, QUAL_ENTROPY_DIAGNOSTIC_BYTES);
+    memset(&g_command_scratch, 0, sizeof(g_command_scratch));
     uint64_t elapsed_us = (uint64_t)esp_timer_get_time() - started_us;
     printf("{\"event\":\"entropy_diagnostic\",\"session\":\"%s\","
            "\"status\":\"ok\",\"entropy_ready\":true,"
@@ -717,7 +709,7 @@ static void execute_nvs_check(void)
     format_session(session);
 
     if (!g_state.stack_initialized ||
-        g_state.local_node_id != profile_controller_node_id(g_state.profile_name)) {
+        g_state.local_node_id != g_state.active_profile->producer) {
         printf("{\"event\":\"nvs_epoch_check\",\"session\":\"%s\","
                "\"status\":\"fail_not_producer\"}\n", session);
         return;
@@ -742,7 +734,7 @@ static void execute_nvs_check(void)
 
     dmp_sample1_principal principal = {
         .namespace_id = g_profile_config.namespace_id,
-        .origin_id = profile_controller_node_id(g_state.profile_name)
+        .origin_id = g_state.active_profile->producer
     };
     bool has_prev = false;
     uint64_t prev_epoch = 0U;
@@ -1051,19 +1043,13 @@ static void log_ready(void)
            g_entropy_ready ? "true" : "false");
 }
 
-static bool init_dmp_stack(const char *profile_name)
+static bool init_dmp_stack(const qual_profile *profile, qual_role role, uint32_t local_node_id,
+                           uint32_t handshake_scratch_slots)
 {
-    if (profile_name == NULL) return false;
-    const qual_profile *profile = lookup_profile(profile_name);
-    if (profile == NULL) return false;
-    (void)snprintf(g_state.profile_name, sizeof(g_state.profile_name), "%s", profile_name);
-
-    g_state.active_profile = profile;
     g_profile_config = profile->config;
     g_profile_config.node_id[0] = profile->producer;
-    g_profile_config.node_id[1] = g_state.role == ROLE_CONTROLLER
-                                      ? profile->consumers[0] : g_state.local_node_id;
-    if (g_state.role == ROLE_PEER) {
+    g_profile_config.node_id[1] = role == ROLE_CONTROLLER ? profile->consumers[0] : local_node_id;
+    if (role == ROLE_PEER) {
         g_profile_config.peers = 1U;
         g_profile_config.assembly_slots = g_profile_config.assemblies_per_peer;
         g_profile_config.assembly_tombstone_slots = g_profile_config.assembly_tombstones_per_peer;
@@ -1074,7 +1060,7 @@ static bool init_dmp_stack(const char *profile_name)
     g_state.maximum_grant_count = 0U;
     for (size_t i = 0U; i < (profile->config.peers + 1U) * DMP_PROFILE_SERVICE_COUNT; ++i) {
         const dmp_endpoint_grant *grant = &profile->grants[i];
-        if (g_state.role == ROLE_CONTROLLER || grant->principal == g_state.local_node_id ||
+        if (role == ROLE_CONTROLLER || grant->principal == local_node_id ||
             grant->principal == profile->producer) {
             g_state.maximum_grants[g_state.maximum_grant_count++] = *grant;
         }
@@ -1130,10 +1116,8 @@ static bool init_dmp_stack(const char *profile_name)
     memset(&context, 0, sizeof context);
     context.local.namespace_id = g_profile_config.namespace_id;
     context.peer.namespace_id = g_profile_config.namespace_id;
-    context.local.origin_id = g_state.local_node_id;
-    context.peer.origin_id = g_state.role == ROLE_CONTROLLER
-                                 ? profile_peer_node_id(profile_name, 0U)
-                                 : profile_controller_node_id(profile_name);
+    context.local.origin_id = local_node_id;
+    context.peer.origin_id = role == ROLE_CONTROLLER ? profile->consumers[0] : profile->producer;
     context.security = 1U;
     storage.context = context;
     storage.transport = &g_transport;
@@ -1157,7 +1141,7 @@ static bool init_dmp_stack(const char *profile_name)
     storage.handshake_admission = (struct dmp_hs_admission *)g_admission_storage;
     storage.handshake_admission_capacity = dmp_hs_admission_size();
     storage.handshake_max_pending = g_profile_config.peers * profile->handshake_budget.max_pending;
-    storage.handshake_max_scratch = g_state.handshake_scratch_slots;
+    storage.handshake_max_scratch = handshake_scratch_slots;
     storage.handshake_global_work = profile->handshake_budget.global_work;
     storage.handshake_ingress_work = profile->handshake_budget.ingress_work;
 
@@ -1209,7 +1193,7 @@ static bool init_dmp_stack(const char *profile_name)
     /* Only the manifest SAMPLE-1 producer owns the durable epoch and sample. */
     g_sample1_active = false;
     g_state.sample_flush_pending = false;
-    if (g_state.local_node_id == profile->producer) {
+    if (local_node_id == profile->producer) {
         if (g_sample_nvs_handle == 0) {
             esp_err_t nvs_status = nvs_open("dmp_test_nvs", NVS_READWRITE,
                                             &g_sample_nvs_handle);
@@ -1219,9 +1203,9 @@ static bool init_dmp_stack(const char *profile_name)
             }
         }
         dmp_sample1_nvs_epoch_anchor_init(&g_sample_anchor, g_sample_nvs_handle,
-                                          profile_sample1_anchor_key(profile_name), NULL);
+                                          profile_sample1_anchor_key(profile->name), NULL);
         dmp_sample1_nvs_epoch_store_init(&g_sample_store, g_sample_nvs_handle,
-                                         profile_sample1_epoch_key(profile_name),
+                                         profile_sample1_epoch_key(profile->name),
                                          cb_allow_first_provisioning, NULL, NULL, NULL, NULL,
                                          &dmp_sample1_nvs_anchor_ops, &g_sample_anchor);
         dmp_sample1_endpoint_hooks hooks;
@@ -1234,7 +1218,7 @@ static bool init_dmp_stack(const char *profile_name)
 
         dmp_sample1_principal principal = {
             .namespace_id = g_profile_config.namespace_id,
-            .origin_id = profile_controller_node_id(profile_name)
+            .origin_id = profile->producer
         };
         if (dmp_sample1_endpoint_init(&g_sample_endpoint, &g_endpoint, principal,
                                       &hooks) != DMP_SAMPLE1_OWNER_OK) {
@@ -1928,13 +1912,14 @@ static void trigger_service2_transfer(uint32_t peer_idx, size_t bytes)
 
     /* Initialize deterministic test pattern */
     for (size_t i = 0; i < bytes; ++i) {
-        g_command_scratch[i] = (uint8_t)((i * 31U + 17U) & 0xFFU);
+        g_command_scratch.bytes[i] = (uint8_t)((i * 31U + 17U) & 0xFFU);
     }
 
     dmp_time_ms now = (dmp_time_ms)(esp_timer_get_time() / 1000LL);
     dmp_status st = dmp_endpoint_submit_data_to(
         &g_endpoint, g_state.peers[peer_idx].handle, QUAL_SERVICE_DATA, true,
-        (dmp_bytes){ g_command_scratch, bytes }, (dmp_bytes){0}, now, &(dmp_reliability_handle){0});
+        (dmp_bytes){ g_command_scratch.bytes, bytes }, (dmp_bytes){0}, now,
+        &(dmp_reliability_handle){0});
 
     if (st != DMP_OK) {
         printf("{\"event\":\"transfer_failed\",\"session\":\"%s\",\"peer_handle\":%u,"
@@ -2080,7 +2065,7 @@ static void trigger_raw_mtu_probe(uint32_t peer_idx, size_t payload_bytes,
         return;
     }
 
-    uint8_t *probe = g_command_scratch;
+    uint8_t *probe = g_command_scratch.bytes;
     memcpy(probe, RAW_MTU_PROBE_MAGIC, sizeof(RAW_MTU_PROBE_MAGIC));
     memcpy(probe + 8U, g_state.session_token, QUAL_SESSION_BYTES);
     probe[16] = (uint8_t)(payload_bytes & 0xffU);
@@ -2198,6 +2183,27 @@ static void rotate_sample1_epoch(uint32_t sample_value)
                ? "true" : "false");
 }
 
+static bool parse_role_number(const char **cursor, uint32_t *value)
+{
+    const char *start = *cursor;
+    char *end;
+    while (isspace((unsigned char)*start)) {
+        ++start;
+    }
+    if (*start == '-') {
+        return false;
+    }
+    errno = 0;
+    unsigned long parsed = strtoul(start, &end, 10);
+    if (end == start || errno == ERANGE || parsed != (uint32_t)parsed ||
+        (*end != '\0' && !isspace((unsigned char)*end))) {
+        return false;
+    }
+    *cursor = end;
+    *value = (uint32_t)parsed;
+    return true;
+}
+
 static void handle_command(const char *line)
 {
     char session[QUAL_SESSION_BYTES * 2U + 1U];
@@ -2241,18 +2247,15 @@ static void handle_command(const char *line)
             printf("{\"event\":\"command_rejected\",\"reason\":\"profile-already-initialized-in-session\"}\n");
             return;
         }
-        if (strcmp(arg1, "retry-2") != 0 && strcmp(arg1, "multi-peer") != 0) {
+        const qual_profile *profile = lookup_profile(arg1);
+        if (profile == NULL) {
             printf("{\"event\":\"command_rejected\",\"reason\":\"unknown-profile\"}\n");
             return;
         }
-        (void)snprintf(g_state.profile_name, sizeof(g_state.profile_name), "%s", arg1);
-        g_state.handshake_scratch_slots = strcmp(arg1, "retry-2") == 0 ? 1U : 2U;
+        (void)snprintf(g_state.profile_name, sizeof(g_state.profile_name), "%s", profile->name);
+        g_state.handshake_scratch_slots = profile->handshake_budget.max_scratch;
         printf("{\"event\":\"profile_set\",\"session\":\"%s\",\"profile\":\"%s\"}\n", session, arg1);
     } else if (strncmp(line, "ROLE ", 5U) == 0) {
-        unsigned int requested_node_id = 0U;
-        unsigned int requested_scratch_slots = 0U;
-        int fields = sscanf(line, "ROLE %15s %31s %u %u %c",
-                            arg1, arg2, &requested_node_id, &requested_scratch_slots, &extra);
         if (!g_state.session_set) {
             printf("{\"event\":\"command_rejected\",\"reason\":\"session-not-set\"}\n");
             return;
@@ -2261,57 +2264,70 @@ static void handle_command(const char *line)
             printf("{\"event\":\"command_rejected\",\"reason\":\"already-initialized\"}\n");
             return;
         }
-        if (fields != 4) {
+        uint32_t requested_node_id;
+        uint32_t requested_scratch_slots;
+        int number_offset = 0;
+        int fields = sscanf(line, "ROLE %15s %31s %n", arg1, arg2, &number_offset);
+        const char *numbers = line + number_offset;
+        if (fields != 2 || !parse_role_number(&numbers, &requested_node_id) ||
+            !parse_role_number(&numbers, &requested_scratch_slots) ||
+            sscanf(numbers, " %c", &extra) == 1) {
             printf("{\"event\":\"command_rejected\",\"reason\":\"role-usage\","
                    "\"expected\":\"ROLE <controller|peer> <profile> <local_node_id> <handshake_scratch_slots>\"}\n");
             return;
         }
+        qual_role role;
         if (strcmp(arg1, "controller") == 0) {
-            g_state.role = ROLE_CONTROLLER;
+            role = ROLE_CONTROLLER;
         } else if (strcmp(arg1, "peer") == 0) {
-            g_state.role = ROLE_PEER;
+            role = ROLE_PEER;
         } else {
             printf("{\"event\":\"command_rejected\",\"reason\":\"unknown-role\"}\n");
             return;
         }
-        const char *prof = arg2;
-        if (strcmp(prof, "retry-2") != 0 && strcmp(prof, "multi-peer") != 0) {
+        const qual_profile *profile = lookup_profile(arg2);
+        if (profile == NULL) {
             printf("{\"event\":\"command_rejected\",\"reason\":\"unknown-profile\"}\n");
             return;
         }
-        if (requested_scratch_slots < 1U || requested_scratch_slots > 2U ||
-            (strcmp(prof, "retry-2") == 0 && requested_scratch_slots != 1U)) {
+        if (requested_scratch_slots == 0U ||
+            requested_scratch_slots > profile->handshake_budget.max_scratch) {
             printf("{\"event\":\"command_rejected\",\"reason\":\"invalid-handshake-scratch-slots\"}\n");
-            g_state.role = ROLE_UNSET;
             return;
         }
-        if (!profile_role_node_id_valid(prof, g_state.role, requested_node_id)) {
+        if (!profile_role_node_id_valid(profile, role, requested_node_id)) {
             printf("{\"event\":\"command_rejected\",\"reason\":\"node-id-not-in-profile\","
-                   "\"node_id\":%u}\n", requested_node_id);
-            g_state.role = ROLE_UNSET;
+                   "\"node_id\":%" PRIu32 "}\n", requested_node_id);
             return;
         }
-        g_state.local_node_id = requested_node_id;
-        g_state.handshake_scratch_slots = requested_scratch_slots;
-        if (!init_dmp_stack(prof)) {
+        if (!init_dmp_stack(profile, role, requested_node_id, requested_scratch_slots)) {
+            /* A late failure can leave a SAMPLE-1 owner bound to the endpoint.
+             * Drop unpublished state before a retry can select a peer role. */
+            memset(&g_sample_endpoint, 0, sizeof(g_sample_endpoint));
+            g_sample1_active = false;
+            g_state.sample_flush_pending = false;
             printf("{\"event\":\"role_failed\",\"session\":\"%s\",\"role\":\"%s\",\"reason\":\"stack-init-failed\"}\n",
                    session, arg1);
-            g_state.role = ROLE_UNSET;
-            g_state.local_node_id = 0U;
             return;
         }
+        g_state.role = role;
+        g_state.local_node_id = requested_node_id;
+        g_state.handshake_scratch_slots = requested_scratch_slots;
+        g_state.active_profile = profile;
+        (void)snprintf(g_state.profile_name, sizeof(g_state.profile_name), "%s", profile->name);
         g_state.stack_initialized = true;
         char hash_hex[65];
         format_hex(g_profile_config.sha256, 32U, hash_hex);
         printf("{\"event\":\"role_set\",\"session\":\"%s\",\"role\":\"%s\",\"profile\":\"%s\","
                "\"profile_hash\":\"%s\",\"node_id\":%" PRIu32 ",\"handshake_scratch_slots\":%" PRIu32 "}\n",
-               session, arg1, prof, hash_hex, g_state.local_node_id, g_state.handshake_scratch_slots);
+               session, arg1, profile->name, hash_hex, g_state.local_node_id,
+               g_state.handshake_scratch_slots);
     } else if (strncmp(line, "PEER ", 5U) == 0) {
         memset(arg1, 0, sizeof arg1);
         memset(arg2, 0, sizeof arg2);
         extra = '\0';
         int fields = sscanf(line, "PEER %17s %31s %c", arg1, arg2, &extra);
-        if (!g_state.session_set || g_state.role == ROLE_UNSET) {
+        if (!g_state.session_set || !g_state.stack_initialized) {
             printf("{\"event\":\"command_rejected\",\"reason\":\"role-or-session-not-set\"}\n");
             return;
         }
@@ -2336,8 +2352,8 @@ static void handle_command(const char *line)
 
         uint32_t peer_idx = g_state.peer_count;
         uint32_t expected_node_id = g_state.role == ROLE_CONTROLLER
-                                        ? profile_peer_node_id(g_state.profile_name, peer_idx)
-                                        : profile_controller_node_id(g_state.profile_name);
+                                        ? g_state.active_profile->consumers[peer_idx]
+                                        : g_state.active_profile->producer;
         if (expected_node_id == 0U) {
             printf("{\"event\":\"command_rejected\",\"reason\":\"peer-node-unavailable\"}\n");
             return;
@@ -2733,8 +2749,10 @@ void app_main(void)
             }
         }
 
-        /* Poll endpoint and drive timeouts */
-        (void)dmp_endpoint_poll(&g_endpoint, now);
+        /* ROLE publishes readiness only after every startup step succeeds. */
+        if (g_state.stack_initialized) {
+            (void)dmp_endpoint_poll(&g_endpoint, now);
+        }
         if (g_state.sample_flush_pending && g_sample_endpoint.initialized != 0U) {
             g_state.sample_flush_pending = false;
             if (dmp_sample1_endpoint_flush(&g_sample_endpoint, hw_hs_now_ms(NULL)) == DMP_SAMPLE1_OWNER_BUSY) {

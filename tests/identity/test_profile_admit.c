@@ -77,6 +77,36 @@ static void valid_config(dmp_config *config)
     config->synchronous_completion = false;
 }
 
+static int test_admission_overlap(void)
+{
+    union {
+        dmp_config first;
+        struct {
+            unsigned char prefix[_Alignof(dmp_config)];
+            dmp_admitted_profile shifted;
+        } later;
+    } storage;
+    unsigned char expected[sizeof(dmp_config)];
+    unsigned char snapshot[sizeof storage];
+
+    memset(&storage, 0xA5, sizeof storage);
+    valid_config(&storage.first);
+    CHECK((unsigned char *)&storage.later.shifted > (unsigned char *)&storage);
+    CHECK((unsigned char *)&storage.later.shifted < (unsigned char *)&storage + sizeof storage.first);
+    memcpy(expected, &storage.first, sizeof expected);
+    CHECK(dmp_config_admit(&storage.first, &storage.later.shifted) == DMP_OK);
+    CHECK(memcmp(&storage.later.shifted, expected, sizeof expected) == 0);
+    CHECK(dmp_config_admit(&storage.later.shifted, &storage.first) == DMP_OK);
+    CHECK(memcmp(&storage.first, expected, sizeof expected) == 0);
+
+    storage.first.origin_route = 1U;
+    storage.first.origin_ttl = 16U;
+    memcpy(snapshot, &storage, sizeof snapshot);
+    CHECK(dmp_config_admit(&storage.first, &storage.later.shifted) == DMP_INVALID_ARGUMENT);
+    CHECK(memcmp(&storage, snapshot, sizeof snapshot) == 0);
+    return 0;
+}
+
 static int test_config_equal(void)
 {
     dmp_config left;
@@ -1333,6 +1363,7 @@ static int admit_config_stdio(void)
 static int run_tests(void)
 {
     CHECK(test_arguments_and_copy() == 0);
+    CHECK(test_admission_overlap() == 0);
     CHECK(test_config_equal() == 0);
     CHECK(header_closed() == 0);
     CHECK(test_budget() == 0);

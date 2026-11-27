@@ -1,8 +1,15 @@
 get_filename_component(DMP_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../../.." ABSOLUTE)
 
+option(DMP_QUAL_STARTUP_TEST "Build the offline ESP-NOW qualifier startup regression" OFF)
+if(DMP_QUAL_STARTUP_TEST)
+    set(qualification_main "test_qualifier_startup.c")
+else()
+    set(qualification_main "main.c")
+endif()
+
 idf_component_register(
     SRCS
-        "main.c"
+        "${qualification_main}"
         "qual_console_line.c"
         "qual_handshake_frame.c"
         "qual_handshake_readiness.c"
@@ -30,3 +37,6 @@ target_compile_options(${COMPONENT_LIB} PRIVATE -Wall -Wextra -Werror)
 target_link_options(${COMPONENT_LIB} INTERFACE
     "-Wl,--wrap=randombytes_stir"
     "-Wl,--wrap=randombytes_buf")
+if(DMP_QUAL_STARTUP_TEST AND IDF_TARGET STREQUAL "esp32c3")
+    target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=adc2_cal_include")
+endif()
