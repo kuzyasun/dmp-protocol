@@ -88,14 +88,19 @@ typedef uint32_t (*dmp_endpoint_request_validate_fn)(void *user,
                                                      uint32_t service_id,
                                                      dmp_bytes plaintext);
 
-/* Optional application schema check for an RSP on a non-control service.
- * Run after authentication/size/reassembly and before reliability can accept
- * the result or queue its receipt. Return nonzero only for a valid result;
- * zero silently drops the response so the matching request remains active.
- * The frame is the logical response view and plaintext borrows endpoint
- * storage until the callback returns. It shares validate_request_user as its
- * context; it must be deterministic, side-effect-free and non-reentrant so a
- * retransmitted result cannot change application state before acceptance. */
+/* Optional schema check for the first correlated application result on a
+ * non-control service: reliable RSP or reliable ERR with STATUS >=64. Run
+ * after integrity/authentication, authorization and complete reassembly, before
+ * accepting the result or sending its receipt. Zero silently drops the result
+ * and leaves a pending request active. A first late result can also reach this
+ * callback after UNKNOWN while its correlation is retained. Keep any schema
+ * information needed to validate that result if it should receive a receipt.
+ * Protocol rejections and accepted result duplicates bypass this check.
+ * The frame view and plaintext are borrowed for
+ * the call. The view's fields and payload describe the complete logical result;
+ * its raw frame spans can still refer to the completing fragment. This callback
+ * shares validate_request_user and must be deterministic, side-effect-free
+ * and non-reentrant. */
 typedef int (*dmp_endpoint_result_validate_fn)(void *user, const dmp_frame_view *frame,
                                                uint32_t service_id, dmp_bytes plaintext);
 

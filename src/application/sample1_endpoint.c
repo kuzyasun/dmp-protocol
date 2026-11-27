@@ -1,5 +1,6 @@
 #include "sample1_endpoint.h"
 
+#include "../core/little_endian.h"
 #include "../identity/compare.h"
 
 #include <string.h>
@@ -607,4 +608,32 @@ bool dmp_sample1_validate_data(void *user, uint32_t service_id,
     (void)user;
     (void)source;
     return service_id == 1U && plaintext.data != NULL && plaintext.size == DMP_SAMPLE1_TELEM_BYTES;
+}
+
+bool dmp_sample1_result_valid(uint8_t request_opcode, const dmp_frame_view *frame,
+                              dmp_bytes plaintext)
+{
+    enum { STATUS_EXTENSION_TAG = 0x15U };
+    size_t cursor = 0U;
+    dmp_extension_view extension;
+
+    if ((frame->fields.options & DMP_OPT_PAYLOAD_DESC) != 0U) {
+        return false;
+    }
+    while (dmp_extension_next(frame->extensions, &cursor, &extension) == DMP_OK) {
+        if (extension.tag == STATUS_EXTENSION_TAG) {
+            return frame->fields.type == DMP_TYPE_ERR &&
+                   request_opcode == DMP_SAMPLE1_READ_OPCODE && plaintext.size == 0U &&
+                   extension.value.size == 1U && extension.value.data[0] == DMP_SAMPLE1_NO_SAMPLE_STATUS;
+        }
+    }
+    if (frame->fields.type != DMP_TYPE_RSP || plaintext.data == NULL || plaintext.size == 0U ||
+        plaintext.data[0] != request_opcode) {
+        return false;
+    }
+    if (request_opcode == DMP_SAMPLE1_STATUS_OPCODE) {
+        return plaintext.size == DMP_SAMPLE1_STATUS_BYTES && plaintext.data[1] <= 1U;
+    }
+    return request_opcode == DMP_SAMPLE1_READ_OPCODE && plaintext.size == DMP_SAMPLE1_READ_BYTES &&
+           dmp_load_le64(plaintext.data + 1U) != 0U && dmp_load_le32(plaintext.data + 9U) != 0U;
 }

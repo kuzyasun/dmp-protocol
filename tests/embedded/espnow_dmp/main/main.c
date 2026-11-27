@@ -701,6 +701,15 @@ static uint32_t validate_sample1_request(void *user, const dmp_frame_view *frame
     return 0U;
 }
 
+static int validate_sample1_read_result(void *user, const dmp_frame_view *frame,
+                                        uint32_t service_id, dmp_bytes payload)
+{
+    (void)user;
+    /* SAMPLE_READ is the only command that submits a service-1 request. */
+    return service_id != QUAL_SERVICE_SAMPLE1 ||
+           dmp_sample1_result_valid(DMP_SAMPLE1_READ_OPCODE, frame, payload);
+}
+
 /* SAMPLE-1 NVS epoch check */
 static void execute_nvs_check(void)
 {
@@ -1146,6 +1155,7 @@ static bool init_dmp_stack(const qual_profile *profile, qual_role role, uint32_t
     storage.notice = on_endpoint_notice;
     storage.notice_user = &g_state;
     storage.validate_request = validate_sample1_request;
+    storage.validate_result = validate_sample1_read_result;
     storage.validate_data = dmp_sample1_validate_data;
     storage.read_time = hw_hs_now_ms;
     storage.maximum_grants = g_state.maximum_grants;

@@ -7,6 +7,7 @@
 #include "../core/little_endian.h"
 #include "../identity/compare.h"
 #include "../reliability/fragment_plan.h"
+#include "../reliability/result_validation.h"
 #include "../security/handshake.h"
 
 #include <string.h>
@@ -3743,25 +3744,6 @@ static dmp_status validate_request_before_accept(dmp_endpoint *endpoint,
     return reject_authenticated_req(endpoint, wire_frame, service, context, protocol_status, now);
 }
 
-static dmp_status validate_result_before_accept(dmp_endpoint *endpoint,
-                                                const dmp_frame_view *frame,
-                                                uint32_t service, dmp_bytes payload,
-                                                int *handled)
-{
-    if (endpoint == NULL || frame == NULL || handled == NULL || !dmp_bytes_valid(payload)) {
-        return DMP_INVALID_ARGUMENT;
-    }
-    *handled = 0;
-    if (frame->fields.type != DMP_TYPE_RSP || service == 0U ||
-        endpoint->validate_result == NULL) {
-        return DMP_OK;
-    }
-    if (!endpoint->validate_result(endpoint->validate_request_user, frame, service, payload)) {
-        *handled = 1;
-    }
-    return DMP_OK;
-}
-
 static int freshness_duplicate_grant(dmp_endpoint *endpoint, dmp_message_key key,
                                      uint32_t attempt, uint32_t requested_lifetime)
 {
@@ -4023,7 +4005,8 @@ static int freshness_command(uint8_t type)
  * this local view: the saved assembly and the wire bytes stay fragmented. */
 static dmp_status present_assembled(dmp_endpoint *endpoint, const dmp_frame_view *frame,
                                     uint32_t service, dmp_identity_handle context, dmp_bytes full,
-                                    dmp_time_ms now, int *deliver_assembled)
+                                    dmp_reassembly_handle handle, dmp_time_ms now,
+                                    int *deliver_assembled)
 {
     dmp_frame_view logical;
     dmp_reliability_input input;
@@ -4031,6 +4014,11 @@ static dmp_status present_assembled(dmp_endpoint *endpoint, const dmp_frame_view
     dmp_status status;
     int handled = 0;
     int retained_rejection = 0;
+    dmp_reliability_result_validation validation = {
+        .validate = endpoint->validate_result,
+        .user = endpoint->validate_request_user,
+        .logical_frame = &logical,
+    };
 
     if (deliver_assembled == NULL) {
         return DMP_INVALID_ARGUMENT;
@@ -4043,12 +4031,11 @@ static dmp_status present_assembled(dmp_endpoint *endpoint, const dmp_frame_view
     logical.payload = full;
     status = validate_request_before_accept(endpoint, &logical, frame, service, context, full, 1, now,
                                             &handled, &retained_rejection);
-    if (status != DMP_OK || handled != 0) {
+    if (status != DMP_OK) {
         return status;
     }
-    status = validate_result_before_accept(endpoint, &logical, service, full, &handled);
-    if (status != DMP_OK || handled != 0) {
-        return status;
+    if (handled != 0) {
+        return dmp_reassembly_reject(&endpoint->reassembly, handle);
     }
     memset(&input, 0, sizeof input);
     input.frame = frame;
@@ -4061,10 +4048,14 @@ static dmp_status present_assembled(dmp_endpoint *endpoint, const dmp_frame_view
     }
     input.immutable_metadata = metadata;
     use_context(endpoint, context);
-    status = dmp_reliability_on_rx(&endpoint->reliability, &input, now);
+    status = dmp_reliability_on_rx_validate_result(&endpoint->reliability, &input, now, &validation);
     use_context(endpoint, PEER(endpoint, context));
     if (status != DMP_BUSY && status != DMP_INCOMPLETE) {
         freshness_consume_frame(endpoint, frame, service, context, now);
+    }
+    if (validation.discarded_result || (status == DMP_OK && retained_rejection != 0)) {
+        dmp_status rejected = dmp_reassembly_reject(&endpoint->reassembly, handle);
+        return rejected == DMP_OK ? status : rejected;
     }
     if ((status == DMP_OK || status == DMP_DUPLICATE) && retained_rejection == 0) {
         *deliver_assembled = 1;
@@ -4133,19 +4124,12 @@ static dmp_status take_fragment(dmp_endpoint *endpoint, const dmp_frame_view *fr
         }
         /* A fresh-PN probe of an accepted transfer repeats the receipt. It
          * does not dispatch the payload again. */
+        handle.slot = (uint32_t)(slot - endpoint->reassembly.storage.assemblies);
+        handle.generation = slot->generation;
         accepted = present_assembled(endpoint, frame, service, context, assembly_bytes(endpoint, slot),
-                                     now, &deliver_assembled);
+                                     handle, now, &deliver_assembled);
         if (accepted != DMP_OK && accepted != DMP_DUPLICATE && accepted != DMP_BUSY) {
             return accepted;
-        }
-        if (accepted == DMP_OK && deliver_assembled == 0) {
-            dmp_reassembly_handle rejected;
-            rejected.slot = (uint32_t)(slot - endpoint->reassembly.storage.assemblies);
-            rejected.generation = slot->generation;
-            accepted = dmp_reassembly_reject(&endpoint->reassembly, rejected);
-            if (accepted != DMP_OK) {
-                return accepted;
-            }
         }
         return DMP_DUPLICATE;
     }
@@ -4162,16 +4146,10 @@ static dmp_status take_fragment(dmp_endpoint *endpoint, const dmp_frame_view *fr
             return status;
         }
         if (ack_req_logical(frame)) {
-            status = present_assembled(endpoint, frame, service, context, message.payload, now,
-                                       &deliver_assembled);
+            status = present_assembled(endpoint, frame, service, context, message.payload,
+                                       handle, now, &deliver_assembled);
             if (status != DMP_OK && status != DMP_DUPLICATE) {
                 return status;
-            }
-            if (status == DMP_OK && deliver_assembled == 0) {
-                status = dmp_reassembly_reject(&endpoint->reassembly, handle);
-                if (status != DMP_OK) {
-                    return status;
-                }
             }
         }
         if (deliver_assembled != 0) {
@@ -4408,6 +4386,11 @@ static dmp_status take_frame(dmp_endpoint *endpoint, dmp_bytes core, dmp_time_ms
     uint32_t control_reject_status = 0U;
     dmp_identity_handle rx_context;
     dmp_status status;
+    dmp_reliability_result_validation validation = {
+        .validate = endpoint->validate_result,
+        .user = endpoint->validate_request_user,
+        .logical_frame = &view,
+    };
     memset(&view, 0, sizeof view);
     rx_context = PEER(endpoint, context);
     if (secured(endpoint)) {
@@ -4626,14 +4609,6 @@ static dmp_status take_frame(dmp_endpoint *endpoint, dmp_bytes core, dmp_time_ms
             return DMP_LIMIT_EXHAUSTED;
         }
     }
-    if (view.fields.type == DMP_TYPE_RSP && service != 0U &&
-        (view.fields.options & DMP_OPT_FRAG) == 0U) {
-        int handled = 0;
-        status = validate_result_before_accept(endpoint, &view, service, view.payload, &handled);
-        if (status != DMP_OK || handled != 0) {
-            return status;
-        }
-    }
     if (view.fields.type == DMP_TYPE_FRAG_STATUS) {
         dmp_message_key source;
         empty.data = NULL;
@@ -4658,6 +4633,16 @@ static dmp_status take_frame(dmp_endpoint *endpoint, dmp_bytes core, dmp_time_ms
         return status;
     }
     if ((view.fields.options & DMP_OPT_FRAG) != 0U) {
+        if ((view.fields.options & DMP_OPT_ACK_REQ) == 0U) {
+            uint32_t wire_status;
+            if (view.fields.type == DMP_TYPE_RSP) {
+                return DMP_UNSUPPORTED;
+            }
+            if (view.fields.type == DMP_TYPE_ERR && read_wire_status(&view, &wire_status) &&
+                wire_status >= 64U) {
+                return DMP_MALFORMED;
+            }
+        }
         status = take_fragment(endpoint, &view, service, rx_context, now);
         if (status != DMP_OK && status != DMP_DUPLICATE && status != DMP_INCOMPLETE &&
             freshness_required(&endpoint->profile, service)) {
@@ -4695,7 +4680,7 @@ static dmp_status take_frame(dmp_endpoint *endpoint, dmp_bytes core, dmp_time_ms
     input.plaintext = view.payload;
     input.immutable_metadata = metadata;
     use_context(endpoint, rx_context);
-    status = dmp_reliability_on_rx(&endpoint->reliability, &input, now);
+    status = dmp_reliability_on_rx_validate_result(&endpoint->reliability, &input, now, &validation);
     use_context(endpoint, PEER(endpoint, context));
     if (status != DMP_BUSY && status != DMP_INCOMPLETE) {
         freshness_consume_frame(endpoint, &view, service, rx_context, now);

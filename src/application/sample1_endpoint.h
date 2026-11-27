@@ -108,6 +108,10 @@ dmp_sample1_owner_result dmp_sample1_endpoint_publish(
 bool dmp_sample1_validate_data(void *user, uint32_t service_id,
                               dmp_message_key source, dmp_bytes plaintext);
 
+/* Validate a correlated SAMPLE-1 result against the caller's request opcode. */
+bool dmp_sample1_result_valid(uint8_t request_opcode, const dmp_frame_view *frame,
+                              dmp_bytes plaintext);
+
 #ifdef __cplusplus
 }
 #endif

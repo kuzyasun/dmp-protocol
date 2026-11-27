@@ -330,6 +330,7 @@ static dmp_config p23_effective_config;
 static dmp_hs_budget p23_effective_budget;
 static int g_validate_sample1_requests;
 static int g_validate_sample1_results;
+static unsigned g_sample1_result_validator_calls;
 #if !defined(DMP_P23_TARGET)
 static uint32_t g_endpoint_test_assembly_quota_override;
 #endif
@@ -405,16 +406,25 @@ static void expect_sample1_result(node *self, dmp_message_key request,
     self->app.sample1_expected_request_live = 1U;
 }
 
-static int validate_sample1_result(void *user, const dmp_frame_view *frame,
-                                   uint32_t service_id, dmp_bytes payload)
+static const uint8_t OPAQUE_ERROR_DIAGNOSTIC[SAMPLE1_READ_BYTES] = {0xDEU, 0xADU, 0xBEU, 0xEFU};
+
+static int validate_test_result(void *user, const dmp_frame_view *frame,
+                                uint32_t service_id, dmp_bytes payload)
 {
     node *self = user;
     dmp_message_key reply_to;
     dmp_identity_handle context;
-    uint64_t epoch;
-    uint32_t index;
-    if (frame == NULL || frame->fields.type != DMP_TYPE_RSP || service_id != 1U ||
-        payload.data == NULL || self == NULL ||
+    g_sample1_result_validator_calls++;
+    if (service_id == 2U) {
+        return self->app.sample1_expected_request_live != 0U &&
+               frame->fields.type == DMP_TYPE_ERR &&
+               (frame->fields.options & DMP_OPT_FRAG) == 0U &&
+               frame->fields.fragment.total_size == 0U &&
+               frame->payload.data == payload.data && frame->payload.size == payload.size &&
+               payload.size == sizeof OPAQUE_ERROR_DIAGNOSTIC &&
+               memcmp(payload.data, OPAQUE_ERROR_DIAGNOSTIC, payload.size) == 0;
+    }
+    if (self == NULL ||
         self->app.sample1_expected_request_live == 0U ||
         self->app.sample1_expected_request_opcode == 0U ||
         self->endpoint.active_peer_slot >= self->endpoint.profile.peers) {
@@ -426,20 +436,7 @@ static int validate_sample1_result(void *user, const dmp_frame_view *frame,
         !message_key_equal(reply_to, self->app.sample1_expected_request)) {
         return 0;
     }
-    if (payload.data[0] != self->app.sample1_expected_request_opcode) {
-        return 0;
-    }
-    if (self->app.sample1_expected_request_opcode == SAMPLE1_STATUS &&
-        payload.size == SAMPLE1_STATUS_BYTES && payload.data[0] == SAMPLE1_STATUS) {
-        return payload.data[1] <= 1U;
-    }
-    if (self->app.sample1_expected_request_opcode != SAMPLE1_READ ||
-        payload.size != SAMPLE1_READ_BYTES || payload.data[0] != SAMPLE1_READ) {
-        return 0;
-    }
-    epoch = sample1_load_u64(payload.data + 1U);
-    index = sample1_load_u32(payload.data + 9U);
-    return epoch != 0U && index != 0U;
+    return dmp_sample1_result_valid(self->app.sample1_expected_request_opcode, frame, payload);
 }
 
 static dmp_bytes span(const void *data, size_t size)
@@ -1156,7 +1153,7 @@ static int boot_node_slots(node *self, int producer, uint32_t chunk,
     storage.validate_request = validate_sample1_request;
   }
   if (g_validate_sample1_results) {
-    storage.validate_result = validate_sample1_result;
+    storage.validate_result = validate_test_result;
   }
   storage.senders = self->senders;
   storage.sender_capacity = NODE_SENDERS;
@@ -3591,13 +3588,14 @@ static int seal_sample_result(session *env, uint32_t attempt, uint32_t own_seq,
     return 1;
 }
 
-static int seal_sample_result_fragment(session *env, uint32_t attempt, uint32_t own_seq,
-                                       uint32_t reply_seq, uint32_t fragment_index,
-                                       uint32_t chunk_size, uint32_t total_size, dmp_bytes payload,
-                                       uint8_t wrapped[FRAME_CAP], size_t *wrapped_n)
+static int seal_sample_result_shape(session *env, uint32_t attempt, uint32_t own_seq,
+                                    uint32_t reply_seq, uint8_t service_id, uint8_t wire_status,
+                                    bool ack_req,
+                                    dmp_fragment_fields geometry, dmp_bytes payload,
+                                    uint8_t wrapped[FRAME_CAP], size_t *wrapped_n)
 {
     dmp_frame_spec spec;
-    uint8_t extensions[8];
+    uint8_t extensions[13];
     uint8_t value[5];
     uint8_t sealed[MTU];
     size_t value_n;
@@ -3612,13 +3610,23 @@ static int seal_sample_result_fragment(session *env, uint32_t attempt, uint32_t 
     extensions[ext_n++] = (uint8_t)value_n;
     memcpy(extensions + ext_n, value, value_n);
     ext_n += value_n;
+    if (service_id != 1U) {
+        extensions[ext_n++] = 0x11U; /* SERVICE */
+        extensions[ext_n++] = 1U;
+        extensions[ext_n++] = service_id;
+    }
+    if (wire_status != 0U) {
+        extensions[ext_n++] = 0x15U; /* STATUS */
+        extensions[ext_n++] = 1U;
+        extensions[ext_n++] = wire_status;
+    }
     memset(&spec, 0, sizeof spec);
-    spec.fields.type = (uint8_t)DMP_TYPE_RSP;
-    spec.fields.options = (uint8_t)(DMP_OPT_SEQ | DMP_OPT_ACK_REQ | DMP_OPT_FRAG | DMP_OPT_EXT);
+    spec.fields.type = wire_status >= 64U ? DMP_TYPE_ERR : DMP_TYPE_RSP;
+    spec.fields.options = (uint8_t)(DMP_OPT_SEQ | DMP_OPT_EXT |
+                                    (ack_req ? DMP_OPT_ACK_REQ : 0U) |
+                                    (geometry.total_size != 0U ? DMP_OPT_FRAG : 0U));
     spec.fields.seq = own_seq;
-    spec.fields.fragment.index = fragment_index;
-    spec.fields.fragment.chunk_size = chunk_size;
-    spec.fields.fragment.total_size = total_size;
+    spec.fields.fragment = geometry;
     spec.extensions = span(extensions, ext_n);
     spec.payload = payload;
     if (dmp_hs_seal_logical(env->initiator, attempt, &spec, sealed, sizeof sealed, &sealed_n) !=
@@ -6927,7 +6935,16 @@ static int test_protected_sample_invalid_telem(void)
     return 0;
 }
 
-static int run_protected_sample_fragmented_result(int valid_result)
+typedef enum {
+    FRAGMENTED_RESULT_VALID,
+    FRAGMENTED_RESULT_INVALID_SAMPLE_RSP,
+    FRAGMENTED_RESULT_INVALID_SAMPLE_ERR,
+    FRAGMENTED_RESULT_UNEXPECTED_ERR,
+    FRAGMENTED_RESULT_FORBIDDEN_RSP_STATUS,
+    FRAGMENTED_RESULT_VALID_OPAQUE_ERR,
+} fragmented_result_case;
+
+static int run_protected_fragmented_result(fragmented_result_case test_case)
 {
     const noise_fixture_probe_fixture_t *fixture = find_fixture("nnpsk0");
     session env;
@@ -6943,6 +6960,175 @@ static int run_protected_sample_fragmented_result(int valid_result)
     dmp_time_ms valid_result_at = now + 2U;
     uint32_t fragment;
     dmp_status status;
+    const bool opaque_err = test_case == FRAGMENTED_RESULT_VALID_OPAQUE_ERR;
+    const bool unmatched = test_case == FRAGMENTED_RESULT_UNEXPECTED_ERR;
+    const bool forbidden_status = test_case == FRAGMENTED_RESULT_FORBIDDEN_RSP_STATUS;
+    const uint8_t service_id = opaque_err ? 2U : 1U;
+    const uint8_t valid_status = opaque_err ? 65U : 0U;
+
+    if (fixture == NULL || !make_pair(&env, &port, fixture, NULL, NULL, 0) ||
+        !drive_nn(&env, &index) || !activate(&env, index)) {
+        close_session(&env);
+        return 1;
+    }
+    g_validate_sample1_results = !unmatched && !forbidden_status;
+    if (boot_node(&left, 1, 64U, 16U, now) != 0 ||
+        boot_node(&right, 0, 64U, 16U, now) != 0) {
+        g_validate_sample1_results = 0;
+        close_session(&env);
+        return 1;
+    }
+    g_validate_sample1_results = 0;
+    CHECK(bind_pair(&env, index) == 0);
+
+    CHECK(dmp_endpoint_submit_req(&right.endpoint, service_id, span(&read, 1U), now, &request) == DMP_OK);
+    right.wire.now = now;
+    CHECK(dmp_endpoint_poll(&right.endpoint, now) == DMP_OK);
+    CHECK(deliver_all(&right, &left, now) == 0);
+    CHECK(left.app.accepts == 1 && left.app.have_pending);
+    request_key = right.senders[request.slot].own;
+    expect_sample1_result(&right, request_key, SAMPLE1_READ);
+
+    if (test_case != FRAGMENTED_RESULT_VALID && !opaque_err) {
+        uint8_t wrong_opcode[SAMPLE1_STATUS_BYTES];
+        const uint32_t reply_seq = request_key.seq + (unmatched ? 1U : 0U);
+        const bool invalid_err = test_case == FRAGMENTED_RESULT_INVALID_SAMPLE_ERR || unmatched;
+        const uint8_t invalid_status = invalid_err ? DMP_SAMPLE1_NO_SAMPLE_STATUS :
+                                       forbidden_status ? 1U : 0U;
+        CHECK(sample1_status_rsp(wrong_opcode, 1U) == sizeof wrong_opcode);
+        for (fragment = 0U; fragment < 2U; ++fragment) {
+            CHECK(seal_sample_result_shape(&env, index, 300U, reply_seq, service_id, invalid_status,
+                                           true, (dmp_fragment_fields){fragment, 1U, sizeof wrong_opcode},
+                                           span(wrong_opcode + fragment, 1U), wrapped, &wrapped_n));
+            right.wire.now = now + fragment;
+            status = dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n),
+                                     now + fragment);
+            CHECK(status == (fragment == 0U ? DMP_INCOMPLETE :
+                             forbidden_status ? DMP_MALFORMED : DMP_OK));
+        }
+        CHECK(right.app.results == 0 && right.app.assembled == 0 &&
+              right.senders[request.slot].live != 0U &&
+              right.wire.n == 0);
+        CHECK(right.endpoint.profile.assemblies_per_peer == 1U);
+        CHECK(right.endpoint.reassembly.storage.assemblies[0].live == 0U);
+        CHECK(right.endpoint.reassembly.storage.tombstones[0].state ==
+              DMP_REASSEMBLY_TOMBSTONE_REJECTED);
+
+        /* A fresh-PN replay cannot recreate the rejected assembly, and it does
+         * not prevent the next valid fragmented result from using the single
+         * DIRECT-1 assembly slot. */
+        for (fragment = 0U; fragment < 2U; ++fragment) {
+            size_t offset = (size_t)fragment;
+            CHECK(seal_sample_result_shape(&env, index, 300U, reply_seq, service_id, invalid_status,
+                                           true, (dmp_fragment_fields){fragment, 1U, sizeof wrong_opcode},
+                                           span(wrong_opcode + offset, 1U), wrapped, &wrapped_n));
+            right.wire.now = now + 2U + fragment;
+            status = dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n),
+                                     now + 2U + fragment);
+            CHECK(status == DMP_CANCELLED);
+            CHECK(right.endpoint.reassembly.storage.assemblies[0].live == 0U);
+        }
+        CHECK(right.app.results == 0 && right.senders[request.slot].live != 0U &&
+              right.wire.n == 0);
+        valid_result_at = now + 4U;
+        if (test_case == FRAGMENTED_RESULT_INVALID_SAMPLE_ERR) {
+            CHECK(seal_sample_result_shape(&env, index, 302U, request_key.seq, service_id,
+                                           invalid_status, false,
+                                           (dmp_fragment_fields){0U, 1U, sizeof wrong_opcode},
+                                           span(wrong_opcode, 1U), wrapped, &wrapped_n));
+            CHECK(dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n), valid_result_at) ==
+                  DMP_MALFORMED);
+            CHECK(right.endpoint.reassembly.storage.assemblies[0].live == 0U);
+        }
+    }
+
+    if (opaque_err) {
+        memcpy(result, OPAQUE_ERROR_DIAGNOSTIC, sizeof result);
+    } else {
+        CHECK(sample1_read_rsp(result, 9U, 2U, 200U) == sizeof result);
+    }
+    for (fragment = 0U; fragment < 2U; ++fragment) {
+        size_t offset = (size_t)fragment * 16U;
+        size_t slice_n = sizeof result - offset;
+        if (slice_n > 16U) {
+            slice_n = 16U;
+        }
+        CHECK(seal_sample_result_shape(&env, index, 301U, request_key.seq, service_id, valid_status, true,
+                                       (dmp_fragment_fields){fragment, 16U, sizeof result},
+                                       span(result + offset, slice_n), wrapped, &wrapped_n));
+        right.wire.now = valid_result_at + fragment;
+        status = dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n),
+                                 valid_result_at + fragment);
+        if (status != (fragment == 0U ? DMP_INCOMPLETE : DMP_OK)) {
+            (void)fprintf(stderr,
+                          "follow-up result fragment %u returned %s (%d)\n",
+                          (unsigned)fragment, dmp_status_name(status), (int)status);
+            return 1;
+        }
+    }
+    CHECK(right.app.results == 1 && right.app.last_status == valid_status &&
+          right.app.last_result_event == (opaque_err ? DMP_ENDPOINT_APPLICATION_ERROR : DMP_ENDPOINT_RESULT) &&
+          same_handle(right.app.result_request, request));
+    CHECK(right.app.result_n == sizeof result &&
+          memcmp(right.app.result, result, sizeof result) == 0);
+    if (opaque_err) {
+        const unsigned validator_calls = g_sample1_result_validator_calls;
+        uint8_t frame_type = 0U;
+        now = valid_result_at + 1U;
+        CHECK(right.wire.n == 1 && protected_frame_type_seq(right.wire.q[0].frame,
+              right.wire.q[0].len, now, &frame_type, NULL) && frame_type == DMP_TYPE_ACK);
+        CHECK(deliver_all(&right, &left, now) == 0);
+        right.app.sample1_expected_request_live = 0U;
+        now += right.endpoint.profile.receipt_repeat_gap_ms + 1U;
+        right.wire.now = now;
+        CHECK(seal_sample_result_shape(&env, index, 301U, request_key.seq, service_id, valid_status,
+                                       true, (dmp_fragment_fields){0U, 16U, sizeof result},
+                                       span(result, 16U), wrapped, &wrapped_n));
+        CHECK(dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n), now) == DMP_DUPLICATE);
+        CHECK(g_sample1_result_validator_calls == validator_calls);
+        CHECK(right.app.results == 1 && right.app.assembled == 1);
+        CHECK(right.wire.n == 1 && protected_frame_type_seq(right.wire.q[0].frame,
+              right.wire.q[0].len, now, &frame_type, NULL) && frame_type == DMP_TYPE_ACK);
+    }
+    close_session(&env);
+    return 0;
+}
+
+static int test_protected_sample_fragmented_result(void)
+{
+    return run_protected_fragmented_result(FRAGMENTED_RESULT_VALID);
+}
+
+static int test_protected_sample_invalid_fragmented_result(void)
+{
+    return run_protected_fragmented_result(FRAGMENTED_RESULT_INVALID_SAMPLE_RSP);
+}
+
+static int test_protected_sample_invalid_fragmented_error_result(void)
+{
+    CHECK(run_protected_fragmented_result(FRAGMENTED_RESULT_INVALID_SAMPLE_ERR) == 0);
+    CHECK(run_protected_fragmented_result(FRAGMENTED_RESULT_UNEXPECTED_ERR) == 0);
+    CHECK(run_protected_fragmented_result(FRAGMENTED_RESULT_FORBIDDEN_RSP_STATUS) == 0);
+    CHECK(run_protected_fragmented_result(FRAGMENTED_RESULT_VALID_OPAQUE_ERR) == 0);
+    return 0;
+}
+
+static int exercise_protected_sample_invalid_error_result(uint8_t opcode, bool late)
+{
+    const noise_fixture_probe_fixture_t *fixture = find_fixture("nnpsk0");
+    session env;
+    port_ctx port;
+    uint32_t index = 0U;
+    const uint8_t bad_body = 0U;
+    uint8_t valid_status[SAMPLE1_STATUS_BYTES];
+    uint8_t wrapped[FRAME_CAP];
+    size_t wrapped_n = 0U;
+    dmp_reliability_handle request;
+    dmp_message_key request_key;
+    dmp_time_ms now = 20000U;
+    const uint32_t accepted_seq = 305U;
+    uint8_t type = 0U;
+    unsigned validator_calls;
 
     if (fixture == NULL || !make_pair(&env, &port, fixture, NULL, NULL, 0) ||
         !drive_nn(&env, &index) || !activate(&env, index)) {
@@ -6958,91 +7144,95 @@ static int run_protected_sample_fragmented_result(int valid_result)
     }
     g_validate_sample1_results = 0;
     CHECK(bind_pair(&env, index) == 0);
-
-    CHECK(dmp_endpoint_submit_req(&right.endpoint, 1U, span(&read, 1U), now, &request) == DMP_OK);
-    right.wire.now = now;
-    CHECK(dmp_endpoint_poll(&right.endpoint, now) == DMP_OK);
-    CHECK(deliver_all(&right, &left, now) == 0);
-    CHECK(left.app.accepts == 1 && left.app.have_pending);
+    CHECK(dmp_endpoint_submit_req(&right.endpoint, 1U, span(&opcode, 1U), now, &request) == DMP_OK);
     request_key = right.senders[request.slot].own;
-    expect_sample1_result(&right, request_key, SAMPLE1_READ);
-
-    if (valid_result == 0) {
-        uint8_t wrong_opcode[SAMPLE1_STATUS_BYTES];
-        CHECK(sample1_status_rsp(wrong_opcode, 1U) == sizeof wrong_opcode);
-        for (fragment = 0U; fragment < 2U; ++fragment) {
-            CHECK(seal_sample_result_fragment(&env, index, 300U, request_key.seq,
-                                              fragment, 1U, sizeof wrong_opcode,
-                                              span(wrong_opcode + fragment, 1U), wrapped,
-                                              &wrapped_n));
-            right.wire.now = now + fragment;
-            status = dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n),
-                                     now + fragment);
-            CHECK(status == (fragment == 0U ? DMP_INCOMPLETE : DMP_OK));
-        }
-        CHECK(right.app.results == 0 && right.senders[request.slot].live != 0U &&
-              right.wire.n == 0);
-        CHECK(right.endpoint.profile.assemblies_per_peer == 1U);
-        CHECK(right.endpoint.reassembly.storage.assemblies[0].live == 0U);
-        CHECK(right.endpoint.reassembly.storage.tombstones[0].state ==
-              DMP_REASSEMBLY_TOMBSTONE_REJECTED);
-
-        /* A fresh-PN replay cannot recreate the rejected assembly, and it does
-         * not prevent the next valid fragmented result from using the single
-         * DIRECT-1 assembly slot. */
-        for (fragment = 0U; fragment < 2U; ++fragment) {
-            size_t offset = (size_t)fragment;
-            CHECK(seal_sample_result_fragment(&env, index, 300U, request_key.seq,
-                                              fragment, 1U, sizeof wrong_opcode,
-                                              span(wrong_opcode + offset, 1U), wrapped,
-                                              &wrapped_n));
-            right.wire.now = now + 2U + fragment;
-            status = dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n),
-                                     now + 2U + fragment);
-            CHECK(status == DMP_CANCELLED);
-            CHECK(right.endpoint.reassembly.storage.assemblies[0].live == 0U);
-        }
-        CHECK(right.app.results == 0 && right.senders[request.slot].live != 0U &&
-              right.wire.n == 0);
-        valid_result_at = now + 4U;
+    expect_sample1_result(&right, request_key, opcode);
+    CHECK(dmp_endpoint_poll(&right.endpoint, now) == DMP_OK);
+    CHECK(deliver_all(&right, &left, now) == 0 && left.app.accepts == 1);
+    if (late) {
+        now += right.endpoint.profile.result_deadline_ms;
+        right.wire.now = now;
+        CHECK(dmp_endpoint_poll(&right.endpoint, now) == DMP_OK);
+        CHECK(right.app.unknowns == 1);
     }
 
-    CHECK(sample1_read_rsp(result, 9U, 2U, 200U) == sizeof result);
-    for (fragment = 0U; fragment < 2U; ++fragment) {
-        size_t offset = (size_t)fragment * 16U;
-        size_t slice_n = sizeof result - offset;
-        if (slice_n > 16U) {
-            slice_n = 16U;
-        }
-        CHECK(seal_sample_result_fragment(&env, index, 301U, request_key.seq, fragment, 16U,
-                                         sizeof result, span(result + offset, slice_n), wrapped,
-                                         &wrapped_n));
-        right.wire.now = valid_result_at + fragment;
-        status = dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n),
-                                 valid_result_at + fragment);
-        if (status != (fragment == 0U ? DMP_INCOMPLETE : DMP_OK)) {
-            (void)fprintf(stderr,
-                          "follow-up SAMPLE-1 fragment %u returned %s (%d)\n",
-                          (unsigned)fragment, dmp_status_name(status), (int)status);
-            return 1;
+    validator_calls = g_sample1_result_validator_calls;
+    CHECK(seal_sample_result_shape(&env, index, 300U, request_key.seq + 1U, 1U, SAMPLE_NO_SAMPLE,
+                                   true, (dmp_fragment_fields){0}, span(NULL, 0U), wrapped,
+                                   &wrapped_n));
+    CHECK(dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n), now) == DMP_OK);
+    CHECK(seal_sample_result_shape(&env, index, 301U, request_key.seq, 1U, SAMPLE_NO_SAMPLE,
+                                   false, (dmp_fragment_fields){0}, span(NULL, 0U), wrapped,
+                                   &wrapped_n));
+    CHECK(dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n), now) == DMP_MALFORMED);
+    CHECK(g_sample1_result_validator_calls == validator_calls);
+
+    CHECK(seal_sample_result_shape(&env, index, 302U, request_key.seq, 1U, SAMPLE_NO_SAMPLE,
+                                   true, (dmp_fragment_fields){0}, span(&bad_body, 1U), wrapped,
+                                   &wrapped_n));
+    CHECK(dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n), now) == DMP_OK);
+    CHECK(seal_sample_result_shape(&env, index, 303U, request_key.seq, 1U,
+                                   opcode == SAMPLE1_READ ? SAMPLE_NO_SAMPLE + 1U : SAMPLE_NO_SAMPLE,
+                                   true, (dmp_fragment_fields){0}, span(NULL, 0U), wrapped,
+                                   &wrapped_n));
+    CHECK(dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n), now) == DMP_OK);
+    CHECK(g_sample1_result_validator_calls == validator_calls + 2U);
+    CHECK(right.app.results == 0 && right.wire.n == 0);
+    if (!late) {
+        CHECK(right.senders[request.slot].live != 0U && !right.senders[request.slot].receipt_seen);
+    }
+
+    if (opcode == SAMPLE1_STATUS) {
+        CHECK(sample1_status_rsp(valid_status, 1U) == sizeof valid_status);
+        CHECK(seal_sample_result_shape(&env, index, accepted_seq, request_key.seq, 1U, 0U,
+                                       true, (dmp_fragment_fields){0}, span(valid_status, sizeof valid_status),
+                                       wrapped, &wrapped_n));
+        CHECK(dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n), now) == DMP_OK);
+        CHECK(right.app.results == 1 && right.app.last_result_event == DMP_ENDPOINT_RESULT &&
+              same_handle(right.app.result_request, request));
+    } else {
+        CHECK(seal_sample_result_shape(&env, index, accepted_seq, request_key.seq, 1U, SAMPLE_NO_SAMPLE,
+                                       true, (dmp_fragment_fields){0}, span(NULL, 0U), wrapped,
+                                       &wrapped_n));
+        CHECK(dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n), now) == DMP_OK);
+        if (!late) {
+            CHECK(right.app.results == 1 && right.app.last_result_event == DMP_ENDPOINT_APPLICATION_ERROR &&
+                  right.app.last_status == SAMPLE_NO_SAMPLE && right.app.result_n == 0U &&
+                  same_handle(right.app.result_request, request));
+        } else {
+            CHECK(right.app.results == 0 && right.app.unknowns == 1);
         }
     }
-    CHECK(right.app.results == 1 && right.app.last_status == 0U &&
-          same_handle(right.app.result_request, request));
-    CHECK(right.app.result_n == sizeof result &&
-          memcmp(right.app.result, result, sizeof result) == 0);
+    CHECK(g_sample1_result_validator_calls == validator_calls + 3U);
+    CHECK(right.wire.n == 1 && protected_frame_type_seq(right.wire.q[0].frame,
+          right.wire.q[0].len, now, &type, NULL) && type == DMP_TYPE_ACK);
+    CHECK(deliver_all(&right, &left, now) == 0);
+
+    if (opcode == SAMPLE1_READ) {
+        /* A fresh-PN retry of an already accepted result needs another
+         * receipt even though the application no longer tracks this READ. */
+        right.app.sample1_expected_request_live = 0U;
+        now += right.endpoint.profile.receipt_repeat_gap_ms + 1U;
+        right.wire.now = now;
+        CHECK(seal_sample_result_shape(&env, index, accepted_seq, request_key.seq, 1U, SAMPLE_NO_SAMPLE,
+                                       true, (dmp_fragment_fields){0}, span(NULL, 0U), wrapped,
+                                       &wrapped_n));
+        CHECK(dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n), now) == DMP_OK);
+        CHECK(g_sample1_result_validator_calls == validator_calls + 3U);
+        CHECK(right.app.results == (late ? 0 : 1));
+        CHECK(right.wire.n == 1 && protected_frame_type_seq(right.wire.q[0].frame,
+              right.wire.q[0].len, now, &type, NULL) && type == DMP_TYPE_ACK);
+    }
     close_session(&env);
     return 0;
 }
 
-static int test_protected_sample_fragmented_result(void)
+static int test_protected_sample_invalid_error_result(void)
 {
-    return run_protected_sample_fragmented_result(1);
-}
-
-static int test_protected_sample_invalid_fragmented_result(void)
-{
-    return run_protected_sample_fragmented_result(0);
+    CHECK(exercise_protected_sample_invalid_error_result(SAMPLE1_READ, false) == 0);
+    CHECK(exercise_protected_sample_invalid_error_result(SAMPLE1_STATUS, false) == 0);
+    CHECK(exercise_protected_sample_invalid_error_result(SAMPLE1_READ, true) == 0);
+    return 0;
 }
 
 static int test_protected_err_status_contract(void)
@@ -7148,6 +7338,7 @@ static int test_protected_request_rejection_outcomes(void)
     uint32_t index = 0U;
     const uint8_t read = SAMPLE1_READ;
     dmp_time_ms now = 20000U;
+    const unsigned validator_calls = g_sample1_result_validator_calls;
 
     if (fixture == NULL || !make_pair(&env, &port, fixture, NULL, NULL, 0) ||
         !drive_nn(&env, &index) || !activate(&env, index)) {
@@ -7155,13 +7346,16 @@ static int test_protected_request_rejection_outcomes(void)
         return 1;
     }
     g_validate_sample1_requests = 1;
+    g_validate_sample1_results = 1;
     if (boot_node(&left, 1, 64U, 16U, now) != 0 ||
         boot_node(&right, 0, 64U, 16U, now) != 0) {
         g_validate_sample1_requests = 0;
+        g_validate_sample1_results = 0;
         close_session(&env);
         return 1;
     }
     g_validate_sample1_requests = 0;
+    g_validate_sample1_results = 0;
     CHECK(bind_pair(&env, index) == 0);
 
     for (uint32_t reason = 1U; reason <= 7U; reason++) {
@@ -7198,6 +7392,7 @@ static int test_protected_request_rejection_outcomes(void)
         CHECK(right.wire.pending_count == 1U);
         CHECK(deliver_all(&left, &right, now) == 0);
         CHECK(right.app.request_rejections == reason && right.app.results == 0);
+        CHECK(g_sample1_result_validator_calls == validator_calls);
         CHECK(notice->service_id == 1U && notice->wire_status == reason && notice->payload.size == 0U);
         CHECK(same_handle(notice->request, request) && message_key_equal(notice->source, key));
         CHECK(notice->peer.slot == request.peer.slot && notice->peer.generation == request.peer.generation);
@@ -9988,6 +10183,12 @@ int main(int argc, char **argv) {
   if (strcmp(name, "sample_invalid_fragmented_result") == 0 || strcmp(name, "all") == 0) {
     failed |= test_protected_sample_invalid_fragmented_result();
   }
+  if (strcmp(name, "sample_invalid_error_result") == 0 || strcmp(name, "all") == 0) {
+    failed |= test_protected_sample_invalid_error_result();
+  }
+  if (strcmp(name, "sample_invalid_fragmented_error_result") == 0 || strcmp(name, "all") == 0) {
+    failed |= test_protected_sample_invalid_fragmented_error_result();
+  }
   if (strcmp(name, "err_status_contract") == 0 || strcmp(name, "all") == 0) {
     failed |= test_protected_err_status_contract();
     failed |= test_protected_request_rejection_outcomes();
@@ -10067,6 +10268,8 @@ int main(int argc, char **argv) {
       strcmp(name, "sample_invalid_telem") != 0 &&
       strcmp(name, "sample_fragmented_result") != 0 &&
       strcmp(name, "sample_invalid_fragmented_result") != 0 &&
+      strcmp(name, "sample_invalid_error_result") != 0 &&
+      strcmp(name, "sample_invalid_fragmented_error_result") != 0 &&
       strcmp(name, "err_status_contract") != 0 &&
       strcmp(name, "validator_duplicate_skipped") != 0 &&
       strcmp(name, "retained_rejection_reassembly") != 0 &&

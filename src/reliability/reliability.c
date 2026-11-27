@@ -1,4 +1,5 @@
 #include "fragment_plan.h"
+#include "result_validation.h"
 
 #include "../core/byte_span.h"
 #include "../core/extension_values.h"
@@ -2104,7 +2105,8 @@ static dmp_status handle_ack(dmp_reliability *engine, dmp_message_key reply, uin
 static dmp_status handle_reply(dmp_reliability *engine, const dmp_frame_view *frame,
                                dmp_message_key reply, dmp_message_key source, uint32_t service,
                                dmp_bytes plaintext, dmp_bytes metadata, int status_present,
-                               uint32_t wire_status, dmp_time_ms now)
+                               uint32_t wire_status, dmp_time_ms now,
+                               dmp_reliability_result_validation *validation)
 {
     dmp_reliability_correlation_slot *correlation = NULL;
     dmp_reliability_sender_slot *sender = NULL;
@@ -2174,16 +2176,23 @@ static dmp_status handle_reply(dmp_reliability *engine, const dmp_frame_view *fr
             if (sender == NULL) {
                 return DMP_OK;
             }
-            if (sender->phase == DMP_REL_PHASE_TERMINAL) {
-                /* The local outcome is pending TX settlement. Keep the late
-                 * result receipt, and use the reply as evidence of sending. */
-                sender->possibly_sent = 1U;
-                sender = NULL;
-            }
+        }
+        if (service != 0U && validation != NULL && validation->validate != NULL &&
+            !validation->validate(validation->user, validation->logical_frame, service, plaintext)) {
+            return DMP_OK;
+        }
+        if (sender != NULL && sender->phase == DMP_REL_PHASE_TERMINAL) {
+            /* The local outcome is pending TX settlement. Keep the late
+             * result receipt, and use the reply as evidence of sending. */
+            sender->possibly_sent = 1U;
+            sender = NULL;
         }
         correlation->result_key = source;
         store_result_meta(engine, correlation, frame, metadata);
         correlation->result_delivered = 1U;
+    }
+    if (validation != NULL) {
+        validation->discarded_result = false;
     }
     if (sender != NULL) {
         const dmp_reliability_event event = frame->fields.type == DMP_TYPE_ERR
@@ -3102,8 +3111,10 @@ dmp_status dmp_reliability_repeat_data_receipt(dmp_reliability *engine,
     return status == DMP_OK ? DMP_DUPLICATE : status;
 }
 
-dmp_status dmp_reliability_on_rx(dmp_reliability *engine, const dmp_reliability_input *input,
-                                 dmp_time_ms now)
+dmp_status dmp_reliability_on_rx_validate_result(dmp_reliability *engine,
+                                                 const dmp_reliability_input *input,
+                                                 dmp_time_ms now,
+                                                 dmp_reliability_result_validation *validation)
 {
     const dmp_frame_view *frame;
     dmp_message_key source = {0};
@@ -3112,7 +3123,8 @@ dmp_status dmp_reliability_on_rx(dmp_reliability *engine, const dmp_reliability_
     int unacknowledged_request;
     bool retained_rejection = false;
     dmp_status status;
-    if (!ready(engine) || engine->route_selected == 0U || input == NULL || input->frame == NULL || !dmp_bytes_valid(input->plaintext) ||
+    if (!ready(engine) || engine->route_selected == 0U || input == NULL ||
+        input->frame == NULL || !dmp_bytes_valid(input->plaintext) ||
         !dmp_bytes_valid(input->immutable_metadata)) {
         return DMP_INVALID_ARGUMENT;
     }
@@ -3121,6 +3133,12 @@ dmp_status dmp_reliability_on_rx(dmp_reliability *engine, const dmp_reliability_
     }
     frame = input->frame;
     ack_req = (frame->fields.options & DMP_OPT_ACK_REQ) != 0U;
+    if (validation != NULL) {
+        /* Until matching result acceptance (or its retained duplicate), a
+         * complete result must not hold an assembly slot. */
+        validation->discarded_result = frame->fields.type == DMP_TYPE_RSP ||
+                                       (frame->fields.type == DMP_TYPE_ERR && ack_req);
+    }
     if (frame->fields.type == DMP_TYPE_DATA || frame->fields.type == DMP_TYPE_EVENT) {
         data_admission admission = {0};
         status = preflight_data_receive(engine, input, now, &admission);
@@ -3242,8 +3260,14 @@ dmp_status dmp_reliability_on_rx(dmp_reliability *engine, const dmp_reliability_
             return handle_ack(engine, reply, service);
         }
         return handle_reply(engine, frame, reply, source, service, input->plaintext,
-                            input->immutable_metadata, status_present, wire_status, now);
+                            input->immutable_metadata, status_present, wire_status, now, validation);
     }
+}
+
+dmp_status dmp_reliability_on_rx(dmp_reliability *engine, const dmp_reliability_input *input,
+                                 dmp_time_ms now)
+{
+    return dmp_reliability_on_rx_validate_result(engine, input, now, NULL);
 }
 
 dmp_status dmp_reliability_reject_req(dmp_reliability *engine, const dmp_reliability_input *input,
