@@ -615,8 +615,8 @@ static dmp_status accept_new(dmp_reassembly *engine, const fragment_admission *a
         completion->tombstone_slot = (uint32_t)admission->tombstone;
         completion->live = 1U;
     }
-    memset(payload_ptr(engine, slot_index), 0, engine->profile.message_bytes);
-    memset(metadata_ptr(engine, slot_index), 0, (size_t)DMP_REASSEMBLY_METADATA_BYTES);
+    /* The new bitmap gates unread slices and metadata_len bounds the
+     * copied metadata. Retirement wipes both full arena strides. */
     memset(slot, 0, sizeof *slot);
     memset(tomb, 0, sizeof *tomb);
     tomb->source = admission->key;

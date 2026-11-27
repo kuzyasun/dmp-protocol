@@ -203,7 +203,7 @@ elseif(DMP_BUILD_TESTS)
     if(MSVC)
         target_compile_definitions(dmp_test_endpoint_none PRIVATE _CRT_SECURE_NO_WARNINGS)
     endif()
-    foreach(name sample1 packet fragment fragment_replay data_modes data_local_lifetime retry result_loss receipt_loss
+    foreach(name sample1 packet fragment fragment_replay data_modes data_local_lifetime data_settlement retry result_loss receipt_loss
                  duplicate quota sample_no_sample sample_init_budget sample_same_epoch
                  sample_new_epoch sample_late_assoc sample_superseded sample_invalid
                  sample_epoch_restart sample_epoch_fail sample_epoch_indeterminate

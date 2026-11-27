@@ -52,7 +52,6 @@ void dmp_replay_window_clear(dmp_replay_window *window)
 int dmp_replay_window_admit(const dmp_replay_window *window, uint64_t pn)
 {
     uint32_t width;
-    uint32_t index;
 
     if (window == NULL || window->width < DMP_REPLAY_WINDOW_MIN) {
         return 0;
@@ -67,50 +66,38 @@ int dmp_replay_window_admit(const dmp_replay_window *window, uint64_t pn)
     if (window->highest - pn >= width) {
         return 0;
     }
-    index = (width - 1U) - (uint32_t)(window->highest - pn);
-    return !bit_at(window->bits, index);
+    return !bit_at(window->bits, (uint32_t)pn & (width - 1U));
 }
 
 int dmp_replay_window_commit(dmp_replay_window *window, uint64_t pn)
 {
     uint32_t width;
-    uint32_t index;
-    uint64_t shift;
+    uint32_t mask;
 
-    if (window == NULL || window->width < DMP_REPLAY_WINDOW_MIN ||
-        !dmp_replay_window_admit(window, pn)) {
+    if (!dmp_replay_window_admit(window, pn)) {
         return 0;
     }
     width = window->width;
+    mask = width - 1U;
     if (!window->open) {
-        memset(window->bits, 0, byte_count(width));
         window->open = 1;
         window->highest = pn;
-        bit_put(window->bits, width - 1U, 1);
-        return 1;
-    }
-    if (pn > window->highest) {
-        shift = pn - window->highest;
-        if (shift >= width) {
+    } else if (pn > window->highest) {
+        const uint64_t advance = pn - window->highest;
+
+        if (advance >= width) {
             memset(window->bits, 0, byte_count(width));
         } else {
-            for (index = 0U; index < width; ++index) {
-                int value = 0;
+            const uint32_t first = (uint32_t)window->highest & mask;
 
-                if ((uint64_t)index + shift < width) {
-                    value = bit_at(window->bits, index + (uint32_t)shift);
-                }
-                bit_put(window->bits, index, value);
+            /* Slots for newly skipped PNs can still hold bits from the
+             * previous turn around the ring. The incoming PN is set below. */
+            for (uint32_t skipped = 1U; skipped < (uint32_t)advance; ++skipped) {
+                bit_put(window->bits, (first + skipped) & mask, 0);
             }
         }
         window->highest = pn;
-        bit_put(window->bits, width - 1U, 1);
-        return 1;
     }
-    index = (width - 1U) - (uint32_t)(window->highest - pn);
-    if (bit_at(window->bits, index)) {
-        return 0;
-    }
-    bit_put(window->bits, index, 1);
+    bit_put(window->bits, (uint32_t)pn & mask, 1);
     return 1;
 }

@@ -44,7 +44,10 @@ typedef enum {
     DMP_ENDPOINT_DATA_UNKNOWN = 9,
     DMP_ENDPOINT_DATA_LOCAL_UNSENT = 10,
     DMP_ENDPOINT_DATA_RELEASED = 11,
-    DMP_ENDPOINT_DATA_CREDIT = 12
+    DMP_ENDPOINT_DATA_CREDIT = 12,
+    /* A best-effort DATA submission exceeded its adapter settlement bound.
+     * Identifies the original transfer. The adapter still owns the frame. */
+    DMP_ENDPOINT_DATA_SETTLEMENT_OVERDUE = 13
 } dmp_endpoint_event;
 
 typedef enum {
@@ -64,7 +67,8 @@ typedef struct {
     /* Peer source for REQUEST, RESULT and DATA. Own request key for UNKNOWN.
      * Association identity is this origin, not a CID. */
     dmp_message_key source;
-    /* Borrows engine or decoder storage until this callback returns. */
+    /* Borrows the input packet, decoder, opened plaintext or assembly
+     * until this callback returns. Copy the bytes here to retain them. */
     dmp_bytes payload;
 } dmp_endpoint_notice;
 
@@ -172,8 +176,6 @@ typedef struct {
     size_t adapter_capacity;
     uint8_t *frames;
     size_t frame_capacity;
-    uint8_t *receive_payload;
-    size_t receive_payload_capacity;
     dmp_reassembly_slot *assemblies;
     size_t assembly_capacity;
     dmp_reassembly_tombstone *tombstones;
@@ -306,12 +308,18 @@ typedef struct {
     uint8_t live;
     uint8_t kind;
     uint8_t context_retained;
+    bool data_settlement_reported;
     dmp_peer_handle peer;
     dmp_identity_handle context;
     dmp_tx_token outer_token;
     dmp_tx_token inner_token;
-    dmp_tx_complete_fn complete;
-    void *owner;
+    union {
+        struct {
+            dmp_tx_complete_fn complete;
+            void *owner;
+        } reliability;
+        dmp_time_ms data_settle_by;
+    } completion;
 } dmp_endpoint_tx;
 
 typedef struct {
@@ -481,14 +489,14 @@ dmp_status dmp_endpoint_poll(dmp_endpoint *endpoint, dmp_time_ms now);
 /* One direction of a Stream R byte stream. DMP_QUOTA_EXHAUSTED is the admitted
  * reassembly refusal and does not evict an existing assembly. DMP_DUPLICATE
  * means an identical fragment was ignored. DMP_INCOMPLETE means the transfer
- * is still short of its last slice. The DATA notice borrows the completed
- * payload only until the callback returns. Its terminal fence can outlive
- * the payload slot. */
+ * is still short of its last slice. Keep input readable and unchanged
+ * until the call returns. A DATA terminal fence can outlive its payload slot. */
 dmp_status dmp_endpoint_rx(dmp_endpoint *endpoint, dmp_bytes input, dmp_time_ms now);
 dmp_status dmp_endpoint_rx_from(dmp_endpoint *endpoint, dmp_peer_handle peer,
                                  dmp_bytes input, dmp_time_ms now);
 /* One complete decoded DMP Core frame from a packet transport. This API and
- * rx_packet_from are available only when framing_mode is PACKET. */
+ * rx_packet_from are available only when framing_mode is PACKET. Keep the
+ * packet readable and unchanged until the call returns. */
 dmp_status dmp_endpoint_rx_packet(dmp_endpoint *endpoint, dmp_bytes frame,
                                   dmp_time_ms now);
 dmp_status dmp_endpoint_rx_packet_from(dmp_endpoint *endpoint, dmp_peer_handle peer,

@@ -31,7 +31,6 @@ typedef struct memory_bundle {
     uint8_t correlation_metadata[DMP_RELIABILITY_METADATA_BYTES];
     dmp_reliability_adapter_slot adapters[SLOTS];
     uint8_t frames[SLOTS * MTU];
-    uint8_t receive_payload[MESSAGE_MAX];
     dmp_reassembly_slot assemblies[1];
     dmp_reassembly_tombstone tombstones[TOMBSTONES];
     uint8_t assembly_payload[MESSAGE_MAX];
@@ -185,7 +184,6 @@ int main(int argc, char **argv)
     s.correlation_metadata = b->correlation_metadata; s.correlation_metadata_capacity = sizeof b->correlation_metadata;
     s.adapters = b->adapters; s.adapter_capacity = SLOTS;
     s.frames = b->frames; s.frame_capacity = sizeof b->frames;
-    s.receive_payload = b->receive_payload; s.receive_payload_capacity = sizeof b->receive_payload;
     s.assemblies = b->assemblies; s.assembly_capacity = 1U;
     s.tombstones = b->tombstones; s.tombstone_capacity = TOMBSTONES;
     s.assembly_payload = b->assembly_payload; s.assembly_payload_capacity = sizeof b->assembly_payload;

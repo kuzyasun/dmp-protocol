@@ -30,6 +30,8 @@ MCU_FLAGS = [
 
 REQUIRED_LAYOUT_OBJECTS = {
     "endpoint",
+    "endpoint_bundle",
+    "endpoint_peer_state",
     "endpoint_storage",
     "freshness_slot",
     "sender_slot",

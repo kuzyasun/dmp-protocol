@@ -11,6 +11,7 @@
 #include "dmp/reliability.h"
 #include "dmp/stream.h"
 
+#include "ram_endpoint_bundle.h"
 #include "replay_window.h"
 
 _Static_assert(sizeof(void *) == 4, "MCU layout probe is for a 32-bit ABI");
@@ -20,6 +21,8 @@ _Static_assert(sizeof(void *) == 4, "MCU layout probe is for a 32-bit ABI");
     char ram_mcu_align_##name[_Alignof(type)]
 
 RAM_MCU_REC(endpoint, dmp_endpoint);
+RAM_MCU_REC(endpoint_bundle, endpoint_bundle);
+RAM_MCU_REC(endpoint_peer_state, dmp_endpoint_peer_state);
 RAM_MCU_REC(endpoint_storage, dmp_endpoint_storage);
 RAM_MCU_REC(endpoint_grant, dmp_endpoint_grant);
 RAM_MCU_REC(endpoint_tx, dmp_endpoint_tx);

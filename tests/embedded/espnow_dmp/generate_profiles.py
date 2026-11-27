@@ -55,10 +55,11 @@ def profile_rows(name, document, report):
     if (binding["kind"], binding["context"], binding["ttl"], security["mode"], security["noise_mode"]) != (
             "stream-r", "association", 0, "SEC-1", "NNpsk0") or len(peers) != limits["peers"]:
         raise ValueError(f"{name}: qualification requires a direct SEC-1 NNpsk0 deployment")
-    if document["freshness"]["grant_nodes"]:
-        raise ValueError(f"{name}: qualification has no service-0 lease workload")
     charges = {item["component"]: item["count"] for role in document["resources"]
                if role["role"] == "endpoint" for item in role["charges"]}
+    if (document["freshness"]["grant_nodes"] or document["freshness"]["tokens_per_association"]
+            or any(service["freshness"] for service in services)):
+        raise ValueError(f"{name}: qualification has no service-0 lease workload or slots")
     fields = {
         "namespace_id": identity["namespace"],
         "default_service": identity["default_service"],

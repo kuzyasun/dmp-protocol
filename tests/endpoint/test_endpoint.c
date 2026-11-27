@@ -87,6 +87,8 @@ typedef struct {
     int always_busy;
     int fail_unsent;
     int cancels;
+    bool cancel_inline;
+    dmp_status cancel_status;
     dmp_time_ms now;
     dmp_tx_complete_fn complete;
     void *owner;
@@ -141,6 +143,9 @@ typedef struct {
     int data_releases;
     int data_receipts;
     int data_credits;
+    int data_settlement_overdue;
+    dmp_reliability_handle overdue_transfer;
+    dmp_identity_handle overdue_association;
     dmp_data_local_outcome data_outcome;
     int have_pending;
     dmp_reliability_handle pending;
@@ -178,7 +183,6 @@ struct node {
     uint8_t correlation_metadata[CORRELATIONS * DMP_RELIABILITY_METADATA_BYTES];
     dmp_reliability_adapter_slot adapters[ADAPTERS];
     uint8_t frames[ADAPTERS * MTU];
-    uint8_t receive_payload[MESSAGE];
     dmp_reassembly_slot assemblies[ASSEMBLIES];
     dmp_reassembly_tombstone tombstones[TOMBSTONES];
     dmp_reassembly_completion completions[10];
@@ -494,6 +498,10 @@ static void on_notice(void *user, const dmp_endpoint_notice *notice)
         state->data_receipts++;
     } else if (notice->event == DMP_ENDPOINT_DATA_CREDIT) {
         state->data_credits++;
+    } else if (notice->event == DMP_ENDPOINT_DATA_SETTLEMENT_OVERDUE) {
+        state->data_settlement_overdue++;
+        state->overdue_transfer = notice->request;
+        state->overdue_association = notice->association;
     } else if (notice->event == DMP_ENDPOINT_ASSEMBLED || notice->event == DMP_ENDPOINT_DATA) {
         state->assembled++;
         state->body_n = notice->payload.size <= sizeof state->body ? notice->payload.size : 0U;
@@ -564,14 +572,6 @@ static dmp_status wire_submit(void *context, const dmp_tx_submission *submission
     return DMP_OK;
 }
 
-static dmp_status wire_cancel(void *context, dmp_tx_token token)
-{
-    wire *link = context;
-    link->cancels++;
-    (void)token;
-    return DMP_OK;
-}
-
 static void wire_finish(wire *link, dmp_tx_outcome outcome)
 {
     dmp_tx_complete_fn complete;
@@ -587,6 +587,17 @@ static void wire_finish(wire *link, dmp_tx_outcome outcome)
     link->borrowed_frame = NULL;
     link->borrowed_len = 0U;
     complete(owner, token, outcome, link->now);
+}
+
+static dmp_status wire_cancel(void *context, dmp_tx_token token)
+{
+    wire *link = context;
+    link->cancels++;
+    if (link->cancel_inline && link->pending &&
+        token.slot == link->token.slot && token.generation == link->token.generation) {
+        wire_finish(link, DMP_TX_CANCELLED_UNSENT);
+    }
+    return link->cancel_status;
 }
 
 static int boot_with_binding_profile(node *self, int producer, dmp_time_ms now,
@@ -695,8 +706,6 @@ static int boot_with_binding_profile(node *self, int producer, dmp_time_ms now,
     storage.adapter_capacity = ADAPTERS;
     storage.frames = self->frames;
     storage.frame_capacity = sizeof self->frames;
-    storage.receive_payload = self->receive_payload;
-    storage.receive_payload_capacity = sizeof self->receive_payload;
     storage.assemblies = self->assemblies;
     storage.assembly_capacity = ASSEMBLIES;
     storage.tombstones = self->tombstones;
@@ -1643,6 +1652,129 @@ static int test_data_local_lifetime(void)
     return 0;
 }
 
+static int test_data_settlement(void)
+{
+    const uint8_t data[] = {42U};
+    uint8_t snapshot[FRAME_CAP];
+    dmp_reliability_handle transfer;
+    dmp_peer_handle replacement;
+    dmp_identity_context_config new_context;
+    dmp_identity_handle old_context;
+    dmp_tx_complete_fn stale_complete;
+    dmp_tx_token stale_token;
+    void *stale_owner;
+    dmp_time_ms now = 1000U;
+    dmp_time_ms bound;
+
+    CHECK(boot_with_binding(&left, 1, now, DMP_ENDPOINT_FRAMING_PACKET, 256U,
+                            FRAME_CAP, 16U, DMP_OK) == 0);
+    left.wire.delay = 1;
+    left.wire.cancel_status = DMP_BUSY;
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 2U, false, span(data, sizeof data),
+                                  (dmp_bytes){0}, now, &transfer) == DMP_OK);
+    CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK && left.wire.pending);
+    memcpy(snapshot, left.wire.borrowed_frame, left.wire.borrowed_len);
+    bound = now + left.endpoint.profile.data_local_lifetime_ms +
+                  left.endpoint.profile.data_settle_ms;
+    /* The first deadline poll is late. It must use the original submission
+     * deadline even though the adapter received cancellation at this poll. */
+    CHECK(dmp_endpoint_poll(&left.endpoint, bound) == DMP_OK);
+    CHECK(left.wire.cancels == 1 && left.app.data_settlement_overdue == 0);
+    CHECK(dmp_endpoint_poll(&left.endpoint, bound + 1U) == DMP_OK);
+    CHECK(dmp_endpoint_poll(&left.endpoint, bound + 2U) == DMP_OK);
+    CHECK(left.app.data_settlement_overdue == 1 && left.app.data_releases == 0);
+    CHECK(left.app.overdue_transfer.generation == transfer.generation &&
+          left.app.overdue_transfer.peer.generation == transfer.peer.generation);
+    CHECK(left.app.data_credits == 0 && left.wire.cancels == 1);
+    CHECK(memcmp(snapshot, left.wire.borrowed_frame, left.wire.borrowed_len) == 0);
+    CHECK(!dmp_endpoint_best_effort_available(&left.endpoint, transfer.peer));
+    left.wire.now = bound + 2U;
+    wire_finish(&left.wire, DMP_TX_TRANSMITTED);
+    CHECK(left.app.data_settlement_overdue == 1 && left.app.data_releases == 1);
+    CHECK(left.app.data_outcome == DMP_DATA_LOCAL_COMPLETE && left.app.data_credits == 0);
+    CHECK(dmp_endpoint_poll(&left.endpoint, bound + 2U) == DMP_OK);
+    CHECK(left.app.data_credits == 1);
+
+    /* Replacing a peer requests early cancellation. A late completion can
+     * arrive before any overdue poll and must still surface the old identity. */
+    now = bound + 3U;
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 2U, false, span(data, sizeof data),
+                                  (dmp_bytes){0}, now, &transfer) == DMP_OK);
+    CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK && left.wire.pending);
+    old_context = left.endpoint.peers[transfer.peer.slot].context;
+    new_context = left.endpoint.mem.context;
+    new_context.peer.epoch++;
+    CHECK(dmp_endpoint_replace_none_peer_context(&left.endpoint, transfer.peer,
+                                                 &new_context, now + 1U, &replacement) == DMP_BUSY);
+    bound = now + 1U + left.endpoint.profile.data_settle_ms;
+    CHECK(dmp_endpoint_poll(&left.endpoint, bound) == DMP_OK);
+    CHECK(left.app.data_settlement_overdue == 1 && left.app.data_credits == 1);
+    CHECK(dmp_endpoint_replace_none_peer_context(&left.endpoint, transfer.peer,
+                                                 &new_context, bound, &replacement) == DMP_BUSY);
+    CHECK(left.wire.cancels == 2);
+    stale_complete = left.wire.complete;
+    stale_owner = left.wire.owner;
+    stale_token = left.wire.token;
+    left.wire.now = bound + 1U;
+    wire_finish(&left.wire, DMP_TX_CANCELLED_UNSENT);
+    CHECK(left.app.data_settlement_overdue == 2 && left.app.data_releases == 2);
+    CHECK(left.app.data_outcome == DMP_DATA_LOCAL_UNSENT);
+    CHECK(left.app.overdue_association.slot == old_context.slot &&
+          left.app.overdue_association.generation == old_context.generation);
+    CHECK(left.app.overdue_transfer.generation == transfer.generation &&
+          left.app.overdue_transfer.peer.generation == transfer.peer.generation);
+    CHECK(left.app.data_credits == 1);
+    /* Completion releases the frame. The next serialized poll retires the
+     * revoked generation and advertises its returned credit. */
+    CHECK(dmp_endpoint_replace_none_peer_context(&left.endpoint, transfer.peer,
+                                      &new_context, bound + 1U, &replacement) == DMP_BUSY);
+    CHECK(dmp_endpoint_poll(&left.endpoint, bound + 1U) == DMP_OK);
+    CHECK(left.app.data_credits == 2);
+    CHECK(dmp_endpoint_replace_none_peer_context(&left.endpoint, transfer.peer,
+                                      &new_context, bound + 1U, &replacement) == DMP_OK);
+    CHECK(replacement.slot == transfer.peer.slot &&
+          replacement.generation != transfer.peer.generation);
+    CHECK(dmp_endpoint_submit_data_to(&left.endpoint, replacement, 2U, false,
+                                     span(data, sizeof data), (dmp_bytes){0}, bound + 1U,
+                                     &transfer) == DMP_OK);
+    CHECK(dmp_endpoint_poll(&left.endpoint, bound + 1U) == DMP_OK && left.wire.pending);
+    stale_complete(stale_owner, stale_token, DMP_TX_TRANSMITTED, bound + 1U);
+    CHECK(left.app.data_settlement_overdue == 2 && left.app.data_releases == 2);
+    CHECK(!dmp_endpoint_best_effort_available(&left.endpoint, replacement));
+
+    /* Later revoke must leave diagnosis to poll or the matching completion,
+     * even if the original submission bound has already elapsed. */
+    now = bound + 2U + left.endpoint.profile.data_local_lifetime_ms +
+                     left.endpoint.profile.data_settle_ms;
+    CHECK(dmp_endpoint_revoke_peer(&left.endpoint, replacement, now) == DMP_OK);
+    CHECK(left.app.data_settlement_overdue == 2 && left.app.data_releases == 2);
+    CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK);
+    CHECK(left.app.data_settlement_overdue == 3 && left.app.data_releases == 2);
+    CHECK(left.app.overdue_transfer.peer.generation == replacement.generation);
+    left.wire.now = now;
+    wire_finish(&left.wire, DMP_TX_TRANSMITTED);
+    CHECK(left.app.data_settlement_overdue == 3 && left.app.data_releases == 3);
+
+    /* A cancel port may return a real terminal outcome inline in the first
+     * late poll. The callback diagnoses, releases, and lets that poll award
+     * credit. The same token cannot produce a second notice. */
+    CHECK(boot_with_binding(&left, 1, now, DMP_ENDPOINT_FRAMING_PACKET, 256U,
+                            FRAME_CAP, 16U, DMP_OK) == 0);
+    left.wire.delay = 1;
+    left.wire.cancel_inline = true;
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 2U, false, span(data, sizeof data),
+                                  (dmp_bytes){0}, now, &transfer) == DMP_OK);
+    CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK && left.wire.pending);
+    left.wire.now = now + left.endpoint.profile.data_local_lifetime_ms +
+                          left.endpoint.profile.data_settle_ms + 1U;
+    CHECK(dmp_endpoint_poll(&left.endpoint, left.wire.now) == DMP_OK && !left.wire.pending);
+    CHECK(left.app.data_settlement_overdue == 1 && left.app.data_releases == 1);
+    CHECK(left.app.data_outcome == DMP_DATA_LOCAL_UNSENT && left.app.data_credits == 1);
+    CHECK(dmp_endpoint_poll(&left.endpoint, left.wire.now + 1U) == DMP_OK);
+    CHECK(left.app.data_settlement_overdue == 1 && left.app.data_credits == 1);
+    return 0;
+}
+
 static int test_retry(void)
 {
     uint8_t req[1];
@@ -2413,6 +2545,9 @@ int main(int argc, char **argv)
     if (strcmp(name, "data_local_lifetime") == 0 || strcmp(name, "all") == 0) {
         failed |= test_data_local_lifetime();
     }
+    if (strcmp(name, "data_settlement") == 0 || strcmp(name, "all") == 0) {
+        failed |= test_data_settlement();
+    }
     if (strcmp(name, "fragment_replay") == 0 || strcmp(name, "all") == 0) {
         failed |= test_fragment_replay();
     }
@@ -2477,6 +2612,7 @@ int main(int argc, char **argv)
         strcmp(name, "sample_snapshot") != 0 &&
         strcmp(name, "fragment") != 0 && strcmp(name, "fragment_replay") != 0 &&
         strcmp(name, "data_modes") != 0 && strcmp(name, "data_local_lifetime") != 0 &&
+        strcmp(name, "data_settlement") != 0 &&
         strcmp(name, "fragment_tlv") != 0 && strcmp(name, "retry") != 0 &&
         strcmp(name, "result_loss") != 0 && strcmp(name, "receipt_loss") != 0 &&
         strcmp(name, "duplicate") != 0 && strcmp(name, "quota") != 0 &&

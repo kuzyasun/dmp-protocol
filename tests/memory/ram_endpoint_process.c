@@ -8,6 +8,7 @@
 #include "noise_fixture_probe.h"
 #include "provider_port.h"
 #include "sha256.h"
+#include "ram_endpoint_bundle.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -85,36 +86,6 @@ typedef struct peer_status {
     uint8_t responder_ephemeral_changed;
 } peer_status;
 typedef struct side side;
-typedef struct endpoint_bundle {
-    dmp_endpoint endpoint;
-    dmp_admitted_profile admitted;
-    dmp_endpoint_peer_state *peer_states;
-    dmp_transport transport;
-    dmp_identity_slot *identities;
-    dmp_reliability_sender_slot *senders;
-    uint8_t *sender_payload;
-    dmp_reliability_result_slot *results;
-    uint8_t *result_payload;
-    dmp_reliability_history_slot *history;
-    dmp_reliability_correlation_slot *correlations;
-    uint8_t *history_metadata;
-    uint8_t *correlation_metadata;
-    dmp_reliability_adapter_slot *adapters;
-    uint8_t *frames;
-    uint8_t *receive_payload;
-    dmp_reassembly_slot *assemblies;
-    dmp_reassembly_tombstone *tombstones;
-    dmp_endpoint_freshness_slot *freshness_slots;
-    uint8_t *assembly_payload;
-    uint8_t *assembly_metadata;
-    uint8_t *fragment_message;
-    dmp_endpoint_grant maximum_grants[6U];
-    uint8_t *fragment_frame;
-    uint8_t *stream_tx;
-    uint8_t *stream_rx;
-    size_t bundle_requested, payload_requested;
-    size_t message_bytes;
-} endpoint_bundle;
 typedef struct entropy_script {
     const uint8_t *parts[2];
     size_t sizes[2], count, index;
@@ -904,7 +875,6 @@ static int config_endpoint(side *s, size_t message, const uint8_t profile_digest
     BUNDLE_ALLOC(correlation_metadata, correlation_metadata_count, uint8_t, 0);
     BUNDLE_ALLOC(adapters, active_profile.adapter_slots, dmp_reliability_adapter_slot, 0);
     BUNDLE_ALLOC(frames, frame_count, uint8_t, 0);
-    BUNDLE_ALLOC(receive_payload, message, uint8_t, 1);
     BUNDLE_ALLOC(assemblies, assemblies, dmp_reassembly_slot, 0);
     BUNDLE_ALLOC(tombstones, tombstones, dmp_reassembly_tombstone, 0);
     if (active_profile.freshness_required_mask != 0U) {
@@ -943,7 +913,6 @@ static int config_endpoint(side *s, size_t message, const uint8_t profile_digest
     st.history_metadata = b->history_metadata; st.history_metadata_capacity = history_metadata_count;
     st.correlation_metadata = b->correlation_metadata; st.correlation_metadata_capacity = correlation_metadata_count;
     st.adapters = b->adapters; st.adapter_capacity = active_profile.adapter_slots; st.frames = b->frames; st.frame_capacity = frame_count;
-    st.receive_payload = b->receive_payload; st.receive_payload_capacity = message;
     st.assemblies = b->assemblies; st.assembly_capacity = assemblies; st.tombstones = b->tombstones; st.tombstone_capacity = tombstones;
     st.freshness_slots = b->freshness_slots;
     st.freshness_capacity = freshness_count;
@@ -977,7 +946,7 @@ static int config_endpoint(side *s, size_t message, const uint8_t profile_digest
 allocation_failed:
     free(b->identities); free(b->peer_states); free(b->senders); free(b->sender_payload); free(b->results); free(b->result_payload);
     free(b->history); free(b->correlations); free(b->history_metadata); free(b->correlation_metadata);
-    free(b->adapters); free(b->frames); free(b->receive_payload); free(b->assemblies); free(b->tombstones);
+    free(b->adapters); free(b->frames); free(b->assemblies); free(b->tombstones);
     free(b->freshness_slots); free(b->assembly_payload); free(b->assembly_metadata); free(b->fragment_message); free(b->fragment_frame);
     free(b->stream_tx); free(b->stream_rx); free(b);
 #undef BUNDLE_ALLOC
@@ -1044,7 +1013,7 @@ static void close_side(side *s)
         endpoint_bundle *b = s->bundle;
         free(b->identities); free(b->peer_states); free(b->senders); free(b->sender_payload); free(b->results); free(b->result_payload);
         free(b->history); free(b->correlations); free(b->history_metadata); free(b->correlation_metadata);
-        free(b->adapters); free(b->frames); free(b->receive_payload); free(b->assemblies); free(b->tombstones);
+        free(b->adapters); free(b->frames); free(b->assemblies); free(b->tombstones);
         free(b->freshness_slots); free(b->assembly_payload); free(b->assembly_metadata); free(b->fragment_message); free(b->fragment_frame);
         free(b->stream_tx); free(b->stream_rx); free(b);
     }

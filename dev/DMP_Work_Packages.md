@@ -214,6 +214,12 @@ The table is the single status board. The coordinator fills Owner/Evidence with 
 | U03 | U02 | done | 202/202 host and 10/10 S3/C3 DIRECT/RADIO QEMU tests pass. Positive-profile functional and target reserve evidence recorded. |
 | U04 | U03 | done | Owner-approved A-prime control and candidate passed exact phase-zero pairs on both targets. Four-peer central reserve fell 48,716 B and observed live peak fell 1,204 B on each. |
 
+### Efficiency follow-up to unified DATA
+
+| Package | Baseline | Status | Acceptance |
+| --- | --- | --- | --- |
+| E01 | `170a576` | done | Six core and two qualifier changes. Two independent review rounds and coordinator acceptance. S3/C3 strict four-peer reserve −4,112 B, observed central live peak −7,696 B, qualifier static RAM −9,040 B. Passed 196 host CTests, eight MCU ABI/layout checks, 465 independent peer tests and 20 matched P23 QEMU cases. [Scope](DMP_Post_Unified_DATA_Review.md) · [Verification](evidence/post-unified-implementation/README.md) |
+
 ### P02-P03 post-consolidation revalidation 2026-10-16
 
 At `12735ba03573636a355add0eac50a05244f219e2`, the primary profile suite passed

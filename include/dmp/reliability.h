@@ -69,8 +69,9 @@ typedef struct {
 } dmp_reliability_notice;
 
 /* Notices are synchronous, serialized callbacks and must not reenter the
- * engine. Accepted receive notices expose verified plaintext only until the
- * callback returns. LATE_RESULT is diagnostic with an empty payload.
+ * engine. Accepted receive notices borrow the verified input plaintext
+ * until the callback returns. Copy it in the callback to retain it.
+ * LATE_RESULT is diagnostic with an empty payload.
  * DATA_DELIVERED reports peer acceptance. DATA_RELEASED follows once its sender
  * and adapter slots are reusable, and carries the final local TX outcome. */
 typedef void (*dmp_reliability_notice_fn)(
@@ -315,8 +316,6 @@ typedef struct {
     size_t adapter_capacity;
     uint8_t *frames;
     size_t frame_capacity;
-    uint8_t *receive_payload;
-    size_t receive_payload_capacity;
 } dmp_reliability_storage;
 
 typedef struct {
@@ -344,8 +343,8 @@ typedef struct {
  * sender_payload >= sender_slots*message_bytes;
  * result_payload >= result_slots*message_bytes;
  * frame storage >= adapter_slots*encoded_mtu;
- * each metadata store >= its slot count*DMP_RELIABILITY_METADATA_BYTES;
- * receive_payload >= message_bytes. All required pointers must be non-NULL,
+ * each metadata store >= its slot count*DMP_RELIABILITY_METADATA_BYTES.
+ * All required pointers must be non-NULL,
  * products must be overflow checked, and undersized storage returns
  * DMP_INVALID_ARGUMENT without publishing engine state. The application queue
  * and live control transmissions are separately capped by
@@ -426,8 +425,10 @@ dmp_status dmp_reliability_abandon_request(dmp_reliability *engine,
                                            dmp_reliability_handle request);
 
 /* Process one already integrity/authentication/context/application-validated
- * input. Resolve and match full identity and service before changing exchange
- * state. A new REQ must have ACK_REQ, SEQ and a complete logical plaintext.
+ * input. Keep the verified input readable and unchanged until the call
+ * returns. The engine borrows plaintext for synchronous notices, and retains
+ * only the metadata required for duplicate handling. Resolve and match full
+ * identity and service before changing exchange state. A new REQ must have ACK_REQ, SEQ and a complete logical plaintext.
  * An ACK-less REQ is recognized only when replaying a matching retained
  * protocol rejection.
  * Check its history key before admission: a cached rejection repeats only that

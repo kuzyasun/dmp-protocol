@@ -87,6 +87,8 @@ typedef struct {
     int overflow;
     int during_tx;
     int *depth;
+    const uint8_t *expected_borrow;
+    int borrowed_notices;
     dmp_reliability_notice items[MAX_NOTES];
     uint8_t bytes[MAX_NOTES][MAX_MSG];
 } note_log;
@@ -125,7 +127,6 @@ typedef struct {
     uint8_t correlation_metadata[MAX_SLOTS * DMP_RELIABILITY_METADATA_BYTES];
     dmp_reliability_adapter_slot adapters[MAX_SLOTS];
     uint8_t frames[MAX_SLOTS * WIDE_MTU];
-    uint8_t receive_payload[WIDE_MSG + 1];
 } node;
 
 static node side_a;
@@ -444,6 +445,10 @@ static void on_notice(void *user, const dmp_reliability_notice *notice)
         return;
     }
     copy = *notice;
+    if (log->expected_borrow != NULL && notice->payload.size != 0U &&
+        notice->payload.data == log->expected_borrow) {
+        log->borrowed_notices++;
+    }
     if (notice->payload.size > 0U && notice->payload.size <= MAX_MSG && notice->payload.data != NULL) {
         memcpy(log->bytes[log->count], notice->payload.data, notice->payload.size);
         copy.payload.data = log->bytes[log->count];
@@ -548,8 +553,6 @@ static void bind_node(node *n)
     storage->adapter_capacity = n->profile.adapter_slots;
     storage->frames = n->frames;
     storage->frame_capacity = (size_t)n->profile.adapter_slots * n->profile.encoded_mtu;
-    storage->receive_payload = n->receive_payload;
-    storage->receive_payload_capacity = n->profile.message_bytes;
 }
 
 static int boot(node *n, int responder, int secured)
@@ -676,7 +679,6 @@ static int test_init_and_close(void)
     side_a.storage.correlation_metadata_capacity += DMP_RELIABILITY_METADATA_BYTES;
     side_a.storage.adapter_capacity++;
     side_a.storage.frame_capacity += side_a.profile.encoded_mtu;
-    side_a.storage.receive_payload_capacity++;
     CHECK(dmp_reliability_init(&side_a.engine, &side_a.storage) == DMP_OK);
     CHECK(side_a.engine.storage.sender_capacity == side_a.profile.sender_slots);
     CHECK(side_a.engine.storage.result_capacity == side_a.profile.result_slots);
@@ -2006,6 +2008,70 @@ static int accept_ping(node *src, node *dst, dmp_time_ms now)
     return 0;
 }
 
+static int test_receive_borrow_and_maintenance(void)
+{
+    dmp_reliability_handle req;
+    dmp_frame_view view;
+    dmp_reliability_input input;
+    dmp_time_ms now = 1000U;
+    dmp_time_ms result_expires;
+    int result_index;
+
+    CHECK(boot(&side_a, 0, 0) == 0 && boot(&side_b, 1, 0) == 0);
+    CHECK(submit_and_air(&side_a, 1U, span(PING, sizeof PING), now, &req) == 0);
+    CHECK(parse_hold(&side_a, 0, &view) == 0);
+    /* Both spans refer into the caller's frame storage. The callback gets the
+     * same bytes and can retain its own copy before that storage is reused. */
+    input = (dmp_reliability_input){.frame = &view, .service_id = 1U,
+                                  .plaintext = view.payload,
+                                  .immutable_metadata = view.extensions};
+    side_b.notes.expected_borrow = view.payload.data;
+    CHECK(dmp_reliability_on_rx(&side_b.engine, &input, now) == DMP_OK);
+    CHECK(side_b.notes.borrowed_notices == 1 &&
+          side_b.notes.items[0].event == DMP_REL_EVENT_REQUEST_ACCEPTED);
+    CHECK(memcmp(side_b.notes.items[0].payload.data, PING, sizeof PING) == 0);
+    side_b.notes.expected_borrow = NULL;
+    CHECK(dmp_reliability_on_rx(&side_b.engine, &input, now) == DMP_OK);
+    CHECK(event_count(&side_b.notes, DMP_REL_EVENT_REQUEST_ACCEPTED) == 1);
+
+    CHECK(dmp_reliability_complete(&side_b.engine, side_b.notes.items[0].handle,
+                                   false, 0U, span(PONG, sizeof PONG), now) == DMP_OK);
+    result_index = side_b.tx.n;
+    CHECK(dmp_reliability_poll(&side_b.engine, now) == DMP_OK);
+    CHECK(side_b.tx.n == result_index + 1);
+    CHECK(parse_hold(&side_b, result_index, &view) == 0 && view.fields.type == DMP_TYPE_RSP);
+    input = (dmp_reliability_input){.frame = &view, .service_id = 1U,
+                                  .plaintext = view.payload,
+                                  .immutable_metadata = view.extensions};
+    side_a.notes.expected_borrow = view.payload.data;
+    CHECK(dmp_reliability_on_rx(&side_a.engine, &input, now) == DMP_OK);
+    CHECK(side_a.notes.borrowed_notices == 1 && side_a.notes.items[0].event == DMP_REL_EVENT_RESULT);
+    CHECK(memcmp(side_a.notes.items[0].payload.data, PONG, sizeof PONG) == 0);
+    side_a.notes.expected_borrow = NULL;
+
+    /* Expiry sees a pinned result before it cancels that result's sender.
+     * The inline terminal callback must let the same maintain call reclaim
+     * the result and sender. Maintenance itself makes no send offers. */
+    CHECK(side_b.results[0].live != 0U && side_b.senders[side_b.results[0].sender_slot].tx_live);
+    result_expires = side_b.results[0].deadline;
+    side_b.tx.cancel_inline = 1;
+    side_b.tx.cancel_outcome = DMP_TX_CANCELLED_UNSENT;
+    CHECK(dmp_reliability_maintain(&side_b.engine, result_expires) == DMP_OK);
+    CHECK(side_b.results[0].live == 0U && side_b.tx.cancels == 1);
+    CHECK(side_b.tx.n == result_index + 1);
+
+    /* An overdue result still held by the application can pin expired
+     * history when examined first, even without any adapter completion. */
+    CHECK(boot(&side_a, 0, 0) == 0 && boot(&side_b, 1, 0) == 0);
+    CHECK(accept_ping(&side_a, &side_b, now) == 0);
+    CHECK(side_b.results[0].live != 0U && side_b.results[0].deadline == 0U);
+    CHECK(side_b.history[0].live != 0U);
+    CHECK(dmp_reliability_maintain(&side_b.engine, now + RESULT_DL) == DMP_OK);
+    CHECK(side_b.results[0].live == 0U && side_b.history[0].live == 0U);
+    CHECK(side_b.tx.n == 0);
+    return 0;
+}
+
 static int expect_ascending_slices(const node *n, int begin, int count, uint8_t type,
                                    const uint8_t *body, uint32_t total, uint32_t chunk, uint32_t seq)
 {
@@ -2672,6 +2738,7 @@ int main(void)
     failed |= test_secured_provisional();
     failed |= test_selective_and_retry_all();
     failed |= test_large_result_slices();
+    failed |= test_receive_borrow_and_maintenance();
     failed |= test_probe_rejection();
     failed |= test_data_fenced_ack();
     failed |= test_data_early_acceptance_release();

@@ -370,7 +370,6 @@ static int run(void)
     uint8_t history_metadata[2 * DMP_RELIABILITY_METADATA_BYTES];
     uint8_t correlation_metadata[2 * DMP_RELIABILITY_METADATA_BYTES];
     uint8_t frames[4 * RADIO_MTU];
-    uint8_t receive_payload[RADIO_MESSAGE];
     uint8_t assembly_payload[RADIO_MESSAGE];
     uint8_t assembly_metadata[DMP_REASSEMBLY_METADATA_BYTES];
     uint8_t fragment_message[RADIO_MESSAGE];
@@ -600,8 +599,6 @@ static int run(void)
     storage.adapter_capacity = 4U;
     storage.frames = frames;
     storage.frame_capacity = sizeof frames;
-    storage.receive_payload = receive_payload;
-    storage.receive_payload_capacity = sizeof receive_payload;
     storage.assemblies = assemblies;
     storage.assembly_capacity = 1U;
     storage.tombstones = tombstones;

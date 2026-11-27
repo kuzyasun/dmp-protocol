@@ -42,7 +42,6 @@ typedef struct {
     uint8_t correlation_metadata[CORRELATION_SLOTS * DMP_MAX_HEADER_BYTES];
     dmp_reliability_adapter_slot adapters[ADAPTER_SLOTS];
     uint8_t frames[ADAPTER_SLOTS * ENCODED_MTU];
-    uint8_t receive_payload[ADAPTER_SLOTS * MESSAGE_BYTES];
     dmp_reassembly_slot assemblies[MAX_PEERS];
     dmp_reassembly_tombstone tombstones[MAX_PEERS];
     uint8_t assembly_payload[MAX_PEERS * MESSAGE_BYTES];
@@ -200,8 +199,6 @@ static int boot(fixture *f, uint32_t peers)
     storage.adapter_capacity = ADAPTER_SLOTS;
     storage.frames = f->frames;
     storage.frame_capacity = sizeof f->frames;
-    storage.receive_payload = f->receive_payload;
-    storage.receive_payload_capacity = sizeof f->receive_payload;
     storage.assemblies = f->assemblies;
     storage.assembly_capacity = peers;
     storage.tombstones = f->tombstones;
@@ -414,7 +411,7 @@ static int report_layout(uint32_t peers)
                   sizeof(f.result_payload) + sizeof(f.history) +
                   sizeof(f.correlations) + sizeof(f.history_metadata) +
                   sizeof(f.correlation_metadata) + sizeof(f.adapters) +
-                  sizeof(f.frames) + sizeof(f.receive_payload) +
+                  sizeof(f.frames) +
                   sizeof(f.fragment_frame) + sizeof(f.fragment_frame);
     per_peer_bytes = sizeof(dmp_endpoint_peer_state) +
                      2U * sizeof(dmp_identity_slot) +

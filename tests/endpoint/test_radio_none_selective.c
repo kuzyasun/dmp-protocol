@@ -77,7 +77,6 @@ struct endpoint_fixture {
     uint8_t correlation_metadata[CORRELATION_SLOTS * DMP_RELIABILITY_METADATA_BYTES];
     dmp_reliability_adapter_slot adapters[ADAPTER_SLOTS];
     uint8_t frames[ADAPTER_SLOTS * MTU];
-    uint8_t receive_payload[MESSAGE_BYTES];
     dmp_reassembly_slot assemblies[PEERS];
     dmp_reassembly_tombstone tombstones[TOMBSTONES];
     uint8_t assembly_payload[PEERS * MESSAGE_BYTES];
@@ -298,8 +297,6 @@ static int boot(endpoint_fixture *fixture, int is_sender, dmp_time_ms now)
     storage.adapter_capacity = ADAPTER_SLOTS;
     storage.frames = fixture->frames;
     storage.frame_capacity = sizeof fixture->frames;
-    storage.receive_payload = fixture->receive_payload;
-    storage.receive_payload_capacity = sizeof fixture->receive_payload;
     storage.assemblies = fixture->assemblies;
     storage.assembly_capacity = PEERS;
     storage.tombstones = fixture->tombstones;

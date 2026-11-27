@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Reconcile one endpoint's caller-owned RAM layout without mixing evidence.
 
-Host sizeof-derived buffers, Cortex-M compile-only layout, observed host Noise
-allocator blocks, reserved queue/stack budgets, and unknown target peaks are
-reported separately. The provider scratch limit is a maximum single allocation,
-not a second arena; control slots share the adapter frame pool.
+The one-peer lifecycle runner's caller-owned allocations are derived from
+host sizeof records and checked against its requested bytes when measured.
+Cortex-M layout is compile-only; Noise allocator observations and queue/stack
+reserves are separate. The projection excludes test infrastructure and
+allocator overhead. Control slots share the adapter frame pool.
 """
 
 import argparse
@@ -68,11 +69,13 @@ def abi_maps(mcu):
     objects["dmp_hs"] = private.get("dmp_hs_size")
     objects["dmp_provider"] = private.get("dmp_provider_size")
     required = {
-        "dmp_endpoint", "identity_slot", "sender_slot", "result_slot",
+        "dmp_endpoint", "endpoint_bundle", "endpoint_peer_state",
+        "identity_slot", "sender_slot", "result_slot",
         "history_slot", "correlation_slot", "adapter_slot", "reassembly_slot",
         "tombstone", "freshness_slot", "stream_decoder", "dmp_hs", "dmp_provider",
     }
-    missing = sorted(name for name in required if not isinstance(objects.get(name), int))
+    missing = sorted(name for name in required
+                     if type(objects.get(name)) is not int or objects[name] <= 0)
     if missing:
         raise ram_report.Invalid("MCU layout misses required records: " + ", ".join(missing))
     return objects
@@ -95,9 +98,16 @@ def components(manifest, sizes, observed_provider_peak):
     result_count = operations + grants
     history_count = 2 * result_count
     message = limits["message_bytes"]
-    encoded = manifest["binding"]["encoded_mtu"]
-    stream_bound = (encoded + 4) + (encoded + 4) // 254 + 2
-    work_buffers = 4 * message + 2 * encoded + stream_bound + (stream_bound + 1)
+    binding = manifest["binding"]
+    encoded = binding["encoded_mtu"]
+    # Match the caller in tests/memory/ram_endpoint_process.c. It reserves
+    # one 16-byte SAMPLE-1 DATA payload per peer and one frame on both
+    # bindings. Stream R also has a decoder buffer per peer and one TX array.
+    work_buffers = limits["peers"] * 16 + encoded
+    if binding["kind"] == "stream-r":
+        stream_wire = encoded + 4
+        stream_bound = stream_wire + stream_wire // 254 + 2
+        work_buffers += limits["peers"] * stream_bound + stream_bound + 1
     queue_reserved = limits["application_queue_slots"] * message
     association_shared_bytes = sizes["dmp_endpoint"] + sizes["dmp_hs"] + sizes["dmp_provider"]
     association_shared_bytes_each = (association_shared_bytes + associations - 1) // associations
@@ -135,7 +145,7 @@ def components(manifest, sizes, observed_provider_peak):
             "history": sizes["history_slot"] + sizes["reliability_metadata_bytes"],
             "correlation": sizes["correlation_slot"] + sizes["reliability_metadata_bytes"],
             "control": 0,
-            "application_queue": work_buffers + queue_reserved,
+            "application_queue": queue_reserved,
             "adapter": sizes["adapter_slot"] + encoded,
             "stacks": 12288,
             "relay_cache": 0,
@@ -173,6 +183,31 @@ def components(manifest, sizes, observed_provider_peak):
     }
 
 
+def runner_allocations(manifest, sizes, layout, charges):
+    """Actual caller-owned requests from ram_endpoint_process.c, by allocation."""
+    limits = manifest["limits"]
+    peers = limits["peers"]
+    bytes_each = layout["bytes_each"]
+    return {
+        "endpoint_bundle": (1, sizes["endpoint_bundle"]),
+        "endpoint_peer_state": (peers, sizes["endpoint_peer_state"]),
+        "identity_slots": (2 * peers, sizes["identity_slot"]),
+        "dmp_hs": (1, sizes["dmp_hs"]),
+        "dmp_provider": (1, sizes["dmp_provider"]),
+        "sender": (limits["sender_slots"], bytes_each["sender"]),
+        "assembly": (layout["counts"]["assembly"], bytes_each["assembly"]),
+        "assembly_tombstone": (layout["counts"]["assembly_tombstone"],
+                               bytes_each["assembly_tombstone"]),
+        "result": (charges["result"][0], bytes_each["result"]),
+        "history": (charges["history"][0], bytes_each["history"]),
+        "correlation": (charges["correlation"][0], bytes_each["correlation"]),
+        "adapter": (limits["adapter_slots"], bytes_each["adapter"]),
+        "freshness_tokens": (2 * peers * manifest["freshness"]["tokens_per_association"],
+                             bytes_each["freshness_tokens"]),
+        "endpoint_work_buffers": (1, layout["details"]["endpoint_work_buffers_host_layout_bytes"]),
+    }
+
+
 def calculate(manifest, measurement, mcu, manifest_hash):
     ram_report.validate_measurement(measurement)
     if not isinstance(mcu, dict):
@@ -183,6 +218,12 @@ def calculate(manifest, measurement, mcu, manifest_hash):
     if not isinstance(workload, dict):
         raise ram_report.Invalid("measurement workload must be an object")
     limits = manifest["limits"]
+    if limits["peers"] != 1:
+        raise ram_report.Invalid("the lifecycle layout and budget projection support one peer only")
+    if (manifest["binding"]["kind"] not in {"packet", "stream-r"} or
+            manifest["security"]["mode"] != "SEC-1" or
+            manifest["security"]["noise_mode"] != "NNpsk0" or limits["message_bytes"] > 1024):
+        raise ram_report.Invalid("outside the one-peer NNpsk0 runner projection geometry")
     if (workload.get("provider_sized_plaintext_bytes") != limits["message_bytes"] or
             workload.get("provider_encrypt_sequence_count") != limits["sender_slots"] or
             workload.get("provider_plaintext_chunk_bytes") != limits["chunk_bytes"] or
@@ -192,7 +233,8 @@ def calculate(manifest, measurement, mcu, manifest_hash):
     if not isinstance(host_sizes, dict):
         raise ram_report.Invalid("measurement is missing host_layout_sizes")
     required_host = {
-        "dmp_endpoint", "dmp_hs", "dmp_provider", "identity_slot", "sender_slot",
+        "dmp_endpoint", "dmp_hs", "dmp_provider", "endpoint_bundle", "endpoint_peer_state",
+        "identity_slot", "sender_slot",
         "result_slot", "history_slot", "correlation_slot", "adapter_slot",
         "reassembly_slot", "tombstone", "freshness_slot", "stream_decoder",
         "reliability_metadata_bytes", "reassembly_metadata_bytes", "stream_encoded_bound", "encoded_mtu",
@@ -200,6 +242,9 @@ def calculate(manifest, measurement, mcu, manifest_hash):
     if any(isinstance(host_sizes.get(name), bool) or not isinstance(host_sizes.get(name), int)
            for name in required_host):
         raise ram_report.Invalid("host layout sizes are incomplete")
+    if (host_sizes["endpoint_peer_state"] <= 0 or
+            host_sizes["dmp_endpoint"] <= 0 or host_sizes["endpoint_bundle"] < host_sizes["dmp_endpoint"]):
+        raise ram_report.Invalid("invalid host endpoint ABI sizes")
     if host_sizes["encoded_mtu"] != manifest["binding"]["encoded_mtu"]:
         raise ram_report.Invalid("provider probe encoded MTU differs from manifest binding")
     provider_probe_peak = checked_side_measurements(measurement)
@@ -223,18 +268,17 @@ def calculate(manifest, measurement, mcu, manifest_hash):
                             "bytes": count * each, "classification": classification,
                             "note": note})
 
-    for name in ("association", "sender", "assembly", "assembly_tombstone", "result",
-                 "history", "correlation", "adapter"):
-        add(name, layout["counts"][name], layout["bytes_each"][name], "host_abi_calculated",
-            ("One per-association identity slot plus an equal conservative share of fixed endpoint, "
-             "handshake, and provider structs; shared bytes are rounded up per slot." if name == "association"
-             else "Exact GCC host sizeof values plus caller-owned capacity from this manifest."))
-    if layout["counts"]["freshness_tokens"]:
-        add("freshness_tokens", layout["counts"]["freshness_tokens"],
-            layout["bytes_each"]["freshness_tokens"], "host_abi_calculated",
-            "Freshness grant records measured with the host ABI.")
-    add("endpoint_work_buffers", 1, layout["details"]["endpoint_work_buffers_host_layout_bytes"],
-        "host_abi_calculated", "Receive, fragment, telemetry, and Stream R arrays; no control-slot copy.")
+    runner_notes = {
+        "endpoint_bundle": "One caller-allocated bundle, including the endpoint object itself.",
+        "endpoint_peer_state": "One caller-allocated dmp_endpoint_peer_state per configured peer.",
+        "endpoint_work_buffers": (
+            "Runner's best-effort DATA staging, fragment frame, and applicable Stream R arrays."
+        ),
+    }
+    for name, (count, each) in runner_allocations(manifest, host_sizes, layout, charges).items():
+        if count:
+            add(name, count, each, "host_abi_calculated", runner_notes.get(
+                name, "Runner allocation sized using the host ABI and manifest capacity."))
     add("application_queue", 1, layout["details"]["application_queue_reserved_bytes"], "reserved",
         "Application-owned payload queue reserve, distinct from libdmp sender storage.")
     add("provider_retained_single_association", 1, host_peak, "observed",
@@ -262,16 +306,22 @@ def calculate(manifest, measurement, mcu, manifest_hash):
                       if row["classification"] == "host_abi_calculated")
     provider_reserved = layout["counts"]["provider_retained"] * host_peak
     host_budget = host_static + layout["details"]["application_queue_reserved_bytes"] + provider_reserved + stack_charge
-    mcu_static = sum(mcu_projection["counts"][name] * mcu_projection["bytes_each"][name]
-                     for name in ("association", "sender", "assembly", "assembly_tombstone",
-                                  "result", "history", "correlation", "adapter"))
-    mcu_static += mcu_projection["details"]["endpoint_work_buffers_host_layout_bytes"]
-    mcu_static += (mcu_projection["counts"]["freshness_tokens"] *
-                   mcu_projection["bytes_each"]["freshness_tokens"])
+    mcu_static = sum(count * each for count, each in
+                     runner_allocations(manifest, mcu_sizes, mcu_projection, charges).values())
+    retry_phase = next(phase for phase in measurement["phases"]
+                       if phase["name"] == "request_result_retry")
+    observed_caller_owned = retry_phase.get("caller_owned_requested_current_bytes")
+    has_lifecycle = workload.get("endpoint_runtime_status") == "measured"
+    host_layout_matches = (type(observed_caller_owned) is int and observed_caller_owned == host_static
+                           if has_lifecycle else None)
     manifest_additive = sum(item["charged"] for item in ram_report.charge_table(resource).values())
     projection_gap = host_budget - manifest_additive
     totals = {
         "host_static_arrays_calculated_bytes": host_static,
+        "host_runner_caller_owned_requested_bytes": observed_caller_owned,
+        "host_runner_caller_owned_matches_layout": host_layout_matches,
+        "host_budget_scope": "one-peer runner allocations plus manifest queue, provider, and stack reserves",
+        "host_budget_excludes": ["test infrastructure", "allocator metadata and alignment", "peer process"],
         "host_one_association_provider_peak_observed_bytes": host_peak,
         "host_provider_rotation_reserve_estimate_bytes": provider_reserved,
         "application_queue_reserved_bytes": layout["details"]["application_queue_reserved_bytes"],
@@ -285,7 +335,7 @@ def calculate(manifest, measurement, mcu, manifest_hash):
         "mcu_provider_dynamic_bytes": None,
         "mcu_stack_peak_bytes": None,
         "ram_region_limit_bytes": CAP,
-        "host_budget_projection_within_region": host_budget <= CAP,
+        "host_budget_projection_within_region": host_budget <= CAP and host_layout_matches is not False,
         "mcu_layout_is_not_physical_peak": True,
         "scratch_limit_additive_bytes": 0,
         "control_pool_additive_bytes": 0,
@@ -295,9 +345,11 @@ def calculate(manifest, measurement, mcu, manifest_hash):
         f"required endpoint lifecycle phase {phase['name']} is not measured"
         for phase in measurement["phases"] if phase["status"] != "measured"
     ]
-    if workload.get("endpoint_runtime_status") != "measured":
+    if not has_lifecycle:
         issues.append("endpoint lifecycle runtime is not measured; layout is a charge projection only")
     else:
+        if not host_layout_matches:
+            issues.append("host layout differs from the lifecycle runner's caller-owned allocation total")
         if workload.get("endpoint_runtime_profile_id") != manifest.get("profile", {}).get("id"):
             issues.append("endpoint lifecycle profile ID does not match the manifest")
         if workload.get("endpoint_runtime_manifest_digest_sha256") != manifest_hash:

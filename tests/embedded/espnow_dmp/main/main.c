@@ -280,12 +280,10 @@ static dmp_reliability_correlation_slot g_correlations[4];
 static uint8_t g_correlation_metadata[4 * DMP_RELIABILITY_METADATA_BYTES];
 static dmp_reliability_adapter_slot g_adapters[QUAL_MAX_ADAPTER_SLOTS];
 static uint8_t g_frames[QUAL_MAX_ADAPTER_SLOTS * QUAL_STREAM_R_ENCODED_MTU_BYTES];
-static uint8_t g_receive_payload[QUAL_MAX_PAYLOAD_BYTES];
 static uint8_t g_stream_tx[QUAL_STREAM_R_ENCODED_MTU_BYTES];
 static uint8_t g_stream_rx[QUAL_MAX_PEERS * QUAL_STREAM_R_ENCODED_MTU_BYTES];
 static dmp_reassembly_slot g_assemblies[QUAL_MAX_ASSEMBLY_SLOTS];
 static dmp_reassembly_tombstone g_tombstones[QUAL_MAX_TOMBSTONE_SLOTS];
-static dmp_endpoint_freshness_slot g_freshness[8];
 static uint8_t g_assembly_payload[QUAL_MAX_ASSEMBLY_SLOTS * QUAL_MAX_PAYLOAD_BYTES];
 static uint8_t g_assembly_metadata[QUAL_MAX_ASSEMBLY_SLOTS * DMP_REASSEMBLY_METADATA_BYTES];
 static uint8_t g_data_staging[QUAL_MAX_PEERS * DMP_SAMPLE1_TELEM_BYTES];
@@ -299,7 +297,11 @@ static uint8_t g_raw_mtu_probe_buffer[QUAL_ESPNOW_V2_PAYLOAD_MTU_BYTES];
 #else
 #define QUAL_RAW_MTU_PROBE_BUFFER_BYTES 0U
 #endif
-static uint8_t g_entropy_sample[QUAL_ENTROPY_DIAGNOSTIC_BYTES];
+/* The command owner consumes entropy synchronously and DATA admission copies
+ * the transfer input. Adapter completion uses its own frame buffer. */
+static uint8_t g_command_scratch[QUAL_MAX_PAYLOAD_BYTES];
+_Static_assert(QUAL_ENTROPY_DIAGNOSTIC_BYTES <= sizeof(g_command_scratch),
+               "Command scratch must fit the entropy diagnostic");
 static uint16_t g_entropy_bucket_counts[QUAL_ENTROPY_BUCKETS];
 static portMUX_TYPE g_provider_alloc_mux = portMUX_INITIALIZER_UNLOCKED;
 static size_t g_provider_live_requested_bytes;
@@ -312,8 +314,6 @@ static bool g_entropy_ready;
 static uint64_t g_boot_id;
 static size_t g_internal_heap_free_at_ready_bytes;
 static bool g_internal_heap_baseline_available;
-
-static uint8_t g_test_transfer_payload[QUAL_MAX_PAYLOAD_BYTES];
 
 static const char *TAG = "dmp_espnow_qual";
 
@@ -527,13 +527,13 @@ static size_t qualification_static_storage_bytes(void)
            sizeof(g_result_payload) + sizeof(g_history) +
            sizeof(g_history_metadata) + sizeof(g_correlations) +
            sizeof(g_correlation_metadata) + sizeof(g_adapters) + sizeof(g_frames) +
-           sizeof(g_receive_payload) + sizeof(g_stream_tx) + sizeof(g_stream_rx) +
-           sizeof(g_assemblies) + sizeof(g_tombstones) + sizeof(g_freshness) +
+           sizeof(g_stream_tx) + sizeof(g_stream_rx) +
+           sizeof(g_assemblies) + sizeof(g_tombstones) +
            sizeof(g_assembly_payload) + sizeof(g_assembly_metadata) +
            sizeof(g_data_staging) + sizeof(g_data_frame) + QUAL_RAW_MTU_PROBE_BUFFER_BYTES +
-           sizeof(g_test_transfer_payload) +
+           sizeof(g_command_scratch) +
            sizeof(g_sample_endpoint) + sizeof(g_sample_anchor) +
-           sizeof(g_sample_store) + sizeof(g_entropy_sample) +
+           sizeof(g_sample_store) +
            sizeof(g_entropy_bucket_counts);
 }
 
@@ -646,9 +646,9 @@ static void report_entropy_diagnostic(void)
         return;
     }
     memset(g_entropy_bucket_counts, 0, sizeof(g_entropy_bucket_counts));
-    esp_fill_random(g_entropy_sample, sizeof(g_entropy_sample));
-    for (size_t i = 0U; i < sizeof(g_entropy_sample); ++i) {
-        ++g_entropy_bucket_counts[g_entropy_sample[i]];
+    esp_fill_random(g_command_scratch, QUAL_ENTROPY_DIAGNOSTIC_BYTES);
+    for (size_t i = 0U; i < QUAL_ENTROPY_DIAGNOSTIC_BYTES; ++i) {
+        ++g_entropy_bucket_counts[g_command_scratch[i]];
     }
     for (size_t i = 0U; i < QUAL_ENTROPY_BUCKETS; ++i) {
         uint16_t count = g_entropy_bucket_counts[i];
@@ -664,7 +664,7 @@ static void report_entropy_diagnostic(void)
         }
         squared_deviation += (uint64_t)delta * (uint64_t)delta;
     }
-    memset(g_entropy_sample, 0, sizeof(g_entropy_sample));
+    memset(g_command_scratch, 0, QUAL_ENTROPY_DIAGNOSTIC_BYTES);
     uint64_t elapsed_us = (uint64_t)esp_timer_get_time() - started_us;
     printf("{\"event\":\"entropy_diagnostic\",\"session\":\"%s\","
            "\"status\":\"ok\",\"entropy_ready\":true,"
@@ -842,6 +842,11 @@ static void on_endpoint_notice(void *user, const dmp_endpoint_notice *notice)
                "\"service_id\":%" PRIu32 ",\"bytes\":%u}\n",
                session, (unsigned)notice->peer.slot, notice->service_id,
                (unsigned)notice->payload.size);
+    } else if (notice->event == DMP_ENDPOINT_DATA_SETTLEMENT_OVERDUE) {
+        printf("{\"event\":\"data_settlement_overdue\",\"session\":\"%s\",\"peer_handle\":%u,"
+               "\"peer_generation\":%" PRIu64 ",\"service_id\":%" PRIu32 ",\"sequence\":%" PRIu32 "}\n",
+               session, (unsigned)notice->peer.slot, notice->peer.generation,
+               notice->service_id, notice->source.seq);
     } else if (notice->event == DMP_ENDPOINT_DATA_DELIVERED && notice->service_id == QUAL_SERVICE_DATA) {
         printf("{\"event\":\"transfer_acknowledged\",\"session\":\"%s\",\"peer_handle\":%u,"
                "\"service_id\":%" PRIu32 ",\"sequence\":%" PRIu32 "}\n",
@@ -1173,8 +1178,6 @@ static bool init_dmp_stack(const char *profile_name)
     storage.adapter_capacity = g_profile_config.adapter_slots;
     storage.frames = g_frames;
     storage.frame_capacity = sizeof(g_frames);
-    storage.receive_payload = g_receive_payload;
-    storage.receive_payload_capacity = sizeof(g_receive_payload);
     storage.stream_tx = g_stream_tx;
     storage.stream_tx_capacity = sizeof(g_stream_tx);
     storage.stream_rx = g_stream_rx;
@@ -1183,8 +1186,7 @@ static bool init_dmp_stack(const char *profile_name)
     storage.assembly_capacity = g_profile_config.assembly_slots;
     storage.tombstones = g_tombstones;
     storage.tombstone_capacity = g_profile_config.assembly_tombstone_slots;
-    storage.freshness_slots = g_freshness;
-    storage.freshness_capacity = 8U;
+    /* Neither qualification manifest provisions S7 lease state. */
     storage.assembly_payload = g_assembly_payload;
     storage.assembly_payload_capacity = sizeof(g_assembly_payload);
     storage.assembly_metadata = g_assembly_metadata;
@@ -1923,13 +1925,13 @@ static void trigger_service2_transfer(uint32_t peer_idx, size_t bytes)
 
     /* Initialize deterministic test pattern */
     for (size_t i = 0; i < bytes; ++i) {
-        g_test_transfer_payload[i] = (uint8_t)((i * 31U + 17U) & 0xFFU);
+        g_command_scratch[i] = (uint8_t)((i * 31U + 17U) & 0xFFU);
     }
 
     dmp_time_ms now = (dmp_time_ms)(esp_timer_get_time() / 1000LL);
     dmp_status st = dmp_endpoint_submit_data_to(
         &g_endpoint, g_state.peers[peer_idx].handle, QUAL_SERVICE_DATA, true,
-        (dmp_bytes){ g_test_transfer_payload, bytes }, (dmp_bytes){0}, now, &(dmp_reliability_handle){0});
+        (dmp_bytes){ g_command_scratch, bytes }, (dmp_bytes){0}, now, &(dmp_reliability_handle){0});
 
     if (st != DMP_OK) {
         printf("{\"event\":\"transfer_failed\",\"session\":\"%s\",\"peer_handle\":%u,"

@@ -393,23 +393,9 @@ static void emit(dmp_reliability *engine, dmp_reliability_event event,
     notice.key = key;
     notice.service_id = service;
     notice.wire_status = wire_status;
-    notice.payload = payload;
+    notice.payload = payload.size == 0U ? (dmp_bytes){0} : payload;
     notice.data_local_outcome = DMP_REL_DATA_LOCAL_COMPLETE;
     engine->storage.notice(engine->storage.notice_user, &notice);
-}
-
-static dmp_bytes stage_bytes(dmp_reliability *engine, const uint8_t *data, size_t size)
-{
-    dmp_bytes out;
-    out.data = NULL;
-    out.size = 0U;
-    if (size == 0U) {
-        return out;
-    }
-    memmove(engine->storage.receive_payload, data, size);
-    out.data = engine->storage.receive_payload;
-    out.size = size;
-    return out;
 }
 
 static dmp_reliability_handle sender_handle(const dmp_reliability *engine,
@@ -848,8 +834,9 @@ static void complete_receipt(dmp_reliability *engine,
     }
 }
 
-static void consume(dmp_reliability *engine)
+static bool consume(dmp_reliability *engine)
 {
+    bool completed = false;
     size_t i;
     for (i = 0U; i < engine->storage.adapter_capacity; i++) {
         dmp_reliability_adapter_slot *adapter = &engine->storage.adapters[i];
@@ -859,6 +846,7 @@ static void consume(dmp_reliability *engine)
         if (adapter->live == 0U || adapter->completion_ready == 0U) {
             continue;
         }
+        completed = true;
         outcome = adapter->outcome;
         when = adapter->completed_at;
         if (adapter->control != 0U) {
@@ -882,6 +870,7 @@ static void consume(dmp_reliability *engine)
         release_adapter(engine, adapter);
         apply_tx(engine, sender, outcome, when);
     }
+    return completed;
 }
 
 static void cancel_tx(dmp_reliability *engine, dmp_reliability_sender_slot *sender)
@@ -1059,8 +1048,8 @@ static void emit_history_acceptance(dmp_reliability *engine, dmp_reliability_eve
     dmp_reliability_handle handle = {
         (uint32_t)(history - engine->storage.history), history->generation, history->peer,
     };
-    dmp_bytes payload = stage_bytes(engine, plaintext.data, plaintext.size);
-    emit(engine, event, handle, history->context, history->source, history->service_id, 0U, payload);
+    emit(engine, event, handle, history->context, history->source, history->service_id, 0U,
+         plaintext);
 }
 
 static int find_history_key(const dmp_reliability *engine, dmp_message_key key,
@@ -1563,8 +1552,9 @@ static bool receipt_retry_allowed(dmp_reliability *engine, dmp_reliability_sende
     return (sender->kind == KIND_REQ || sender->kind == KIND_DATA) && !sender->receipt_seen;
 }
 
-static void expire(dmp_reliability *engine, dmp_time_ms now)
+static bool expire(dmp_reliability *engine, dmp_time_ms now)
 {
+    bool recheck_history = false;
     size_t i;
     for (i = 0U; i < engine->storage.result_capacity; i++) {
         dmp_reliability_result_slot *result = &engine->storage.results[i];
@@ -1642,6 +1632,7 @@ static void expire(dmp_reliability *engine, dmp_time_ms now)
                 dmp_reliability_result_slot *result = result_of_sender(engine, sender);
                 if (result != NULL && result->deadline == 0U) {
                     release_result(engine, result);
+                    recheck_history = true;
                 }
                 release_sender(engine, sender);
             }
@@ -1659,7 +1650,7 @@ static void expire(dmp_reliability *engine, dmp_time_ms now)
             }
         }
     }
-    consume(engine);
+    return consume(engine) || recheck_history;
 }
 
 static int send_due_receipts(dmp_reliability *engine, dmp_time_ms now, dmp_status *acc,
@@ -2173,18 +2164,14 @@ static dmp_status handle_reply(dmp_reliability *engine, const dmp_frame_view *fr
             if (sender == NULL) {
                 return DMP_OK;
             }
-            if (plaintext.size > engine->storage.receive_payload_capacity) {
-                return DMP_LIMIT_EXHAUSTED;
-            }
         }
         correlation->result_key = source;
         store_result_meta(engine, correlation, frame, metadata);
         correlation->result_delivered = 1U;
     }
     if (sender != NULL) {
-        dmp_bytes payload = stage_bytes(engine, plaintext.data, plaintext.size);
         emit(engine, DMP_REL_EVENT_RESULT, correlation->request, correlation->context, source,
-             service, wire_status, payload);
+             service, wire_status, plaintext);
         sender->receipt_seen = true;
         confirm_sender(engine, sender);
     } else if ((!already_delivered || correlation->reserved == 0U) &&
@@ -2426,9 +2413,6 @@ static dmp_status validate_storage(const dmp_reliability_storage *storage,
     if (status != DMP_OK) {
         return status;
     }
-    if (storage->receive_payload_capacity < profile->message_bytes) {
-        return DMP_INVALID_ARGUMENT;
-    }
     status = require_array(storage->sender_capacity, storage->senders);
     if (status != DMP_OK) {
         return status;
@@ -2466,10 +2450,6 @@ static dmp_status validate_storage(const dmp_reliability_storage *storage,
         return status;
     }
     status = require_array(storage->frame_capacity, storage->frames);
-    if (status != DMP_OK) {
-        return status;
-    }
-    status = require_array(storage->receive_payload_capacity, storage->receive_payload);
     if (status != DMP_OK) {
         return status;
     }
@@ -2902,7 +2882,11 @@ dmp_status dmp_reliability_maintain(dmp_reliability *engine, dmp_time_ms now)
     guard = engine->storage.sender_capacity + engine->storage.adapter_capacity + 2U;
     for (pass = 0U; pass < guard; pass++) {
         consume(engine);
-        expire(engine, now);
+        /* Expiry can settle a borrowed result inline or drop an unfinished
+         * result. Either can unblock work already checked by this pass. */
+        if (!expire(engine, now)) {
+            break;
+        }
     }
     return DMP_OK;
 }

@@ -129,7 +129,6 @@ struct node {
     uint8_t correlation_metadata[CORRELATIONS * DMP_RELIABILITY_METADATA_BYTES];
     dmp_reliability_adapter_slot adapters[ADAPTERS];
     uint8_t frames[ADAPTERS * MTU];
-    uint8_t receive_payload[MESSAGE];
     dmp_reassembly_slot assemblies[ASSEMBLIES];
     dmp_reassembly_tombstone tombstones[TOMBSTONES];
     uint8_t assembly_payload[ASSEMBLIES * MESSAGE];
@@ -658,8 +657,6 @@ static int boot_node(node *self, int producer, int profile, dmp_time_ms now, int
     storage.adapter_capacity = ADAPTERS;
     storage.frames = self->frames;
     storage.frame_capacity = sizeof self->frames;
-    storage.receive_payload = self->receive_payload;
-    storage.receive_payload_capacity = sizeof self->receive_payload;
     storage.assemblies = self->assemblies;
     storage.assembly_capacity = ASSEMBLIES;
     storage.tombstones = self->tombstones;

@@ -51,8 +51,6 @@ static void freshness_consume_frame(dmp_endpoint *endpoint, const dmp_frame_view
                                     uint32_t service, dmp_identity_handle context,
                                     dmp_time_ms now);
 static void use_context(dmp_endpoint *endpoint, dmp_identity_handle handle);
-static void release_peer_buffer_contexts(dmp_endpoint *endpoint,
-                                         dmp_endpoint_peer_state *peer);
 static int freshness_command(uint8_t type);
 static void freshness_maintenance(dmp_endpoint *endpoint, dmp_time_ms now);
 static void freshness_clear_attempt(dmp_endpoint *endpoint, dmp_peer_handle peer,
@@ -960,16 +958,24 @@ static uint8_t *unack_data_payload(const dmp_endpoint *endpoint, uint32_t peer_s
            endpoint->mem.fragment_message + peer_slot * endpoint->data_best_effort_stride;
 }
 
-static void release_unack_data(dmp_endpoint *endpoint, dmp_endpoint_peer_state *peer)
+static dmp_endpoint_notice unack_data_notice(const dmp_endpoint_peer_state *peer,
+                                             dmp_endpoint_event event)
 {
-    dmp_endpoint_unack_data *data = &peer->data;
+    const dmp_endpoint_unack_data *data = &peer->data;
     dmp_endpoint_notice notice = {0};
-    notice.event = DMP_ENDPOINT_DATA_RELEASED;
+    notice.event = event;
     notice.peer = peer->handle;
     notice.association = data->context;
     notice.request = (dmp_reliability_handle){UINT32_MAX, data->generation, peer->handle};
     notice.service_id = data->service;
     notice.source = data->source;
+    return notice;
+}
+
+static void release_unack_data(dmp_endpoint *endpoint, dmp_endpoint_peer_state *peer)
+{
+    dmp_endpoint_unack_data *data = &peer->data;
+    dmp_endpoint_notice notice = unack_data_notice(peer, DMP_ENDPOINT_DATA_RELEASED);
     notice.data_local_outcome = data->index == data->count ? DMP_DATA_LOCAL_COMPLETE :
         (data->possibly_sent ? DMP_DATA_LOCAL_UNCERTAIN : DMP_DATA_LOCAL_UNSENT);
     if (data->length != 0U) {
@@ -981,7 +987,26 @@ static void release_unack_data(dmp_endpoint *endpoint, dmp_endpoint_peer_state *
     endpoint->notice(endpoint->notice_user, &notice);
 }
 
-static void stop_unack_data(dmp_endpoint *endpoint, dmp_endpoint_peer_state *peer)
+static dmp_time_ms data_settle_by(const dmp_endpoint *endpoint, dmp_time_ms trigger)
+{
+    dmp_time_ms deadline;
+    return dmp_deadline_after(trigger, endpoint->profile.data_settle_ms, &deadline) == DMP_OK
+        ? deadline : UINT64_MAX;
+}
+
+static void report_data_settlement(dmp_endpoint *endpoint, dmp_endpoint_tx *tx,
+                                    const dmp_endpoint_peer_state *peer, dmp_time_ms now)
+{
+    if (now > tx->completion.data_settle_by && !tx->data_settlement_reported) {
+        dmp_endpoint_notice notice =
+            unack_data_notice(peer, DMP_ENDPOINT_DATA_SETTLEMENT_OVERDUE);
+        tx->data_settlement_reported = true;
+        endpoint->notice(endpoint->notice_user, &notice);
+    }
+}
+
+static void stop_unack_data(dmp_endpoint *endpoint, dmp_endpoint_peer_state *peer,
+                            dmp_time_ms now)
 {
     dmp_endpoint_unack_data *data = &peer->data;
     size_t i;
@@ -993,15 +1018,18 @@ static void stop_unack_data(dmp_endpoint *endpoint, dmp_endpoint_peer_state *pee
         release_unack_data(endpoint, peer);
         return;
     }
-    if (endpoint->outer.cancel == NULL) {
-        return;
-    }
     for (i = 0U; i < DMP_ENDPOINT_TX_SLOTS; i++) {
-        const dmp_endpoint_tx *tx = &endpoint->tx[i];
+        dmp_endpoint_tx *tx = &endpoint->tx[i];
         if (tx->live != 0U && tx->kind == KIND_DATA &&
             dmp_peer_handle_equal(tx->peer, peer->handle) &&
             tx->inner_token.generation == data->generation) {
-            (void)endpoint->outer.cancel(endpoint->outer.context, tx->outer_token);
+            const dmp_time_ms cancel_settle_by = data_settle_by(endpoint, now);
+            if (cancel_settle_by < tx->completion.data_settle_by) {
+                tx->completion.data_settle_by = cancel_settle_by;
+            }
+            if (endpoint->outer.cancel != NULL) {
+                (void)endpoint->outer.cancel(endpoint->outer.context, tx->outer_token);
+            }
             return;
         }
     }
@@ -1044,10 +1072,12 @@ static void on_wire_complete(void *owner, dmp_tx_token token, dmp_tx_outcome out
     }
     for (i = 0; i < DMP_ENDPOINT_TX_SLOTS; i++) {
         dmp_endpoint_tx *tx = &endpoint->tx[i];
-        dmp_tx_complete_fn complete;
-        void *complete_owner;
+        dmp_tx_complete_fn complete = NULL;
+        void *complete_owner = NULL;
         dmp_tx_token inner;
         dmp_identity_handle context;
+        dmp_peer_handle peer;
+        bool peer_live;
         uint8_t context_retained;
         uint8_t kind;
         if (tx->live == 0U || tx->outer_token.slot != token.slot ||
@@ -1055,14 +1085,18 @@ static void on_wire_complete(void *owner, dmp_tx_token token, dmp_tx_outcome out
             continue;
         }
         kind = tx->kind;
-        complete = tx->complete;
-        complete_owner = tx->owner;
+        if (kind == KIND_REL) {
+            complete = tx->completion.reliability.complete;
+            complete_owner = tx->completion.reliability.owner;
+        }
         inner = tx->inner_token;
         context = tx->context;
         context_retained = tx->context_retained;
-        {
-            dmp_peer_handle peer = tx->peer;
-            int peer_live = select_peer(endpoint, peer) == DMP_OK;
+        peer = tx->peer;
+        peer_live = select_peer(endpoint, peer) == DMP_OK;
+        if (kind == KIND_DATA && peer_live) {
+            report_data_settlement(endpoint, tx, &endpoint->peers[peer.slot], when);
+        }
         memset(tx, 0, sizeof *tx);
         endpoint->wire_busy = 0U;
         endpoint->data_credit_pending = true;
@@ -1081,7 +1115,6 @@ static void on_wire_complete(void *owner, dmp_tx_token token, dmp_tx_outcome out
                 PEER(endpoint, sync_pending) = 0U;
             }
 #endif
-        }
         }
         return;
     }
@@ -1142,8 +1175,12 @@ static dmp_status submit_wire(dmp_endpoint *endpoint, uint8_t kind, dmp_bytes co
     endpoint->tx[slot].outer_token.slot = (uint32_t)slot;
     endpoint->tx[slot].outer_token.generation = endpoint->tx_generation;
     endpoint->tx[slot].inner_token = inner;
-    endpoint->tx[slot].complete = complete;
-    endpoint->tx[slot].owner = complete_owner;
+    if (kind == KIND_DATA) {
+        endpoint->tx[slot].completion.data_settle_by = data_settle_by(endpoint, not_after);
+    } else if (kind == KIND_REL) {
+        endpoint->tx[slot].completion.reliability.complete = complete;
+        endpoint->tx[slot].completion.reliability.owner = complete_owner;
+    }
     endpoint->wire_busy = 1U;
     memset(&submission, 0, sizeof submission);
     submission.token = endpoint->tx[slot].outer_token;
@@ -1537,8 +1574,6 @@ dmp_status dmp_endpoint_init(dmp_endpoint *endpoint, const dmp_endpoint_storage 
     rel.adapter_capacity = storage->adapter_capacity;
     rel.frames = storage->frames;
     rel.frame_capacity = storage->frame_capacity;
-    rel.receive_payload = storage->receive_payload;
-    rel.receive_payload_capacity = storage->receive_payload_capacity;
     status = dmp_reliability_init(&endpoint->reliability, &rel);
     if (status != DMP_OK) {
         return status;
@@ -1962,12 +1997,6 @@ static void use_context(dmp_endpoint *endpoint, dmp_identity_handle handle)
     (void)dmp_reliability_select_route(&endpoint->reliability, PEER(endpoint, handle), handle);
 }
 
-static void release_peer_buffer_contexts(dmp_endpoint *endpoint,
-                                         dmp_endpoint_peer_state *peer)
-{
-    stop_unack_data(endpoint, peer);
-}
-
 static void cancel_epoch_senders(dmp_endpoint *endpoint, dmp_time_ms now, int only_past_drain)
 {
     size_t index;
@@ -2033,7 +2062,7 @@ static void end_drain(dmp_endpoint *endpoint, dmp_time_ms now)
     cancel_epoch_senders(endpoint, now, 0);
     if (PEER(endpoint, data).live &&
         PEER(endpoint, data).source.origin.epoch == PEER(endpoint, drain_local_epoch)) {
-        stop_unack_data(endpoint, &endpoint->peers[endpoint->active_peer_slot]);
+        stop_unack_data(endpoint, &endpoint->peers[endpoint->active_peer_slot], now);
     }
     if (PEER(endpoint, association) != NULL) {
         (void)dmp_hs_cancel(PEER(endpoint, association), PEER(endpoint, drain_attempt));
@@ -2351,7 +2380,7 @@ dmp_status dmp_endpoint_rotate_peer(dmp_endpoint *endpoint, dmp_peer_handle peer
     if (PEER(endpoint, data).live && PEER(endpoint, data).deadline > bound) {
         PEER(endpoint, data).deadline = bound;
         if (PEER(endpoint, data).tx_live) {
-            stop_unack_data(endpoint, &endpoint->peers[endpoint->active_peer_slot]);
+            stop_unack_data(endpoint, &endpoint->peers[endpoint->active_peer_slot], now);
         }
     }
     PEER(endpoint, context) = fresh;
@@ -2406,7 +2435,7 @@ dmp_status dmp_endpoint_revoke_peer(dmp_endpoint *endpoint, dmp_peer_handle peer
     if (PEER(endpoint, drain_live) != 0U) {
         cancel_receipts_after(endpoint, PEER(endpoint, drain_context), now);
     }
-    release_peer_buffer_contexts(endpoint, &endpoint->peers[endpoint->active_peer_slot]);
+    stop_unack_data(endpoint, &endpoint->peers[endpoint->active_peer_slot], now);
     if (endpoint->mem.senders != NULL) {
         for (index = 0U; index < endpoint->mem.sender_capacity; index++) {
             dmp_reliability_sender_slot *sender = &endpoint->mem.senders[index];
@@ -3217,7 +3246,7 @@ static void send_unack_data(dmp_endpoint *endpoint, dmp_endpoint_peer_state *pee
         return;
     }
     if (dmp_deadline_reached(now, data->deadline)) {
-        stop_unack_data(endpoint, peer);
+        stop_unack_data(endpoint, peer, now);
         return;
     }
     logical.type = DMP_TYPE_DATA;
@@ -3233,7 +3262,7 @@ static void send_unack_data(dmp_endpoint *endpoint, dmp_endpoint_peer_state *pee
     logical.payload = dmp_logical_slice(full, logical.chunk_size, data->index);
     status = encode_logical(endpoint, &logical, frame, &size);
     if (status != DMP_OK) {
-        stop_unack_data(endpoint, peer);
+        stop_unack_data(endpoint, peer, now);
         return;
     }
     data->attempts++;
@@ -3245,7 +3274,7 @@ static void send_unack_data(dmp_endpoint *endpoint, dmp_endpoint_peer_state *pee
         data->tx_live = false;
         if (status != DMP_BUSY || data->attempts >= endpoint->profile.data_local_attempts ||
             dmp_deadline_after(now, 1U, &data->retry_at) != DMP_OK) {
-            stop_unack_data(endpoint, peer);
+            stop_unack_data(endpoint, peer, now);
         }
     }
 }
@@ -3317,7 +3346,16 @@ dmp_status dmp_endpoint_poll(dmp_endpoint *endpoint, dmp_time_ms now)
             endpoint->active_peer_slot = peer_index;
             expire_drain(endpoint, now);
             if (state->data.live && dmp_deadline_reached(now, state->data.deadline)) {
-                stop_unack_data(endpoint, state);
+                stop_unack_data(endpoint, state, now);
+            }
+        }
+    }
+    if (endpoint->wire_busy != 0U) {
+        for (size_t i = 0U; i < DMP_ENDPOINT_TX_SLOTS; i++) {
+            dmp_endpoint_tx *tx = &endpoint->tx[i];
+            if (tx->live != 0U && tx->kind == KIND_DATA) {
+                report_data_settlement(endpoint, tx, &endpoint->peers[tx->peer.slot], now);
+                break;
             }
         }
     }

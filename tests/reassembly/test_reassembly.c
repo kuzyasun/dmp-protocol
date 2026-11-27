@@ -902,6 +902,8 @@ static int test_three_fragments(void)
     uint8_t expect[25];
 
     CHECK(boot(1U, 1U, 1U, 1U, 8U, 16U, MAX_MTU, 5000U, 0) == 0);
+    pattern(g.payloads, sizeof g.payloads, 0xA5);
+    pattern(g.metadata, sizeof g.metadata, 0x5A);
     pattern(a, sizeof a, 0x41);
     pattern(b, sizeof b, 0x42);
     pattern(c, sizeof c, 0x43);
@@ -935,6 +937,13 @@ static int test_three_fragments(void)
     memcpy(expect + 20, c, 5U);
     CHECK(message.payload.size == 25U);
     CHECK(memcmp(message.payload.data, expect, 25U) == 0);
+    CHECK(dmp_reassembly_release(&g.engine, handle) == DMP_OK);
+    for (size_t i = 0U; i < g.profile.message_bytes; i++) {
+        CHECK(g.payloads[i] == 0U);
+    }
+    for (size_t i = 0U; i < DMP_REASSEMBLY_METADATA_BYTES; i++) {
+        CHECK(g.metadata[i] == 0U);
+    }
     return 0;
 }
 

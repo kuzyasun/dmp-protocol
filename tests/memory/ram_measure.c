@@ -9,6 +9,7 @@
 #include "dmp/stream.h"
 #include "handshake.h"
 #include "noise_fixture_probe.h"
+#include "ram_endpoint_bundle.h"
 
 #include <stdint.h>
 #include <limits.h>
@@ -508,6 +509,7 @@ static int write_report(FILE *output, const noise_fixture_probe_fixture_t *fixtu
             "{\"name\":\"provider handshake handle\",\"sizeof_bytes\":%zu,\"classification\":\"host_abi_only\"}],\n"
             "  \"host_layout_sizes\":{"
             "\"dmp_endpoint\":%zu,\"dmp_hs\":%zu,\"dmp_provider\":%zu,"
+            "\"endpoint_bundle\":%zu,\"endpoint_peer_state\":%zu,"
             "\"identity_slot\":%zu,\"sender_slot\":%zu,\"result_slot\":%zu,"
             "\"history_slot\":%zu,\"correlation_slot\":%zu,\"adapter_slot\":%zu,"
             "\"reassembly_slot\":%zu,\"tombstone\":%zu,\"freshness_slot\":%zu,"
@@ -528,7 +530,8 @@ static int write_report(FILE *output, const noise_fixture_probe_fixture_t *fixtu
             aggregate_phases[1].peak : aggregate_phases[5].peak,
             sizeof(dmp_endpoint), dmp_hs_size(), dmp_provider_size(),
             sizeof(dmp_provider_handshake), sizeof(dmp_endpoint), dmp_hs_size(),
-            dmp_provider_size(), sizeof(dmp_identity_slot),
+            dmp_provider_size(), sizeof(endpoint_bundle), sizeof(dmp_endpoint_peer_state),
+            sizeof(dmp_identity_slot),
             sizeof(dmp_reliability_sender_slot), sizeof(dmp_reliability_result_slot),
             sizeof(dmp_reliability_history_slot), sizeof(dmp_reliability_correlation_slot),
             sizeof(dmp_reliability_adapter_slot), sizeof(dmp_reassembly_slot),

@@ -3249,6 +3249,74 @@ done:
     return passed && !port.nonzero_release;
 }
 
+/* A list of accepted PNs serves as the model, independent of bitmap layout. */
+static int test_replay_bitmap_ring(void)
+{
+    dmp_replay_window window;
+
+    dmp_replay_window_init(&window, DMP_REPLAY_WINDOW_MIN - 1U);
+    if (dmp_replay_window_commit(&window, 0U)) {
+        return 0;
+    }
+    for (uint32_t width = DMP_REPLAY_WINDOW_MIN; width <= DMP_REPLAY_WINDOW_MAX; width *= 2U) {
+        const uint64_t base = UINT64_MAX - 4U * width - 16U;
+        const uint64_t sequence[] = {
+            base, base + 1U, base + 2U, base + width - 2U, base + width - 1U,
+            base + width + 2U, base + width + 1U, base + width + 1U, base + 2U,
+            base + 2U * width + 2U, base + 2U * width + 1U, base + 3U * width + 1U,
+            UINT64_MAX, UINT64_MAX - 1U, UINT64_MAX, UINT64_MAX - width,
+        };
+        uint64_t accepted[sizeof sequence / sizeof sequence[0]];
+        uint64_t highest = base;
+        size_t count = 0U;
+        dmp_replay_window_init(&window, width);
+        for (size_t step = 0U; step < sizeof sequence / sizeof sequence[0]; step++) {
+            uint64_t pn = sequence[step];
+            int want = pn > highest || highest - pn < width;
+            for (size_t i = 0U; i < count; i++) {
+                if (accepted[i] == pn) {
+                    want = 0;
+                    break;
+                }
+            }
+            if (dmp_replay_window_admit(&window, pn) != want ||
+                dmp_replay_window_commit(&window, pn) != want) {
+                fprintf(stderr, "replay admission mismatch width=%u step=%zu\n",
+                        (unsigned)width, step);
+                return 0;
+            }
+            if (want) {
+                accepted[count++] = pn;
+                if (pn > highest) {
+                    highest = pn;
+                }
+            }
+            for (uint32_t distance = 0U; distance <= width; distance++) {
+                uint64_t candidate = highest - distance;
+                int eligible = distance < width;
+                for (size_t i = 0U; i < count; i++) {
+                    if (accepted[i] == candidate) {
+                        eligible = 0;
+                        break;
+                    }
+                }
+                if (dmp_replay_window_admit(&window, candidate) != eligible) {
+                    fprintf(stderr, "replay state mismatch width=%u step=%zu distance=%u\n",
+                            (unsigned)width, step, (unsigned)distance);
+                    return 0;
+                }
+            }
+        }
+        dmp_replay_window_clear(&window);
+        if (window.width != width || !dmp_replay_window_commit(&window, UINT64_MAX) ||
+            !dmp_replay_window_commit(&window, UINT64_MAX - 1U) ||
+            dmp_replay_window_commit(&window, UINT64_MAX)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static int test_enroll_not_active(void)
 {
     const noise_fixture_probe_fixture_t *fixture = find_fixture("xx");
@@ -4038,6 +4106,7 @@ static int test_shared_composition(void)
     expect_case("shared-explicit-ready-after-loss", test_confirmation_loss(init_owner, resp_owner));
     expect_case("shared-active-expiry", test_active_expiry_releases_reservations(init_owner, resp_owner));
     expect_case("shared-application-replay-window", test_replay_window(init_owner, resp_owner));
+    expect_case("replay-bitmap-ring", test_replay_bitmap_ring());
     free(resp_owner);
     free(init_owner);
     expect_case("shared-pending-recovery", test_shared_pending_recovery());
@@ -4094,6 +4163,7 @@ int main(int argc, char **argv)
     expect_case("routed-finish-ready", test_routed_finish_ready());
     expect_case("confirmation-loss", test_confirmation_loss(NULL, NULL));
     expect_case("replay-window", test_replay_window(NULL, NULL));
+    expect_case("replay-bitmap-ring", test_replay_bitmap_ring());
     expect_case("replay-ceiling", test_replay_ceiling());
     expect_case("enroll-not-active", test_enroll_not_active());
     expect_case("failed-aead-limit", test_failed_aead_limit());

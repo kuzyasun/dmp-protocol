@@ -716,7 +716,11 @@ Cancellation requests do not themselves return ownership. A successful cancellat
 
 A DATA adapter MUST declare a finite terminal settlement bound measured from the first applicable cancellation request, disconnect or submission deadline. The callback is still required if cancellation itself is refused. Exceeding that bound is an integration failure. It does not return a buffer or grant replacement credit. The matching callback must still settle the token when it arrives.
 
+The portable C endpoint reports overdue settlement for each accepted best-effort DATA submission at most once. It reports at the first poll after the bound while the submission is outstanding, or when a matching late completion arrives before that poll. The event identifies the original DATA transfer and leaves ownership and credit unchanged.
+
 Local transmission completion releases that encoded frame buffer; it is not a DMP receipt or operation result. Reliable sending separately retains the immutable logical message and the state needed for its allowed retries. SEC-1 retries require fresh PN and re-encryption, so an in-flight protected frame cannot be rewritten for a retry. Sensitive logical/plaintext buffers must remain valid for their retry lifetime and be erased when their last owner releases them. Shared immutable forwarding buffers require explicit references or copies when multiple interfaces are in flight.
+
+The portable C receive API uses synchronous notices. Request, accepted DATA and result notices borrow verified plaintext from the input packet, stream decoder, SEC-1 open operation or reassembled message. A consumer that needs the bytes afterward copies them during the callback. The caller keeps receive input readable and unchanged until the receive call returns.
 
 An adapter MUST return bounded backpressure rather than wait indefinitely in a protocol callback. Caller-owned fixed pools are RECOMMENDED for predictable memory use. Zero-copy forwarding is an implementation option; authenticated decryption, framing or reassembly may still require separate storage. No zero-copy claim overrides the ownership rules above.
 

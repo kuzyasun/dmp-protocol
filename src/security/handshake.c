@@ -67,8 +67,8 @@ struct admission_entry {
     uint32_t references;
     uint32_t resource_slot;
     uint8_t kind;
-    int used;
-    int token_live;
+    uint8_t used;
+    uint8_t token_live;
 };
 
 struct dmp_hs_admission {

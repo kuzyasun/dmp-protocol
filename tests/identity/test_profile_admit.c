@@ -431,7 +431,6 @@ typedef struct {
     uint8_t correlation_metadata[BUDGET_SLOTS * DMP_RELIABILITY_METADATA_BYTES];
     dmp_reliability_adapter_slot adapters[BUDGET_ADAPTERS];
     uint8_t frames[BUDGET_ADAPTERS * BUDGET_MTU];
-    uint8_t receive_payload[BUDGET_MSG];
 } budget_node;
 
 static budget_node budget_a;
@@ -711,8 +710,6 @@ static int budget_boot(budget_node *node, const dmp_admitted_profile *profile, i
     storage->adapter_capacity = node->profile.adapter_slots;
     storage->frames = node->frames;
     storage->frame_capacity = (size_t)node->profile.adapter_slots * node->profile.encoded_mtu;
-    storage->receive_payload = node->receive_payload;
-    storage->receive_payload_capacity = node->profile.message_bytes;
     CHECK(node->profile.sender_slots <= BUDGET_SLOTS);
     CHECK(node->profile.result_slots <= BUDGET_SLOTS);
     CHECK(node->profile.history_slots <= BUDGET_SLOTS);

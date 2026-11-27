@@ -111,7 +111,8 @@ def layout_inputs(unmeasured_phases):
         "target_only_unknowns": [],
         "host_layout_sizes": {
             name: 1 for name in (
-                "dmp_endpoint", "dmp_hs", "dmp_provider", "identity_slot", "sender_slot",
+                "dmp_endpoint", "dmp_hs", "dmp_provider", "endpoint_bundle",
+                "endpoint_peer_state", "identity_slot", "sender_slot",
                 "result_slot", "history_slot", "correlation_slot", "adapter_slot",
                 "reassembly_slot", "tombstone", "freshness_slot", "stream_decoder",
                 "reliability_metadata_bytes", "reassembly_metadata_bytes", "stream_encoded_bound",
@@ -121,7 +122,8 @@ def layout_inputs(unmeasured_phases):
     measurement["host_layout_sizes"]["encoded_mtu"] = manifest["binding"]["encoded_mtu"]
     mcu_objects = {
         name: 1 for name in (
-            "endpoint", "identity_slot", "sender_slot", "result_slot", "history_slot",
+            "endpoint", "endpoint_bundle", "endpoint_peer_state", "identity_slot",
+            "sender_slot", "result_slot", "history_slot",
             "correlation_slot", "adapter_slot", "reassembly_slot", "reassembly_tombstone",
             "freshness_slot", "stream_decoder",
         )
@@ -313,6 +315,71 @@ class RamReportTests(unittest.TestCase):
                                 layout["bytes_each"]["association"], required)
         self.assertLess(layout["counts"]["association"] *
                         layout["bytes_each"]["association"] - required, slots)
+
+    def test_layout_keeps_runner_work_buffers_separate_from_application_queue(self):
+        _, measurement, _ = layout_inputs(set())
+        profiles = (
+            (MANIFEST, 820),
+            (RADIO_MANIFEST, 272),
+            (MANIFEST.with_name("test-direct-multi-peer-nnpsk0.json"), 1678),
+        )
+        for path, expected_buffers in profiles:
+            with self.subTest(path=path.name):
+                manifest = json.loads(path.read_text(encoding="utf-8"))
+                layout = ram_layout.components(manifest, measurement["host_layout_sizes"], 1325)
+                expected_queue = (manifest["limits"]["application_queue_slots"] *
+                                  manifest["limits"]["message_bytes"])
+                self.assertEqual(expected_buffers,
+                                 layout["details"]["endpoint_work_buffers_host_layout_bytes"])
+                self.assertEqual(expected_queue, layout["details"]["application_queue_reserved_bytes"])
+                self.assertEqual(expected_queue, layout["bytes_each"]["application_queue"])
+
+    def test_layout_counts_peer_states_once_in_host_and_mcu(self):
+        manifest, measurement, mcu = layout_inputs(set())
+        manifest_hash = manifest_sha256_for_test(manifest)
+        base = ram_layout.calculate(manifest, measurement, mcu, manifest_hash)
+        measurement["host_layout_sizes"]["endpoint_peer_state"] += 17
+        mcu_peer = next(row for row in mcu["objects"] if row["name"] == "endpoint_peer_state")
+        mcu_peer["sizeof"] += 13
+        report = ram_layout.calculate(manifest, measurement, mcu, manifest_hash)
+        rows = [row for row in report["objects"] if row["name"] == "endpoint_peer_state"]
+        self.assertEqual(1, len(rows))
+        self.assertEqual((1, 18, "host_abi_calculated"),
+                         (rows[0]["count"], rows[0]["bytes"], rows[0]["classification"]))
+        for field in ("host_static_arrays_calculated_bytes", "host_budget_projection_bytes"):
+            self.assertEqual(17, report["totals"][field] - base["totals"][field])
+        self.assertEqual(13, report["mcu_layout_projection"]["static_bytes"] -
+                         base["mcu_layout_projection"]["static_bytes"])
+
+    def test_layout_uses_minimal_fixture_allocations_above_legacy_minimums(self):
+        _, measurement, _ = layout_inputs(set())
+        manifest = json.loads(MANIFEST.with_name("test-direct-minimal-128.json").read_bytes())
+        sizes = measurement["host_layout_sizes"]
+        layout = ram_layout.components(manifest, sizes, 1325)
+        allocations = ram_layout.runner_allocations(
+            manifest, sizes, layout, ram_layout.count_bytes(ram_report.endpoint_resource(manifest)))
+        self.assertEqual((4, 4, 8, 4),
+                         tuple(allocations[name][0] for name in ("sender", "result", "history", "correlation")))
+        self.assertEqual((1, 1, 2, 1),
+                         tuple(layout["counts"][name] for name in ("sender", "result", "history", "correlation")))
+        self.assertEqual((2, sizes["identity_slot"]), allocations["identity_slots"])
+        self.assertEqual((1, sizes["endpoint_bundle"]), allocations["endpoint_bundle"])
+
+    def test_layout_checks_observed_caller_bytes_and_rejects_multi_peer_budget(self):
+        manifest, measurement, mcu = layout_inputs(set())
+        manifest_hash = manifest_sha256_for_test(manifest)
+        report = ram_layout.calculate(manifest, measurement, mcu, manifest_hash)
+        retry = next(phase for phase in measurement["phases"] if phase["name"] == "request_result_retry")
+        retry["caller_owned_requested_current_bytes"] = report["totals"]["host_static_arrays_calculated_bytes"] + 1
+        report = ram_layout.calculate(manifest, measurement, mcu, manifest_hash)
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["totals"]["host_runner_caller_owned_matches_layout"])
+        self.assertFalse(report["totals"]["host_budget_projection_within_region"])
+        self.assertIn("host layout differs from the lifecycle runner's caller-owned allocation total",
+                      report["issues"])
+        manifest["limits"]["peers"] = 4
+        with self.assertRaisesRegex(ram_report.Invalid, "support one peer only"):
+            ram_layout.calculate(manifest, measurement, mcu, manifest_hash)
 
     def test_budget_only_cli_preserves_unmeasured_lifecycle_but_checks_budget(self):
         data = good_measurement()
@@ -583,6 +650,13 @@ class RamReportTests(unittest.TestCase):
             expected = baseline["expected_charges"].get(row["component"])
             if expected is not None:
                 row["count"], row["bytes_each"] = expected
+        charged = sum(row["charged"] for row in ram_report.charge_table(resource).values())
+        resource["charges"].append({
+            "component": "endpoint_metadata", "region": "RAM", "count": 1,
+            "bytes_each": baseline["totals"]["host_budget_projection_bytes"] - charged,
+        })
+        retry = next(phase for phase in measurement["phases"] if phase["name"] == "request_result_retry")
+        retry["caller_owned_requested_current_bytes"] = baseline["totals"]["host_static_arrays_calculated_bytes"]
         provider = next(row for row in resource["charges"] if row["component"] == "provider_retained")
         provider["bytes_each"] += 152
         manifest_hash = manifest_sha256_for_test(manifest)

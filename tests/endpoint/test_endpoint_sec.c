@@ -220,7 +220,6 @@ struct node {
     uint8_t correlation_metadata[NODE_CORRELATIONS * DMP_RELIABILITY_METADATA_BYTES];
     dmp_reliability_adapter_slot adapters[NODE_ADAPTERS];
     uint8_t frames[NODE_ADAPTERS * NODE_FRAME];
-    uint8_t receive_payload[NODE_PAYLOAD];
     dmp_reassembly_slot assemblies[NODE_ASSEMBLIES];
     dmp_reassembly_tombstone tombstones[NODE_TOMBSTONES];
     dmp_endpoint_freshness_slot freshness[NODE_FRESHNESS];
@@ -1168,8 +1167,6 @@ static int boot_node_slots(node *self, int producer, uint32_t chunk,
   storage.adapter_capacity = NODE_ADAPTERS;
   storage.frames = self->frames;
   storage.frame_capacity = sizeof self->frames;
-  storage.receive_payload = self->receive_payload;
-  storage.receive_payload_capacity = sizeof self->receive_payload;
   storage.assemblies = self->assemblies;
   storage.assembly_capacity = NODE_ASSEMBLIES;
   storage.tombstones = self->tombstones;
@@ -4015,6 +4012,7 @@ static int test_protected_single_peer_service_and_bounds(void)
     size_t exact_frame_payload;
     size_t admitted_frame_payload;
     size_t i;
+    int left_ready;
     dmp_time_ms now = 20000U;
 
     memset(&env, 0, sizeof(env));
@@ -4029,8 +4027,10 @@ static int test_protected_single_peer_service_and_bounds(void)
     /* Decoded-Core MTU is 256 B; encoded_mtu is a separate 270 B buffer cap.
      * Stream R's exact encoded bound for a 256 B Core frame is 263 B. */
     g_endpoint_test_encoded_mtu = 270U;
-    if (boot_node(&left, 1, 128U, 32U, now) != 0 ||
-        boot_node(&right, 0, 128U, 32U, now) != 0) {
+    g_endpoint_test_async_borrow = 1;
+    left_ready = boot_node(&left, 1, 128U, 32U, now) == 0;
+    g_endpoint_test_async_borrow = 0;
+    if (!left_ready || boot_node(&right, 0, 128U, 32U, now) != 0) {
         g_endpoint_test_message_bytes = 0U;
         g_endpoint_test_encoded_mtu = 0U;
         close_session(&env);
@@ -4122,6 +4122,34 @@ static int test_protected_single_peer_service_and_bounds(void)
     CHECK(wrap_core(sealed, sealed_n, wrapped, sizeof(wrapped), &wrapped_n));
     CHECK(dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n), now + 1U) == DMP_OK);
     CHECK(right.app.assembled == 1 && right.app.body_n == admitted_frame_payload);
+
+    /* The qualifier reuses command input for entropy. A full-size DATA
+     * transfer owns its copied body and an independent borrowed frame. */
+    memset(payload, 0, MAX_MESSAGE);
+    for (i = 0U; i < MAX_MESSAGE; i++) {
+        payload[i] = (uint8_t)(i * 31U + 17U);
+    }
+    CHECK(dmp_endpoint_submit_data(&left.endpoint, 2U, true,
+                                   span(payload, MAX_MESSAGE), (dmp_bytes){0},
+                                   now + 2U, &request) == DMP_OK);
+    CHECK(dmp_endpoint_poll(&left.endpoint, now + 2U) == DMP_OK);
+    CHECK(left.wire.pending_count == 1 && left.wire.n == 1);
+    memset(payload, 0xE6, MAX_MESSAGE);
+    CHECK(memcmp(left.stream_tx, left.wire.q[0].frame, left.wire.q[0].len) == 0);
+    CHECK(dmp_endpoint_poll(&left.endpoint, now + 2U) == DMP_OK);
+    CHECK(left.wire.pending_count == 1 && left.wire.n == 1);
+    for (i = 0U; i < 32U; i++) {
+        CHECK(deliver_all(&left, &right, now + 2U) == 0);
+        CHECK(complete_pending_completions(&left.wire, now + 2U) == 0);
+        if (i < 31U) {
+            CHECK(dmp_endpoint_poll(&left.endpoint, now + 2U) == DMP_OK);
+            CHECK(left.wire.pending_count == 1 && left.wire.n == 1);
+        }
+    }
+    CHECK(right.app.assembled == 2 && right.app.body_n == MAX_MESSAGE);
+    for (i = 0U; i < MAX_MESSAGE; i++) {
+        CHECK(right.app.body[i] == (uint8_t)(i * 31U + 17U));
+    }
 
     for (i = 0U; i < MAX_MESSAGE; ++i) {
         payload[i] = (uint8_t)(i * 17U + 3U);
