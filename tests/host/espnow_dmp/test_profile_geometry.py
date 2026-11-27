@@ -65,7 +65,6 @@ class TestProfileGeometry(unittest.TestCase):
         source = FIRMWARE_MAIN.read_text(encoding="utf-8")
         self.assertIn(".security_mode = DMP_PROFILE_SECURITY_SEC1,",
                       TYPED_PROFILES.read_text(encoding="utf-8"))
-        self.assertIn("g_profile_config = profile->config;", source)
         self.assertIn("context.security = 1U;", source)
         self.assertIn("storage.maximum_grants = g_state.maximum_grants;", source)
         self.assertIn("storage.validate_data = dmp_sample1_validate_data;", source)

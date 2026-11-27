@@ -155,8 +155,6 @@ typedef struct {
     uint8_t hs_rx_bytes[QUAL_DECODED_CORE_MTU_BYTES + 32U];
     uint32_t attempt_index;
     uint32_t resp_attempt_index;
-    dmp_tx_token pending_hs_token;
-    bool pending_hs_submit;
     bool hs_sync_requested;
     bool hs_rx_ready;
     uint64_t handshake_started_us;
@@ -245,8 +243,6 @@ static bool profile_role_node_id_valid(const qual_profile *profile, qual_role ro
 /* DMP endpoint and memory structures */
 static dmp_endpoint g_endpoint;
 static dmp_transport g_transport;
-static dmp_config g_profile_config;
-static dmp_admitted_profile g_admitted_profile;
 static dmp_provider *g_provider = NULL;
 
 /* Endpoint storage buffers */
@@ -280,17 +276,22 @@ static uint32_t g_rx_callback_queue_drops;
 #else
 #define QUAL_RAW_MTU_PROBE_TX_CAPACITY_BYTES 0U
 #endif
-/* The command owner consumes entropy synchronously. DATA admission copies the
- * transfer input, and ESP-NOW consumes raw probe bytes before send returns. */
+/* Commands run serially. Endpoint init copies the admitted profile, DATA
+ * admission copies the input, and ESP-NOW consumes raw probe bytes before
+ * send returns. The entropy diagnostic consumes its samples synchronously. */
 static union {
     uint8_t bytes[QUAL_MAX_PAYLOAD_BYTES];
+    struct {
+        dmp_config proposed;
+        dmp_admitted_profile admitted;
+    } startup;
     struct {
         uint16_t counts[QUAL_ENTROPY_BUCKETS];
         uint8_t samples[QUAL_ENTROPY_BLOCK_BYTES];
     } entropy;
 } g_command_scratch;
 _Static_assert(sizeof(g_command_scratch) == QUAL_MAX_PAYLOAD_BYTES,
-               "Diagnostic storage must fit the command workspace");
+               "All command operations must fit the workspace");
 _Static_assert(QUAL_RAW_MTU_PROBE_TX_CAPACITY_BYTES <= sizeof(g_command_scratch.bytes),
                "Command scratch must fit the raw ESP-NOW MTU probe");
 static portMUX_TYPE g_provider_alloc_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -499,7 +500,7 @@ static int hw_hs_commit_pin(void *ctx, const dmp_hs_pin_record *record)
 static bool cb_allow_first_provisioning(void *user, dmp_sample1_principal principal)
 {
     (void)user;
-    return principal.namespace_id == g_profile_config.namespace_id;
+    return principal.namespace_id == g_endpoint.profile.namespace_id;
 }
 
 static dmp_sample1_endpoint g_sample_endpoint;
@@ -511,7 +512,6 @@ static bool g_sample1_active = false;
 static size_t qualification_static_storage_bytes(void)
 {
     return sizeof(g_state) + sizeof(g_endpoint) + sizeof(g_transport) +
-           sizeof(g_profile_config) + sizeof(g_admitted_profile) +
            sizeof(g_peer_states) + sizeof(g_identity_slots) +
            sizeof(g_senders) + sizeof(g_sender_payload) + sizeof(g_results) +
            sizeof(g_result_payload) + sizeof(g_history) +
@@ -733,7 +733,7 @@ static void execute_nvs_check(void)
                                      &dmp_sample1_nvs_anchor_ops, &anchor);
 
     dmp_sample1_principal principal = {
-        .namespace_id = g_profile_config.namespace_id,
+        .namespace_id = g_endpoint.profile.namespace_id,
         .origin_id = g_state.active_profile->producer
     };
     bool has_prev = false;
@@ -771,7 +771,7 @@ static uint32_t service2_frame_count(size_t payload_bytes)
     if (payload_bytes <= g_state.active_profile->service2_one_frame_bytes) {
         return 1U;
     }
-    uint32_t chunk = g_profile_config.chunk_bytes;
+    uint32_t chunk = g_endpoint.profile.chunk_bytes;
     return (uint32_t)((payload_bytes + chunk - 1U) / chunk);
 }
 
@@ -791,7 +791,7 @@ static void on_endpoint_notice(void *user, const dmp_endpoint_notice *notice)
 
     if (notice->event == DMP_ENDPOINT_DATA && notice->service_id == QUAL_SERVICE_DATA) {
         ++g_state.stats_assembled_transfers;
-        uint32_t chunk_bytes = g_profile_config.chunk_bytes;
+        uint32_t chunk_bytes = g_endpoint.profile.chunk_bytes;
         uint32_t fragments = service2_frame_count(notice->payload.size);
         bool match = true;
         for (size_t i = 0; i < notice->payload.size; ++i) {
@@ -1046,13 +1046,15 @@ static void log_ready(void)
 static bool init_dmp_stack(const qual_profile *profile, qual_role role, uint32_t local_node_id,
                            uint32_t handshake_scratch_slots)
 {
-    g_profile_config = profile->config;
-    g_profile_config.node_id[0] = profile->producer;
-    g_profile_config.node_id[1] = role == ROLE_CONTROLLER ? profile->consumers[0] : local_node_id;
+    dmp_config *proposed = &g_command_scratch.startup.proposed;
+    dmp_admitted_profile *admitted = &g_command_scratch.startup.admitted;
+    *proposed = profile->config;
+    proposed->node_id[0] = profile->producer;
+    proposed->node_id[1] = role == ROLE_CONTROLLER ? profile->consumers[0] : local_node_id;
     if (role == ROLE_PEER) {
-        g_profile_config.peers = 1U;
-        g_profile_config.assembly_slots = g_profile_config.assemblies_per_peer;
-        g_profile_config.assembly_tombstone_slots = g_profile_config.assembly_tombstones_per_peer;
+        proposed->peers = 1U;
+        proposed->assembly_slots = proposed->assemblies_per_peer;
+        proposed->assembly_tombstone_slots = proposed->assembly_tombstones_per_peer;
     }
 
     /* The producer may pair with every declared consumer. A consumer may
@@ -1066,7 +1068,7 @@ static bool init_dmp_stack(const qual_profile *profile, qual_role role, uint32_t
         }
     }
 
-    dmp_status status = dmp_config_admit(&g_profile_config, &g_admitted_profile);
+    dmp_status status = dmp_config_admit(proposed, admitted);
     if (status != DMP_OK) {
         ESP_LOGE(TAG, "dmp_config_admit failed: %d", (int)status);
         return false;
@@ -1098,24 +1100,24 @@ static bool init_dmp_stack(const qual_profile *profile, qual_role role, uint32_t
     g_transport.context = &g_state;
     g_transport.submit = espnow_transport_submit;
     g_transport.cancel = espnow_transport_cancel;
-    g_transport.caps.max_frame_bytes = g_profile_config.encoded_mtu;
-    g_transport.caps.ownership = g_profile_config.tx_borrow ? DMP_TX_BORROW : DMP_TX_COPY;
-    g_transport.caps.synchronous_completion = g_profile_config.synchronous_completion;
+    g_transport.caps.max_frame_bytes = admitted->encoded_mtu;
+    g_transport.caps.ownership = admitted->tx_borrow ? DMP_TX_BORROW : DMP_TX_COPY;
+    g_transport.caps.synchronous_completion = admitted->synchronous_completion;
 
     /* Endpoint storage */
     dmp_endpoint_storage storage;
     memset(&storage, 0, sizeof storage);
-    storage.profile = &g_admitted_profile;
+    storage.profile = admitted;
     storage.framing_mode = DMP_ENDPOINT_FRAMING_STREAM_R;
     storage.peer_states = g_peer_states;
-    storage.peer_state_capacity = g_profile_config.peers;
+    storage.peer_state_capacity = admitted->peers;
     storage.identity_slots = g_identity_slots;
-    storage.identity_capacity = g_profile_config.peers * 3U;
+    storage.identity_capacity = admitted->peers * 3U;
 
     dmp_identity_context_config context;
     memset(&context, 0, sizeof context);
-    context.local.namespace_id = g_profile_config.namespace_id;
-    context.peer.namespace_id = g_profile_config.namespace_id;
+    context.local.namespace_id = admitted->namespace_id;
+    context.peer.namespace_id = admitted->namespace_id;
     context.local.origin_id = local_node_id;
     context.peer.origin_id = role == ROLE_CONTROLLER ? profile->consumers[0] : profile->producer;
     context.security = 1U;
@@ -1140,29 +1142,29 @@ static bool init_dmp_stack(const qual_profile *profile, qual_role role, uint32_t
     }
     storage.handshake_admission = (struct dmp_hs_admission *)g_admission_storage;
     storage.handshake_admission_capacity = dmp_hs_admission_size();
-    storage.handshake_max_pending = g_profile_config.peers * profile->handshake_budget.max_pending;
+    storage.handshake_max_pending = admitted->peers * profile->handshake_budget.max_pending;
     storage.handshake_max_scratch = handshake_scratch_slots;
     storage.handshake_global_work = profile->handshake_budget.global_work;
     storage.handshake_ingress_work = profile->handshake_budget.ingress_work;
 
     storage.senders = g_senders;
-    storage.sender_capacity = g_profile_config.sender_slots;
+    storage.sender_capacity = admitted->sender_slots;
     storage.sender_payload = g_sender_payload;
     storage.sender_payload_capacity = sizeof(g_sender_payload);
     storage.results = g_results;
-    storage.result_capacity = g_profile_config.result_slots;
+    storage.result_capacity = admitted->result_slots;
     storage.result_payload = g_result_payload;
     storage.result_payload_capacity = sizeof(g_result_payload);
     storage.history = g_history;
-    storage.history_capacity = g_profile_config.history_slots;
+    storage.history_capacity = admitted->history_slots;
     storage.correlations = g_correlations;
-    storage.correlation_capacity = g_profile_config.correlation_slots;
+    storage.correlation_capacity = admitted->correlation_slots;
     storage.history_metadata = g_history_metadata;
     storage.history_metadata_capacity = sizeof(g_history_metadata);
     storage.correlation_metadata = g_correlation_metadata;
     storage.correlation_metadata_capacity = sizeof(g_correlation_metadata);
     storage.adapters = g_adapters;
-    storage.adapter_capacity = g_profile_config.adapter_slots;
+    storage.adapter_capacity = admitted->adapter_slots;
     storage.frames = g_frames;
     storage.frame_capacity = sizeof(g_frames);
     storage.stream_tx = g_stream_tx;
@@ -1170,16 +1172,16 @@ static bool init_dmp_stack(const qual_profile *profile, qual_role role, uint32_t
     storage.stream_rx = g_stream_rx;
     storage.stream_rx_capacity = sizeof(g_stream_rx);
     storage.assemblies = g_assemblies;
-    storage.assembly_capacity = g_profile_config.assembly_slots;
+    storage.assembly_capacity = admitted->assembly_slots;
     storage.tombstones = g_tombstones;
-    storage.tombstone_capacity = g_profile_config.assembly_tombstone_slots;
+    storage.tombstone_capacity = admitted->assembly_tombstone_slots;
     /* Neither qualification manifest provisions S7 lease state. */
     storage.assembly_payload = g_assembly_payload;
     storage.assembly_payload_capacity = sizeof(g_assembly_payload);
     storage.assembly_metadata = g_assembly_metadata;
     storage.assembly_metadata_capacity = sizeof(g_assembly_metadata);
     storage.fragment_message = g_data_staging;
-    storage.fragment_message_capacity = g_profile_config.peers * DMP_SAMPLE1_TELEM_BYTES;
+    storage.fragment_message_capacity = admitted->peers * DMP_SAMPLE1_TELEM_BYTES;
     storage.fragment_frame = g_data_frame;
     storage.fragment_frame_capacity = sizeof(g_data_frame);
 
@@ -1217,7 +1219,7 @@ static bool init_dmp_stack(const qual_profile *profile, qual_role role, uint32_t
         hooks.schedule_flush = sample1_schedule_flush;
 
         dmp_sample1_principal principal = {
-            .namespace_id = g_profile_config.namespace_id,
+            .namespace_id = g_endpoint.profile.namespace_id,
             .origin_id = profile->producer
         };
         if (dmp_sample1_endpoint_init(&g_sample_endpoint, &g_endpoint, principal,
@@ -1265,10 +1267,10 @@ static bool setup_peer_handshake(qual_peer_entry *peer)
     dmp_hs_config hs_cfg;
     log_peer_setup_stage("handshake_begin", started_us);
     memset(&hs_cfg, 0, sizeof hs_cfg);
-    hs_cfg.namespace_id = g_profile_config.namespace_id;
+    hs_cfg.namespace_id = g_endpoint.profile.namespace_id;
     hs_cfg.local_id = g_state.local_node_id;
     hs_cfg.peer_id = peer->node_id;
-    memcpy(hs_cfg.profile_hash, g_profile_config.sha256, 32U);
+    memcpy(hs_cfg.profile_hash, g_endpoint.profile.sha256, 32U);
     hs_cfg.mode = 1U; /* NNpsk0 */
     hs_cfg.cipher = profile->cipher;
     hs_cfg.key_hint = 5U;
@@ -1333,11 +1335,11 @@ static bool setup_peer_handshake(qual_peer_entry *peer)
     dmp_stream_config rx_config = {
         .mode = DMP_STREAM_R,
         .max_core_bytes = QUAL_DECODED_CORE_MTU_BYTES,
-        .partial_timeout_ms = (uint64_t)g_profile_config.frame_tx_ms +
-                              (g_profile_config.forward_delay_ms > g_profile_config.return_delay_ms
-                                   ? g_profile_config.forward_delay_ms
-                                   : g_profile_config.return_delay_ms) +
-                              g_profile_config.record_margin_ms
+        .partial_timeout_ms = (uint64_t)g_endpoint.profile.frame_tx_ms +
+                              (g_endpoint.profile.forward_delay_ms > g_endpoint.profile.return_delay_ms
+                                   ? g_endpoint.profile.forward_delay_ms
+                                   : g_endpoint.profile.return_delay_ms) +
+                              g_endpoint.profile.record_margin_ms
     };
     dmp_status rx_status = dmp_stream_init(
         &peer->hs_rx_decoder, rx_config,
@@ -1457,8 +1459,6 @@ static void trigger_handshake(qual_peer_entry *peer)
                session, peer_mac, (int)tx_st);
         return;
     }
-    peer->pending_hs_token = token;
-    peer->pending_hs_submit = true;
     printf("{\"event\":\"handshake_started\",\"session\":\"%s\",\"peer_mac\":\"%s\","
            "\"peer_handle\":%u}\n", session, peer_mac, (unsigned)peer->handle.slot);
 }
@@ -1676,21 +1676,13 @@ static void handle_rx_packet(const qual_wifi_event *event)
                        "\"attempt_index\":%" PRIu32 ",\"status\":%d}\n",
                        session, src_mac, (unsigned)peer->handle.slot,
                        peer->resp_attempt_index, (int)s);
-                if (s == DMP_HS_TX_ACCEPTED) {
-                    peer->pending_hs_token = token;
-                    peer->pending_hs_submit = true;
-                }
             } else if (g_state.role == ROLE_CONTROLLER) {
                 /* Initiator: M2 received -> confirm attempt -> send FINISH */
                 if (dmp_hs_confirm(peer->hs, peer->attempt_index) == DMP_HS_OK) {
                     dmp_tx_token token = {0};
-                    dmp_hs_tx_status s = dmp_hs_tx_submit(peer->hs_tx, peer->attempt_index,
-                                                         DMP_HS_TX_PROTECTED_FRAME,
-                                                         peer->handle, 0U, now, &token);
-                    if (s == DMP_HS_TX_ACCEPTED) {
-                        peer->pending_hs_token = token;
-                        peer->pending_hs_submit = true;
-                    }
+                    (void)dmp_hs_tx_submit(peer->hs_tx, peer->attempt_index,
+                                           DMP_HS_TX_PROTECTED_FRAME,
+                                           peer->handle, 0U, now, &token);
                 }
             }
         }
@@ -1706,7 +1698,7 @@ static void handle_rx_packet(const qual_wifi_event *event)
         incoming.frame_len = stream_result.frame.size;
         incoming.origin_id = peer->node_id;
         incoming.destination_id = g_state.local_node_id;
-        incoming.namespace_id = g_profile_config.namespace_id;
+        incoming.namespace_id = g_endpoint.profile.namespace_id;
         uint32_t attempt_index = g_state.role == ROLE_CONTROLLER
                                      ? peer->attempt_index
                                      : peer->resp_attempt_index;
@@ -1740,8 +1732,6 @@ static void handle_rx_packet(const qual_wifi_event *event)
                        s == DMP_HS_TX_ACCEPTED ? "true" : "false", (int)s,
                        hs_tx_status_name(s));
                 if (s == DMP_HS_TX_ACCEPTED) {
-                    peer->pending_hs_token = token;
-                    peer->pending_hs_submit = true;
                     peer->handshake_tx_ready = true;
                 }
             } else if (g_state.role == ROLE_CONTROLLER) {
@@ -1886,7 +1876,7 @@ static void trigger_service2_transfer(uint32_t peer_idx, size_t bytes)
     }
     format_mac(g_state.peers[peer_idx].mac, peer_mac);
 
-    if (bytes == 0U || bytes > g_profile_config.data[1].max_bytes) {
+    if (bytes == 0U || bytes > g_endpoint.profile.data[1].max_bytes) {
         printf("{\"event\":\"transfer_failed\",\"session\":\"%s\",\"peer_handle\":%u,"
                "\"reason\":\"invalid-bytes\"}\n", session, (unsigned)peer_idx);
         return;
@@ -1902,7 +1892,7 @@ static void trigger_service2_transfer(uint32_t peer_idx, size_t bytes)
                session, (unsigned)peer_idx);
         return;
     }
-    uint32_t chunk_bytes = g_profile_config.chunk_bytes;
+    uint32_t chunk_bytes = g_endpoint.profile.chunk_bytes;
     if (chunk_bytes == 0U) {
         printf("{\"event\":\"transfer_failed\",\"session\":\"%s\",\"peer_handle\":%u,"
                "\"reason\":\"profile-chunk-size-unavailable\"}\n",
@@ -2317,7 +2307,7 @@ static void handle_command(const char *line)
         (void)snprintf(g_state.profile_name, sizeof(g_state.profile_name), "%s", profile->name);
         g_state.stack_initialized = true;
         char hash_hex[65];
-        format_hex(g_profile_config.sha256, 32U, hash_hex);
+        format_hex(g_endpoint.profile.sha256, 32U, hash_hex);
         printf("{\"event\":\"role_set\",\"session\":\"%s\",\"role\":\"%s\",\"profile\":\"%s\","
                "\"profile_hash\":\"%s\",\"node_id\":%" PRIu32 ",\"handshake_scratch_slots\":%" PRIu32 "}\n",
                session, arg1, profile->name, hash_hex, g_state.local_node_id,
@@ -2345,7 +2335,7 @@ static void handle_command(const char *line)
             printf("{\"event\":\"command_rejected\",\"reason\":\"duplicate-peer\"}\n");
             return;
         }
-        if (g_state.peer_count >= g_profile_config.peers) {
+        if (g_state.peer_count >= g_endpoint.profile.peers) {
             printf("{\"event\":\"command_rejected\",\"reason\":\"peer-capacity-exceeded\"}\n");
             return;
         }
@@ -2396,8 +2386,8 @@ static void handle_command(const char *line)
         /* Register in DMP endpoint */
         dmp_identity_context_config ctx;
         memset(&ctx, 0, sizeof ctx);
-        ctx.local.namespace_id = g_profile_config.namespace_id;
-        ctx.peer.namespace_id = g_profile_config.namespace_id;
+        ctx.local.namespace_id = g_endpoint.profile.namespace_id;
+        ctx.peer.namespace_id = g_endpoint.profile.namespace_id;
         ctx.local.origin_id = g_state.local_node_id;
         ctx.peer.origin_id = peer->node_id;
         ctx.security = 1U;
