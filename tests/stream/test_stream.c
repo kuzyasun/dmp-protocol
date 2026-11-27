@@ -505,6 +505,49 @@ static int test_r_malformed_and_late_feed(void)
     return 0;
 }
 
+static int test_r_encoded_boundary_and_batched_resync(void)
+{
+    uint8_t storage[272], input[272], core[251];
+    dmp_stream_decoder decoder;
+    dmp_stream_result event;
+    size_t frame_size, bound, written;
+    const uint8_t sync = 0U;
+
+    memset(core, 0x5A, sizeof core);
+    CHECK(dmp_stream_init(&decoder, (dmp_stream_config){DMP_STREAM_R, sizeof core, 10U},
+                          (dmp_buffer){storage, sizeof storage}, 0U) == DMP_OK);
+    bound = decoder.expected;
+    CHECK(dmp_stream_encode(DMP_STREAM_R, (dmp_bytes){core, sizeof core},
+                            (dmp_buffer){input, sizeof input}, &frame_size) == DMP_OK);
+    CHECK(frame_size == bound + 1U);
+    CHECK(dmp_stream_feed(&decoder, (dmp_bytes){&sync, 1U}, 0U).event == DMP_STREAM_NONE);
+
+    /* The delimiter remains valid in the first position after a full buffer. */
+    memcpy(input + frame_size, R_GOLDEN, sizeof R_GOLDEN);
+    event = dmp_stream_feed(&decoder, (dmp_bytes){input, frame_size + sizeof R_GOLDEN}, 1U);
+    CHECK(event.event == DMP_STREAM_FRAME && event.consumed == frame_size);
+    CHECK(event.frame.size == sizeof core && memcmp(event.frame.data, core, sizeof core) == 0);
+    event = dmp_stream_feed(&decoder, (dmp_bytes){input + event.consumed, sizeof R_GOLDEN}, 1U);
+    CHECK(event.event == DMP_STREAM_FRAME && event.consumed == sizeof R_GOLDEN);
+
+    /* One byte of room remains. Only the first excess byte is consumed. A
+     * later delimiter restores sync and the next record can finish in one call. */
+    memset(input, 1, bound - 1U);
+    event = dmp_stream_feed(&decoder, (dmp_bytes){input, bound - 1U}, 2U);
+    CHECK(event.event == DMP_STREAM_NONE && event.consumed == bound - 1U);
+    memset(input, 1, 3U);
+    input[3] = 0U;
+    memcpy(input + 4U, R_GOLDEN, sizeof R_GOLDEN);
+    written = 4U + sizeof R_GOLDEN;
+    event = dmp_stream_feed(&decoder, (dmp_bytes){input, written}, 12U);
+    CHECK(event.event == DMP_STREAM_DISCARDED && event.status == DMP_MALFORMED);
+    CHECK(event.consumed == 2U);
+    event = dmp_stream_feed(&decoder, (dmp_bytes){input + event.consumed, written - event.consumed}, 12U);
+    CHECK(event.event == DMP_STREAM_FRAME && event.consumed == written - 2U);
+    CHECK(event.frame.size == sizeof CORE && memcmp(event.frame.data, CORE, sizeof CORE) == 0);
+    return 0;
+}
+
 int main(void)
 {
     CHECK(test_crc() == 0);
@@ -519,5 +562,6 @@ int main(void)
     CHECK(test_startup_size_and_reset() == 0);
     CHECK(test_restart_prefix_and_bad_lengths() == 0);
     CHECK(test_r_malformed_and_late_feed() == 0);
+    CHECK(test_r_encoded_boundary_and_batched_resync() == 0);
     return 0;
 }

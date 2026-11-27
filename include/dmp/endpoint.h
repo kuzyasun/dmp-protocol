@@ -199,7 +199,6 @@ typedef struct {
 } dmp_endpoint_storage;
 
 enum {
-    DMP_ENDPOINT_TX_SLOTS = 4,
     DMP_ENDPOINT_GRANT_MAX = 8,
     /* Agreed service actions. A control bit on service 0 does not imply these. */
     DMP_ENDPOINT_PERMIT_REQ = 1u,
@@ -305,7 +304,6 @@ typedef struct dmp_endpoint_peer_state {
 } dmp_endpoint_peer_state;
 
 typedef struct {
-    uint8_t live;
     uint8_t kind;
     uint8_t context_retained;
     bool data_settlement_reported;
@@ -339,7 +337,7 @@ typedef struct {
     dmp_endpoint_peer_state *peers;
     uint32_t active_peer_slot;
     uint32_t peer_count;
-    dmp_endpoint_tx tx[DMP_ENDPOINT_TX_SLOTS];
+    dmp_endpoint_tx tx;
     uint64_t tx_generation;
     uint64_t accepted_tx_generation;
     size_t stream_rx_stride;
@@ -360,6 +358,11 @@ typedef struct {
  * already be open in the caller table. */
 dmp_status dmp_endpoint_init(dmp_endpoint *endpoint, const dmp_endpoint_storage *storage,
                              dmp_time_ms now);
+
+/* Convenience APIs with an explicitly peer-addressed counterpart always
+ * address the initial peer handle (slot 0, generation 1). After a NONE peer
+ * replacement, use the returned handle with the peer-addressed APIs. Bind
+ * queued receive bytes and delayed work to the generation that owns them. */
 
 /* Attach one real handshake attempt. Requires security == 1 and a hashed
  * attempt whose namespace and node ids match the open context. Activation is

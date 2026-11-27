@@ -4097,6 +4097,50 @@ static int test_protected_single_peer_service_and_bounds(void)
         CHECK(dmp_hs_failed_aead(env.responder, 0U) == failed_aead);
         for (i = 0U; i < sizeof wrapped; ++i) CHECK(wrapped[i] == 0xa5U);
     }
+    {
+        const dmp_core_limits profile_limits = {sizeof sealed, UINT32_MAX, UINT32_MAX};
+        const uint32_t failed_before = dmp_hs_failed_aead(env.responder, 0U);
+        const uint8_t tag[16] = {0};
+        uint8_t invalid[64];
+        dmp_frame_spec oversized = {0};
+        dmp_hs_protected incoming = {.frame = invalid};
+        uint64_t remote_epoch;
+
+        oversized.fields.type = DMP_TYPE_DATA;
+        oversized.fields.options = DMP_OPT_SEQ | DMP_OPT_FRAG | DMP_OPT_SECURITY;
+        oversized.fields.seq = spec.fields.seq;
+        oversized.fields.security.cipher = 1U;
+        oversized.fields.security.receive_cid = dmp_hs_rx_cid(env.responder, 0U);
+        oversized.fields.security.pn = dmp_hs_next_pn(env.initiator, index);
+        oversized.trailer = span(tag, sizeof tag);
+        CHECK(dmp_hs_traffic_identity(env.initiator, index, &incoming.namespace_id,
+                                      &incoming.origin_id, &incoming.destination_id,
+                                      &incoming.context_epoch, &remote_epoch));
+
+        /* A profile can admit a larger structural geometry than SEC-1.
+         * Both open paths must reject it before spending any AEAD budget. */
+        for (i = 0U; i < 2U; ++i) {
+            dmp_frame_view parsed, unchanged = {.frame = {NULL, 0U}};
+            size_t opened = 99U;
+
+            if (i == 0U) {
+                oversized.fields.fragment = (dmp_fragment_fields){0U, 1U, 33U};
+            } else {
+                oversized.fields.fragment = (dmp_fragment_fields){1U, 65535U, 65536U};
+            }
+            oversized.payload = span(&small, 1U);
+            CHECK(dmp_core_encode(&oversized, &profile_limits, (dmp_buffer){invalid, sizeof invalid},
+                                  &incoming.frame_len) == DMP_OK);
+            CHECK(dmp_core_parse(span(invalid, incoming.frame_len), &profile_limits, &parsed).status ==
+                  DMP_OK);
+            CHECK(dmp_hs_open_logical_view(env.responder, 0U, &incoming, wrapped, sizeof wrapped,
+                                           &opened, &parsed) == DMP_HS_DROPPED);
+            CHECK(opened == 0U && parsed.payload.data != wrapped);
+            CHECK(dmp_hs_open_logical(env.responder, 0U, &incoming, wrapped, sizeof wrapped,
+                                      &opened, &unchanged) == DMP_HS_DROPPED);
+            CHECK(unchanged.frame.data == NULL && dmp_hs_failed_aead(env.responder, 0U) == failed_before);
+        }
+    }
     /* Authentication still succeeds because the short open did not commit
      * PN. The logical DATA cap uses the worst header, even on a short PN. */
     CHECK(wrap_core(sealed, sealed_n, wrapped, sizeof(wrapped), &wrapped_n));

@@ -56,13 +56,6 @@ static int same_identity(const dmp_mesh_cache_slot *slot, const dmp_message_orig
            slot->seq == seq;
 }
 
-static int same_key(const dmp_mesh_cache_slot *slot, const dmp_message_origin *origin, uint32_t seq,
-                    uint8_t unfragmented, uint32_t fragment_index)
-{
-    return same_identity(slot, origin, seq) && slot->unfragmented == unfragmented &&
-           (unfragmented || slot->fragment_index == fragment_index);
-}
-
 static uint32_t path_delay(const dmp_admitted_profile *profile)
 {
     if (profile->forward_delay_ms > profile->return_delay_ms) {
@@ -192,6 +185,10 @@ dmp_status dmp_mesh_relay_forward(dmp_mesh_relay *relay, const dmp_mesh_forward_
     size_t written = 0U;
     size_t index;
     size_t cache_index = relay == NULL ? 0U : relay->cache_count;
+    size_t unused_index = cache_index;
+    size_t recyclable_index = cache_index;
+    uint8_t unfragmented;
+    int conflict = 0;
     size_t air_index = relay == NULL ? 0U : relay->airtime_count;
     int have_route = 0;
     int fresh = 0;
@@ -260,45 +257,48 @@ dmp_status dmp_mesh_relay_forward(dmp_mesh_relay *relay, const dmp_mesh_forward_
     if (in->tx_complete_at < transmit_at) {
         return DMP_INVALID_ARGUMENT;
     }
+    unfragmented = (uint8_t)((view.fields.options & DMP_OPT_FRAG) == 0U);
     for (index = 0U; index < relay->cache_count; index++) {
-        dmp_mesh_cache_slot *slot = &relay->cache[index];
-        if (!same_identity(slot, &origin, view.fields.seq)) {
-            continue;
+        const dmp_mesh_cache_slot *slot = &relay->cache[index];
+        int recyclable = slot->occupied && in->now >= slot->expires_at &&
+                          in->now >= slot->last_completion;
+        if (!slot->occupied && unused_index == relay->cache_count) {
+            unused_index = index;
         }
-        if (slot->unfragmented != ((view.fields.options & DMP_OPT_FRAG) == 0U)) {
-            return DMP_MALFORMED;
+        if (recyclable && recyclable_index == relay->cache_count) {
+            recyclable_index = index;
+        }
+        if (same_identity(slot, &origin, view.fields.seq)) {
+            if (slot->unfragmented == unfragmented &&
+                (unfragmented || slot->fragment_index == view.fields.fragment.index)) {
+                cache_index = index;
+            } else if (!recyclable && slot->unfragmented != unfragmented) {
+                conflict = 1;
+            }
         }
     }
-    for (index = 0U; index < relay->cache_count; index++) {
-        if (same_key(&relay->cache[index], &origin, view.fields.seq,
-                     (uint8_t)((view.fields.options & DMP_OPT_FRAG) == 0U), view.fields.fragment.index)) {
-            cache_index = index;
-            break;
-        }
-        if (!relay->cache[index].occupied && cache_index == relay->cache_count) {
-            cache_index = index;
-            fresh = 1;
-        }
+    if (cache_index != relay->cache_count && in->now >= relay->cache[cache_index].expires_at) {
+        return DMP_DEADLINE_EXPIRED;
     }
-    if (cache_index == relay->cache_count) {
-        return DMP_QUOTA_EXHAUSTED;
+    if (conflict) {
+        return DMP_MALFORMED;
     }
-    if (relay->cache[cache_index].occupied) {
-        fresh = 0;
+    if (cache_index != relay->cache_count) {
         if (!add_u64(relay->cache[cache_index].last_completion, relay->cooldown_ms, &ready)) {
             return DMP_INVALID_ARGUMENT;
         }
         if (in->now < ready) {
             return DMP_BUSY;
         }
-        if (in->now >= relay->cache[cache_index].expires_at) {
-            return DMP_DEADLINE_EXPIRED;
-        }
         if (relay->cache[cache_index].forwards >= relay->max_forwards_per_key) {
             return DMP_QUOTA_EXHAUSTED;
         }
         expires = relay->cache[cache_index].expires_at;
     } else {
+        cache_index = unused_index != relay->cache_count ? unused_index : recyclable_index;
+        if (cache_index == relay->cache_count) {
+            return DMP_QUOTA_EXHAUSTED;
+        }
         fresh = 1;
         if (!add_u64(in->now, relay->expiry_ms, &expires)) {
             return DMP_INVALID_ARGUMENT;
@@ -342,7 +342,7 @@ dmp_status dmp_mesh_relay_forward(dmp_mesh_relay *relay, const dmp_mesh_forward_
         memset(&relay->cache[cache_index], 0, sizeof relay->cache[cache_index]);
         relay->cache[cache_index].origin = origin;
         relay->cache[cache_index].seq = view.fields.seq;
-        relay->cache[cache_index].unfragmented = (uint8_t)((view.fields.options & DMP_OPT_FRAG) == 0U);
+        relay->cache[cache_index].unfragmented = unfragmented;
         relay->cache[cache_index].fragment_index = view.fields.fragment.index;
         relay->cache[cache_index].admitted_at = in->now;
         relay->cache[cache_index].expires_at = expires;

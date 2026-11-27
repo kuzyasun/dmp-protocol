@@ -136,6 +136,22 @@ class TransparentRelayTests(unittest.TestCase):
                 self.assertFalse(conflicting.forwarded)
                 self.assertEqual(conflicting.reason, "identity-conflict")
 
+    def test_expired_identity_changes_shape_only_after_forward_completion(self):
+        relay = self.relay()
+        first_frame = protected_routed_frame(seq=333, pn=1, fragmented=False)
+        new_shape = protected_routed_frame(seq=333, pn=2, fragmented=True, frag_index=0)
+        first = relay.receive(first_frame, 0)
+        self.assertTrue(first.forwarded)
+        at = relay.expiry_ms
+        refused = relay.receive(new_shape, at)
+        self.assertFalse(refused.forwarded)
+        self.assertEqual(refused.reason, "identity-conflict")
+        self.finish(relay, first, at)
+
+        admitted = relay.receive(new_shape, at)
+        self.finish(relay, admitted, at)
+        self.assertEqual(relay._global_airtime, 2 * relay.frame_tx_ms)
+
     def test_cache_capacity_is_taken_from_the_frozen_relay_reserve(self):
         relay = self.relay()
         for seq in range(relay.cache_slots):
@@ -145,6 +161,36 @@ class TransparentRelayTests(unittest.TestCase):
         full = relay.receive(protected_routed_frame(seq=relay.cache_slots, pn=500), relay.cache_slots)
         self.assertFalse(full.forwarded)
         self.assertEqual(full.reason, "cache-full")
+
+    def test_reclaims_expired_settled_row_only_on_new_admission(self):
+        relay = self.relay()
+        relay.cache_slots = 1
+        first_frame = protected_routed_frame(seq=10)
+        next_frame = protected_routed_frame(seq=11)
+        first = relay.receive(first_frame, 0)
+        at = relay.expiry_ms
+        self.assertEqual(relay.receive(first_frame, at).reason, "expired")
+        self.assertEqual(relay.receive(next_frame, at).reason, "cache-full")
+        self.assertEqual(relay._pending_global, relay.frame_tx_ms)
+        self.finish(relay, first, at)
+
+        original = tuple(relay._entries.items())
+        at += 1
+        self.assertEqual(relay.receive(first_frame, at).reason, "expired")
+        refused = relay.receive(next_frame, at, airtime_ms=relay.per_origin_airtime_ms)
+        self.assertFalse(refused.forwarded)
+        self.assertEqual(refused.reason, "origin-airtime-limit")
+        self.assertEqual(tuple(relay._entries.items()), original)
+        self.assertEqual(relay._global_airtime, relay.frame_tx_ms)
+        self.assertEqual(relay._pending_global, 0)
+
+        for seq in range(11, 15):
+            admitted = relay.receive(protected_routed_frame(seq=seq), at)
+            self.finish(relay, admitted, at)
+            self.assertEqual(len(relay._entries), 1)
+            self.assertEqual(next(iter(relay._entries))[3], seq)
+            at += relay.expiry_ms
+        self.assertEqual(relay._global_airtime, 5 * relay.frame_tx_ms)
 
     def test_per_origin_and_global_airtime_budgets(self):
         relay = self.relay()

@@ -403,18 +403,15 @@ class TransparentRelay:
             return RelayDecision(False, "mtu-exceeded")
         key = parsed.key
         entry = self._entries.get(key)
-        if entry is not None and at_ms >= entry.expires_at_ms and entry.pending_token is None:
-            del self._entries[key]
-            return RelayDecision(False, "expired")
         if entry is not None and at_ms >= entry.expires_at_ms:
             return RelayDecision(False, "expired")
-        self._prune(at_ms)
         base_key = key[:4]
         if any(
             other_key[:4] == base_key
             and other_key[4] != key[4]
             and (other_key[4] is None or key[4] is None)
-            for other_key in self._entries
+            and (at_ms < other.expires_at_ms or other.pending_token is not None)
+            for other_key, other in self._entries.items()
         ):
             return RelayDecision(False, "identity-conflict")
         if entry is not None and parsed.immutable_metadata != entry.immutable_metadata:
@@ -434,16 +431,24 @@ class TransparentRelay:
             return RelayDecision(False, "global-airtime-limit")
         if self._origin_airtime[parsed.origin] + self._pending_airtime[parsed.origin] + cost > self.per_origin_airtime_ms:
             return RelayDecision(False, "origin-airtime-limit")
-        if entry is None:
-            self._prune(at_ms)
-            if len(self._entries) >= self.cache_slots:
+        recyclable = None
+        if entry is None and len(self._entries) >= self.cache_slots:
+            recyclable = next(
+                (old_key for old_key, old in self._entries.items()
+                 if old.pending_token is None and at_ms >= old.expires_at_ms),
+                None,
+            )
+            if recyclable is None:
                 return RelayDecision(False, "cache-full")
-            entry = _Entry(at_ms + self.expiry_ms, parsed.origin, parsed.immutable_metadata)
-            self._entries[key] = entry
         forwarded = bytearray(frame)
         forwarded[parsed.ttl_offset] = ((parsed.ttl - 1) << 4) | (forwarded[parsed.ttl_offset] & 0x0F)
         if parsed.integrity:
             forwarded[-4:] = crc32c(bytes(forwarded[:-4])).to_bytes(4, "little")
+        if entry is None:
+            if recyclable is not None:
+                del self._entries[recyclable]
+            entry = _Entry(expires_at, parsed.origin, parsed.immutable_metadata)
+            self._entries[key] = entry
         token = self._next_token
         self._next_token += 1
         entry.pending_token = token
@@ -478,14 +483,5 @@ class TransparentRelay:
             entry.last_completion_ms = at_ms
             self._origin_airtime[entry.origin] += pending_cost
             self._global_airtime += pending_cost
-            if at_ms >= entry.expires_at_ms:
-                self._entries.pop(key, None)
-        elif at_ms >= entry.expires_at_ms:
+        elif entry.forwards == 0:
             self._entries.pop(key, None)
-        if not transmitted and entry.forwards == 0:
-            self._entries.pop(key, None)
-
-    def _prune(self, now_ms: int) -> None:
-        for key, entry in tuple(self._entries.items()):
-            if entry.pending_token is None and now_ms >= entry.expires_at_ms:
-                del self._entries[key]

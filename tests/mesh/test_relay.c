@@ -999,11 +999,116 @@ static int test_unknown_safe_extension_forwarding(void)
     return failures;
 }
 
+static int test_cache_reuse(void)
+{
+    dmp_config input;
+    dmp_admitted_profile profile;
+    const dmp_mesh_route route = {20U, 40U};
+    dmp_mesh_cache_slot cache, cache_before;
+    dmp_mesh_airtime airtime, airtime_before;
+    dmp_mesh_relay relay = {0};
+    dmp_mesh_forward_in in = {0};
+    dmp_mesh_forward_out out;
+    uint8_t frame[RADIO_MTU], output[RADIO_MTU], sentinel[RADIO_MTU];
+    const uint8_t payload[] = {0x12U, 0x34U, 0x56U, 0x78U};
+    const uint8_t fragment[32] = {0xABU};
+    size_t length = 0U;
+    const dmp_time_ms completion = RADIO_EXPIRY_MS + RADIO_PERIOD_MS;
+
+    fill_profile(&input);
+    CHECK(dmp_config_admit(&input, &profile) == DMP_OK);
+    relay.profile = &profile;
+    relay.self_node = 30U;
+    relay.pn_filter = DMP_MESH_PN_REJECT_GE_2POW24;
+    relay.cooldown_ms = RADIO_COOLDOWN_MS;
+    relay.expiry_ms = RADIO_EXPIRY_MS;
+    relay.max_forwards_per_key = 1U;
+    relay.frame_tx_ms = RADIO_FRAME_TX_MS;
+    relay.per_origin_airtime_ms = RADIO_ORIGIN_AIRTIME_MS;
+    relay.global_airtime_ms = RADIO_GLOBAL_AIRTIME_MS;
+    relay.return_period_ms = RADIO_PERIOD_MS;
+    relay.return_width_ms = RADIO_WIDTH_MS;
+    relay.routes = &route;
+    relay.route_count = 1U;
+    relay.cache = &cache;
+    relay.cache_count = 1U;
+    relay.airtime = &airtime;
+    relay.airtime_count = 1U;
+    CHECK(dmp_mesh_relay_init(&relay) == DMP_OK);
+
+    CHECK(build_frame(frame, sizeof frame, &length, 7U, 2U, 10U, 20U, 1U, 0,
+                      payload, sizeof payload));
+    in.direction = DMP_MESH_FORWARD;
+    in.limits = (dmp_core_limits){RADIO_MTU, RADIO_MESSAGE, 32U};
+    in.frame = (dmp_bytes){frame, length};
+    in.tx_complete_at = completion;
+    CHECK(dmp_mesh_relay_forward(&relay, &in, (dmp_buffer){output, sizeof output}, &out) == DMP_OK);
+
+    memcpy(&cache_before, &cache, sizeof cache);
+    memcpy(&airtime_before, &airtime, sizeof airtime);
+    memset(sentinel, 0xA5, sizeof sentinel);
+    memcpy(output, sentinel, sizeof output);
+    out = (dmp_mesh_forward_out){91U, 92U, 93U};
+    in.now = RADIO_EXPIRY_MS;
+    in.tx_complete_at = completion + RADIO_PERIOD_MS;
+    CHECK(dmp_mesh_relay_forward(&relay, &in, (dmp_buffer){output, sizeof output}, &out) ==
+          DMP_DEADLINE_EXPIRED);
+    CHECK(build_frame(frame, sizeof frame, &length, 7U, 2U, 10U, 20U, 2U, 1,
+                      fragment, sizeof fragment));
+    in.frame.size = length;
+    CHECK(dmp_mesh_relay_forward(&relay, &in, (dmp_buffer){output, sizeof output}, &out) ==
+          DMP_MALFORMED); /* Outstanding TX still fences a conflicting shape. */
+    CHECK(build_frame(frame, sizeof frame, &length, 8U, 2U, 10U, 20U, 2U, 0,
+                      payload, sizeof payload));
+    in.frame.size = length;
+    CHECK(dmp_mesh_relay_forward(&relay, &in, (dmp_buffer){output, sizeof output}, &out) ==
+          DMP_QUOTA_EXHAUSTED); /* The expired row still owns a forward. */
+
+    in.now = completion;
+    CHECK(dmp_mesh_relay_forward(&relay, &in, (dmp_buffer){output, 1U}, &out) ==
+          DMP_LIMIT_EXHAUSTED);
+    CHECK(memcmp(&cache, &cache_before, sizeof cache) == 0 &&
+          memcmp(&airtime, &airtime_before, sizeof airtime) == 0 &&
+          relay.global_used_ms == RADIO_FRAME_TX_MS &&
+          memcmp(output, sentinel, sizeof output) == 0 &&
+          out.next_hop == 91U && out.transmit_at == 92U && out.written == 93U);
+    CHECK(build_frame(frame, sizeof frame, &length, 7U, 2U, 10U, 20U, 2U, 1,
+                      fragment, sizeof fragment));
+    in.frame.size = length;
+    CHECK(dmp_mesh_relay_forward(&relay, &in, (dmp_buffer){output, sizeof output}, &out) == DMP_OK);
+    CHECK(cache.seq == 7U && cache.unfragmented == 0U && cache.fragment_index == 0U &&
+          cache.forwards == 1U && cache.admitted_at == in.now &&
+          cache.expires_at == in.now + RADIO_EXPIRY_MS);
+    CHECK(airtime.used_ms == 2U * RADIO_FRAME_TX_MS &&
+          relay.global_used_ms == 2U * RADIO_FRAME_TX_MS);
+
+    in.now = in.tx_complete_at + RADIO_COOLDOWN_MS;
+    in.tx_complete_at = in.now + RADIO_PERIOD_MS;
+    CHECK(dmp_mesh_relay_forward(&relay, &in, (dmp_buffer){output, sizeof output}, &out) ==
+          DMP_QUOTA_EXHAUSTED); /* A live key keeps its forward count. */
+    for (uint32_t seq = 8U; seq < 13U; ++seq) {
+        CHECK(build_frame(frame, sizeof frame, &length, seq, 2U, 10U, 20U, seq, 0,
+                          payload, sizeof payload));
+        in.frame.size = length;
+        in.now = cache.expires_at;
+        in.tx_complete_at = in.now + RADIO_PERIOD_MS;
+        CHECK(dmp_mesh_relay_forward(&relay, &in, (dmp_buffer){output, sizeof output}, &out) == DMP_OK);
+        CHECK(cache.seq == seq && cache.forwards == 1U);
+    }
+    CHECK(airtime.used_ms == 7U * RADIO_FRAME_TX_MS &&
+          relay.global_used_ms == 7U * RADIO_FRAME_TX_MS);
+    return 0;
+}
+
 int main(void)
 {
     int result = run();
     if (result != 0) {
         fprintf(stderr, "relay failures %d\n", result);
+        return 1;
+    }
+    result = test_cache_reuse();
+    if (result != 0) {
         return 1;
     }
     result = test_unknown_safe_extension_forwarding();

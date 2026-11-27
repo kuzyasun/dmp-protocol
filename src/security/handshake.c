@@ -59,11 +59,17 @@ typedef union dmp_hs_storage_alignment {
 
 struct admission_entry {
     uint64_t generation;
-    uint64_t resource_generation;
-    uint64_t epoch;
-    uint32_t namespace_id;
-    uint32_t origin_id;
-    uint32_t cid;
+    /* A root owns the CID or epoch key. A retained row names its root
+     * by slot and generation. A root's resource_slot is its own index. */
+    union {
+        struct {
+            uint64_t epoch;
+            uint32_t namespace_id;
+            uint32_t origin_id;
+        } key;
+        uint64_t resource_generation;
+        uint32_t cid;
+    } value;
     uint32_t references;
     uint32_t resource_slot;
     uint8_t kind;
@@ -98,26 +104,26 @@ static const struct admission_entry *admission_entries_const(
 }
 
 struct hs_attempt {
-    int used;
-    int terminal;
-    int awaiting;
-    int initiator;
-    int handshake_open;
-    int send_open;
-    int recv_open;
-    int scratch_held;
-    int pending_held;
-    int key_i_held;
-    int key_r_held;
+    bool used;
+    bool terminal;
+    bool awaiting;
+    bool initiator;
+    bool handshake_open;
+    bool send_open;
+    bool recv_open;
+    bool scratch_held;
+    bool pending_held;
+    bool key_i_held;
+    bool key_r_held;
     dmp_hs_admission_token pending_token;
     dmp_hs_admission_token scratch_token;
     dmp_hs_admission_token cid_token;
     dmp_hs_admission_token key_i_token;
     dmp_hs_admission_token key_r_token;
-    int candidate;
-    int enrolled;
-    int remote_public_valid;
-    int hash_valid;
+    bool candidate;
+    bool enrolled;
+    bool remote_public_valid;
+    bool hash_valid;
     uint64_t generation;
     uint64_t deadline_ms;
     uint64_t boot_epoch;
@@ -145,11 +151,10 @@ struct hs_attempt {
     uint8_t psk[32];
     uint8_t remote_public[32];
     uint8_t handshake_hash[32];
+    /* The awaiting inbound flight owns an unseen slot until accept. */
     uint8_t seen[3][DMP_HS_PAYLOAD_MAX];
     uint16_t seen_len[3];
     uint8_t seen_ok[3];
-    uint8_t pending[DMP_HS_PAYLOAD_MAX];
-    uint16_t pending_len;
     uint8_t cached[DMP_HS_PAYLOAD_MAX];
     uint16_t cached_len;
     uint8_t cached_flight;
@@ -158,9 +163,9 @@ struct hs_attempt {
     uint8_t cached_tx_permit_open;
     uint8_t cached_tx_retransmit;
     uint8_t cached_tx_refunded;
-    int active;
-    int waiting_ready;
-    int ready_sent;
+    bool active;
+    bool waiting_ready;
+    bool ready_sent;
     uint64_t split_ms;
     uint64_t confirm_deadline;
     uint64_t next_pn;
@@ -335,7 +340,6 @@ static int admission_reserve(dmp_hs_admission *admission, admission_kind kind,
             return 0;
         }
         entry->resource_slot = index;
-        entry->resource_generation = entry->generation;
         if (used != NULL) (*used)++;
         token->slot = index;
         token->generation = entry->generation;
@@ -354,12 +358,12 @@ static int admission_reserve_cid(dmp_hs_admission *admission, uint32_t cid,
         const struct admission_entry *entry = &admission_entries_const(admission)[index];
         if (entry->used && entry->resource_slot == index && entry->kind == ADMISSION_CID) {
             count++;
-            if (entry->cid == cid) return 0;
+            if (entry->value.cid == cid) return 0;
         }
     }
     if (count >= DMP_HS_ADMISSION_CID_MAX) return 0;
     if (!admission_reserve(admission, ADMISSION_CID, token)) return 0;
-    admission_entries(admission)[token->slot].cid = cid;
+    admission_entries(admission)[token->slot].value.cid = cid;
     return 1;
 }
 
@@ -374,14 +378,16 @@ static int admission_reserve_key(dmp_hs_admission *admission, uint32_t namespace
         const struct admission_entry *entry = &admission_entries_const(admission)[index];
         if (entry->used && entry->resource_slot == index && entry->kind == ADMISSION_KEY) {
             count++;
-            if (entry->namespace_id == namespace_id && entry->origin_id == origin_id && entry->epoch == epoch) return 0;
+            if (entry->value.key.namespace_id == namespace_id &&
+                entry->value.key.origin_id == origin_id &&
+                entry->value.key.epoch == epoch) return 0;
         }
     }
     if (count >= DMP_HS_ADMISSION_KEY_MAX) return 0;
     if (!admission_reserve(admission, ADMISSION_KEY, token)) return 0;
-    admission_entries(admission)[token->slot].namespace_id = namespace_id;
-    admission_entries(admission)[token->slot].origin_id = origin_id;
-    admission_entries(admission)[token->slot].epoch = epoch;
+    admission_entries(admission)[token->slot].value.key.namespace_id = namespace_id;
+    admission_entries(admission)[token->slot].value.key.origin_id = origin_id;
+    admission_entries(admission)[token->slot].value.key.epoch = epoch;
     return 1;
 }
 
@@ -394,7 +400,8 @@ static int admission_release_one(dmp_hs_admission *admission, dmp_hs_admission_t
     resource_slot = token_entry->resource_slot;
     if (resource_slot >= admission->entry_capacity) return 0;
     resource = &admission_entries(admission)[resource_slot];
-    if (!resource->used || resource->generation != token_entry->resource_generation || resource->references == 0U) return 0;
+    if (!resource->used || (resource_slot != token.slot &&
+        resource->generation != token_entry->value.resource_generation) || resource->references == 0U) return 0;
     token_entry->token_live = 0;
     if (resource_slot != token.slot) memset(token_entry, 0, sizeof(*token_entry));
     resource->references--;
@@ -420,7 +427,8 @@ dmp_hs_status dmp_hs_admission_retain(dmp_hs_admission *admission,
     resource_slot = entry->resource_slot;
     if (resource_slot >= admission->entry_capacity) return DMP_HS_STALE;
     resource = &admission_entries(admission)[resource_slot];
-    if (!resource->used || resource->generation != entry->resource_generation || resource->references == UINT32_MAX)
+    if (!resource->used || (resource_slot != token.slot &&
+        resource->generation != entry->value.resource_generation) || resource->references == UINT32_MAX)
         return DMP_HS_STALE;
     for (index = 0U; index < admission->entry_capacity; ++index) {
         struct admission_entry *copy = &admission_entries(admission)[index];
@@ -430,7 +438,7 @@ dmp_hs_status dmp_hs_admission_retain(dmp_hs_admission *admission,
         copy->token_live = 1;
         copy->kind = resource->kind;
         copy->resource_slot = resource_slot;
-        copy->resource_generation = resource->generation;
+        copy->value.resource_generation = resource->generation;
         if (!admission_next_generation(admission, &copy->generation)) {
             memset(copy, 0, sizeof(*copy));
             return DMP_HS_REFUSED;
@@ -613,7 +621,7 @@ static int reserve_pending(dmp_hs *hs, struct hs_attempt *attempt)
 {
     if (pending_count(hs) >= hs->config.budget.max_pending ||
         !admission_reserve(hs->admission, ADMISSION_PENDING, &attempt->pending_token)) return 0;
-    attempt->pending_held = 1;
+    attempt->pending_held = true;
     return 1;
 }
 
@@ -678,7 +686,7 @@ static int release_scratch(dmp_hs *hs, struct hs_attempt *attempt)
         if (hs->scratch_held > 0U) {
             hs->scratch_held--;
         }
-        attempt->scratch_held = 0;
+        attempt->scratch_held = false;
         if (!admission_release_one(hs->admission, attempt->scratch_token)) {
             admission_fail_closed(hs);
             return 0;
@@ -697,7 +705,7 @@ static int reserve_scratch(dmp_hs *hs, struct hs_attempt *attempt)
         return 0;
     }
     hs->scratch_held++;
-    attempt->scratch_held = 1;
+    attempt->scratch_held = true;
     return 1;
 }
 
@@ -705,21 +713,25 @@ static void close_crypto(dmp_hs *hs, struct hs_attempt *attempt)
 {
     if (attempt->handshake_open) {
         (void)dmp_provider_handshake_close(hs->provider, &attempt->handshake);
-        attempt->handshake_open = 0;
+        attempt->handshake_open = false;
     }
     if (attempt->send_open) {
         (void)dmp_provider_cipher_close(hs->provider, &attempt->send_cipher);
-        attempt->send_open = 0;
+        attempt->send_open = false;
     }
     if (attempt->recv_open) {
         (void)dmp_provider_cipher_close(hs->provider, &attempt->recv_cipher);
-        attempt->recv_open = 0;
+        attempt->recv_open = false;
     }
     wipe(attempt->ephemeral, sizeof(attempt->ephemeral));
     wipe(attempt->psk, sizeof(attempt->psk));
     wipe(attempt->prologue, sizeof(attempt->prologue));
-    wipe(attempt->pending, sizeof(attempt->pending));
-    attempt->pending_len = 0U;
+    if (attempt->awaiting) {
+        uint8_t slot = (uint8_t)(attempt->read_flight - 1U);
+        wipe(attempt->seen[slot], sizeof attempt->seen[slot]);
+        attempt->seen_len[slot] = 0U;
+        attempt->awaiting = false;
+    }
 }
 
 /* S3.1 allows any jitter. This build uses zero until a deployment defines a distribution. */
@@ -744,11 +756,11 @@ static void release_attempt_keys(dmp_hs *hs, struct hs_attempt *attempt)
 {
     if (attempt->key_i_held) {
         release_admission_checked(hs, attempt->key_i_token);
-        attempt->key_i_held = 0;
+        attempt->key_i_held = false;
     }
     if (attempt->key_r_held) {
         release_admission_checked(hs, attempt->key_r_token);
-        attempt->key_r_held = 0;
+        attempt->key_r_held = false;
     }
 }
 
@@ -757,13 +769,12 @@ static void abort_attempt(dmp_hs *hs, struct hs_attempt *attempt, dmp_hs_view vi
     if (!attempt->used || attempt->terminal) {
         return;
     }
-    attempt->terminal = 1;
-    attempt->awaiting = 0;
-    attempt->candidate = 0;
-    attempt->enrolled = 0;
-    attempt->active = 0;
-    attempt->waiting_ready = 0;
-    attempt->ready_sent = 0;
+    attempt->terminal = true;
+    attempt->candidate = false;
+    attempt->enrolled = false;
+    attempt->active = false;
+    attempt->waiting_ready = false;
+    attempt->ready_sent = false;
     attempt->protected_len = 0U;
 #if DMP_ENABLE_TEST_APIS
     attempt->accepted_len = 0U;
@@ -786,7 +797,7 @@ static void abort_attempt(dmp_hs *hs, struct hs_attempt *attempt, dmp_hs_view vi
     close_crypto(hs, attempt);
     release_scratch(hs, attempt);
     if (attempt->pending_held) {
-        attempt->pending_held = 0;
+        attempt->pending_held = false;
         release_admission_checked(hs, attempt->pending_token);
     }
     if (attempt->cid_token.generation != 0U) {
@@ -796,8 +807,8 @@ static void abort_attempt(dmp_hs *hs, struct hs_attempt *attempt, dmp_hs_view vi
     release_attempt_keys(hs, attempt);
     wipe(attempt->remote_public, sizeof(attempt->remote_public));
     wipe(attempt->handshake_hash, sizeof(attempt->handshake_hash));
-    attempt->remote_public_valid = 0;
-    attempt->hash_valid = 0;
+    attempt->remote_public_valid = false;
+    attempt->hash_valid = false;
     if (attempt->initiator) {
         schedule_restart(hs);
     }
@@ -834,7 +845,7 @@ static struct hs_attempt *alloc_attempt(dmp_hs *hs)
         if (!attempt->used || attempt->terminal) {
             close_crypto(hs, attempt);
             memset(attempt, 0, sizeof(*attempt));
-            attempt->used = 1;
+            attempt->used = true;
             attempt->generation = ++hs->generation_clock;
             return attempt;
         }
@@ -914,23 +925,18 @@ static int open_handshake(dmp_hs *hs, struct hs_attempt *attempt)
         DMP_HS_QUAL_DIAGNOSTIC(hs, "provider-open", status);
         return 0;
     }
-    attempt->handshake_open = 1;
+    attempt->handshake_open = true;
     return 1;
 }
 
-static int remember_seen(struct hs_attempt *attempt, uint8_t flight, const uint8_t *bytes,
-                         size_t length)
+static void store_flight(struct hs_attempt *attempt, uint8_t slot,
+                         const uint8_t *bytes, size_t length)
 {
-    if (flight < 1U || flight > 3U || length > DMP_HS_PAYLOAD_MAX) {
-        return 0;
-    }
-    memcpy(attempt->seen[flight - 1U], bytes, length);
+    memcpy(attempt->seen[slot], bytes, length);
     if (length < DMP_HS_PAYLOAD_MAX) {
-        memset(attempt->seen[flight - 1U] + length, 0, DMP_HS_PAYLOAD_MAX - length);
+        memset(attempt->seen[slot] + length, 0, DMP_HS_PAYLOAD_MAX - length);
     }
-    attempt->seen_len[flight - 1U] = (uint16_t)length;
-    attempt->seen_ok[flight - 1U] = 1U;
-    return 1;
+    attempt->seen_len[slot] = (uint16_t)length;
 }
 
 static void reset_cached_flight_tx(struct hs_attempt *attempt, int retransmit)
@@ -1024,7 +1030,8 @@ static int write_flight(dmp_hs *hs, struct hs_attempt *attempt, uint8_t flight)
     attempt->noise_writes++;
     add_traffic(hs, total);
     if (flight == 1U) {
-        (void)remember_seen(attempt, 1U, attempt->cached, total);
+        store_flight(attempt, 0U, attempt->cached, total);
+        attempt->seen_ok[0] = 1U;
     }
     return 1;
 }
@@ -1057,7 +1064,7 @@ static dmp_hs_status finish_candidate(dmp_hs *hs, struct hs_attempt *attempt)
         return DMP_HS_ABORTED;
     }
     memcpy(attempt->handshake_hash, hash, 32U);
-    attempt->hash_valid = 1;
+    attempt->hash_valid = true;
     wipe(hash, sizeof(hash));
     if (epoch_collision(hs, attempt->initiator_id, attempt->epoch_i) ||
         epoch_collision(hs, attempt->responder_id, attempt->epoch_r) ||
@@ -1066,32 +1073,32 @@ static dmp_hs_status finish_candidate(dmp_hs *hs, struct hs_attempt *attempt)
         abort_attempt(hs, attempt, DMP_HS_VIEW_REJECTED);
         return DMP_HS_ABORTED;
     }
-    attempt->key_i_held = 1;
+    attempt->key_i_held = true;
     if (!admission_reserve_key(hs->admission, attempt->namespace_id, attempt->responder_id,
                                attempt->epoch_r, &attempt->key_r_token)) {
         abort_attempt(hs, attempt, DMP_HS_VIEW_REJECTED);
         return DMP_HS_ABORTED;
     }
-    attempt->key_r_held = 1;
+    attempt->key_r_held = true;
     status = dmp_provider_handshake_split(hs->provider, &attempt->handshake, &attempt->send_cipher,
                                           &attempt->recv_cipher);
     if (status != DMP_PROVIDER_OK) {
         abort_attempt(hs, attempt, DMP_HS_VIEW_REJECTED);
         return DMP_HS_ABORTED;
     }
-    attempt->send_open = 1;
-    attempt->recv_open = 1;
+    attempt->send_open = true;
+    attempt->recv_open = true;
     attempt->split_ms = now_ms(hs);
     attempt->next_pn = 0U;
     attempt->next_seq = 0U;
     dmp_replay_window_init(&attempt->replay, hs->replay_width);
     (void)dmp_provider_handshake_close(hs->provider, &attempt->handshake);
-    attempt->handshake_open = 0;
+    attempt->handshake_open = false;
     wipe(attempt->ephemeral, sizeof(attempt->ephemeral));
     wipe(attempt->psk, sizeof(attempt->psk));
     wipe(attempt->prologue, sizeof(attempt->prologue));
     attempt->expect_flight = 0U;
-    attempt->candidate = 1;
+    attempt->candidate = true;
     if (attempt->mode == 2U && !hs->config.has_pin && hs->config.pairing_allowed) {
         attempt->view = DMP_HS_VIEW_AWAITING_VERIFICATION;
     } else {
@@ -1138,7 +1145,7 @@ static int peer_key_ok(dmp_hs *hs, struct hs_attempt *attempt)
         return 0;
     }
     memcpy(attempt->remote_public, remote, 32U);
-    attempt->remote_public_valid = 1;
+    attempt->remote_public_valid = true;
     wipe(remote, sizeof(remote));
     if (hs->config.has_pin) {
         return memcmp(attempt->remote_public, hs->config.pinned_remote, 32U) == 0;
@@ -1200,7 +1207,7 @@ static int fill_entropy(dmp_hs *hs, uint8_t *bytes, size_t size)
     return 1;
 }
 
-static void copy_identity(dmp_hs *hs, struct hs_attempt *attempt, int initiator)
+static void copy_identity(dmp_hs *hs, struct hs_attempt *attempt, bool initiator)
 {
     attempt->initiator = initiator;
     attempt->mode = hs->config.mode;
@@ -1245,14 +1252,16 @@ static dmp_hs_status fail_read(dmp_hs *hs, struct hs_attempt *attempt)
 static dmp_hs_status hold_for_accept(struct hs_attempt *attempt, const dmp_hs_ingress *ingress,
                                      uint8_t flight, dmp_hs_completion *completion, dmp_hs *hs)
 {
-    if (completion == NULL || ingress->payload_len > DMP_HS_PAYLOAD_MAX) {
+    uint8_t slot = (uint8_t)(flight - 1U);
+    if (completion == NULL || ingress->payload_len > DMP_HS_PAYLOAD_MAX ||
+        slot >= 3U || attempt->seen_ok[slot]) {
         return fail_read(hs, attempt);
     }
-    memcpy(attempt->pending, ingress->payload, ingress->payload_len);
-    attempt->pending_len = (uint16_t)ingress->payload_len;
+    store_flight(attempt, slot, ingress->payload, ingress->payload_len);
     attempt->read_flight = flight;
-    attempt->awaiting = 1;
+    attempt->awaiting = true;
     completion->attempt_index = attempt_index(hs, attempt);
+    completion->flight = flight;
     completion->generation = attempt->generation;
     return DMP_HS_AWAITING;
 }
@@ -1390,7 +1399,7 @@ static dmp_hs_status admit_flight1(dmp_hs *hs, const dmp_hs_ingress *ingress, dm
         abort_attempt(hs, attempt, DMP_HS_VIEW_REJECTED);
         return DMP_HS_REFUSED;
     }
-    copy_identity(hs, attempt, 0);
+    copy_identity(hs, attempt, false);
     memcpy(attempt->attempt_id, ingress->payload + 4U, 16U);
     memcpy(attempt->prefix, ingress->payload, DMP_HS_PREFIX_LEN);
     attempt->boot_epoch = epoch;
@@ -1696,7 +1705,7 @@ dmp_hs_status dmp_hs_schedule(dmp_hs *hs, uint32_t *attempt_index_out)
         abort_attempt(hs, attempt, DMP_HS_VIEW_REJECTED);
         return DMP_HS_REFUSED;
     }
-    copy_identity(hs, attempt, 1);
+    copy_identity(hs, attempt, true);
     if (!fill_entropy(hs, attempt->attempt_id, 16U)) {
         DMP_HS_QUAL_DIAGNOSTIC(hs, "attempt-id-entropy", DMP_HS_ABORTED);
         abort_attempt(hs, attempt, DMP_HS_VIEW_REJECTED);
@@ -1803,17 +1812,16 @@ dmp_hs_status dmp_hs_accept(dmp_hs *hs, const dmp_hs_completion *completion)
         return DMP_HS_INVALID;
     }
     attempt = &hs->attempts[completion->attempt_index];
-    if (!attempt->used || !attempt->awaiting || attempt->generation != completion->generation) {
+    if (!attempt->used || !attempt->awaiting || attempt->generation != completion->generation ||
+        attempt->read_flight != completion->flight) {
         return DMP_HS_STALE;
     }
     if (now_ms(hs) >= attempt->deadline_ms) {
         abort_attempt(hs, attempt, DMP_HS_VIEW_EXPIRED);
         return DMP_HS_EXPIRED;
     }
-    if (!remember_seen(attempt, attempt->read_flight, attempt->pending, attempt->pending_len)) {
-        return fail_read(hs, attempt);
-    }
-    attempt->awaiting = 0;
+    attempt->seen_ok[attempt->read_flight - 1U] = 1U;
+    attempt->awaiting = false;
     if (!attempt->initiator && attempt->read_flight == 1U) {
         if (!write_flight(hs, attempt, 2U)) {
             return fail_read(hs, attempt);
@@ -1895,17 +1903,16 @@ static uint64_t add_ms(uint64_t now, uint32_t delta)
 /* Ends traffic keys and replay state. A pin committed before this call stays committed. */
 static void end_traffic(dmp_hs *hs, struct hs_attempt *attempt)
 {
-    int enrolled = attempt->enrolled;
+    bool enrolled = attempt->enrolled;
 
     if (!attempt->used || attempt->terminal) {
         return;
     }
-    attempt->terminal = 1;
-    attempt->awaiting = 0;
-    attempt->candidate = 0;
-    attempt->active = 0;
-    attempt->waiting_ready = 0;
-    attempt->ready_sent = 0;
+    attempt->terminal = true;
+    attempt->candidate = false;
+    attempt->active = false;
+    attempt->waiting_ready = false;
+    attempt->ready_sent = false;
     attempt->expect_flight = 0U;
     attempt->cached_len = 0U;
     attempt->cached_flight = 0U;
@@ -1919,7 +1926,7 @@ static void end_traffic(dmp_hs *hs, struct hs_attempt *attempt)
     close_crypto(hs, attempt);
     release_scratch(hs, attempt);
     if (attempt->pending_held) {
-        attempt->pending_held = 0;
+        attempt->pending_held = false;
         release_admission_checked(hs, attempt->pending_token);
     }
     dmp_replay_window_clear(&attempt->replay);
@@ -1928,10 +1935,10 @@ static void end_traffic(dmp_hs *hs, struct hs_attempt *attempt)
     wipe(attempt->accepted, sizeof(attempt->accepted));
 #endif
     wipe(attempt->handshake_hash, sizeof(attempt->handshake_hash));
-    attempt->hash_valid = 0;
+    attempt->hash_valid = false;
     if (!enrolled) {
         wipe(attempt->remote_public, sizeof(attempt->remote_public));
-        attempt->remote_public_valid = 0;
+        attempt->remote_public_valid = false;
     }
     release_attempt_keys(hs, attempt);
     if (attempt->cid_token.generation != 0U) {
@@ -1969,15 +1976,15 @@ static int traffic_authorized(const dmp_hs *hs, const struct hs_attempt *attempt
 static int become_active(dmp_hs *hs, struct hs_attempt *attempt)
 {
     if (attempt->pending_held) {
-        attempt->pending_held = 0;
+        attempt->pending_held = false;
         if (!admission_release_one(hs->admission, attempt->pending_token)) {
             admission_fail_closed(hs);
             return 0;
         }
     }
-    attempt->active = 1;
-    attempt->waiting_ready = 0;
-    attempt->candidate = 0;
+    attempt->active = true;
+    attempt->waiting_ready = false;
+    attempt->candidate = false;
     attempt->view = DMP_HS_VIEW_ACTIVE;
     return 1;
 }
@@ -2477,7 +2484,7 @@ dmp_hs_status dmp_hs_approve(dmp_hs *hs, uint32_t index, const dmp_hs_approval *
         return DMP_HS_ABORTED;
     }
     wipe(&record, sizeof(record));
-    attempt->enrolled = 1;
+    attempt->enrolled = true;
     attempt->view = DMP_HS_VIEW_ENROLLED;
     return DMP_HS_COMMITTED;
 }
@@ -2537,7 +2544,7 @@ dmp_hs_status dmp_hs_confirm(dmp_hs *hs, uint32_t index)
     if (!seal_record(hs, attempt, DMP_TYPE_HELLO, 0U, &opcode, 1U)) {
         return DMP_HS_REFUSED;
     }
-    attempt->waiting_ready = 1;
+    attempt->waiting_ready = true;
     attempt->confirm_sends = 1U;
     attempt->confirm_deadline = add_ms(now, hs->config.budget.confirmation_timeout_ms);
     if (attempt->next_seq == 0U) {
@@ -2606,7 +2613,7 @@ dmp_hs_status dmp_hs_offer_protected(dmp_hs *hs, const dmp_hs_protected *incomin
             wipe(body, sizeof(body));
             return DMP_HS_REFUSED;
         }
-        attempt->ready_sent = 1;
+        attempt->ready_sent = true;
         if (attempt->next_seq == 0U) {
             attempt->next_seq = 1U;
         }
@@ -2733,14 +2740,31 @@ dmp_hs_status dmp_hs_seal_logical(dmp_hs *hs, uint32_t index, const dmp_frame_sp
     return DMP_HS_OK;
 }
 
-dmp_hs_status dmp_hs_open_logical(dmp_hs *hs, uint32_t index, const dmp_hs_protected *incoming,
+static const dmp_core_limits logical_open_limits = {512U, 65535U, 32U};
+
+static bool logical_view_fits(const dmp_frame_view *view, const dmp_hs_protected *incoming)
+{
+    if (view->frame.data != incoming->frame || view->frame.size != incoming->frame_len ||
+        view->frame.size > logical_open_limits.max_frame_bytes ||
+        view->payload.size > logical_open_limits.max_message_bytes) {
+        return false;
+    }
+    if ((view->fields.options & DMP_OPT_FRAG) != 0U) {
+        const dmp_fragment_fields *fragment = &view->fields.fragment;
+        /* Core has checked geometry. chunk_size < total_size bounds the product. */
+        if (fragment->total_size > logical_open_limits.max_message_bytes ||
+            fragment->total_size > fragment->chunk_size * logical_open_limits.max_fragments) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static dmp_hs_status open_logical(dmp_hs *hs, uint32_t index, const dmp_hs_protected *incoming,
                                   uint8_t *plain, size_t plain_cap, size_t *plain_len,
-                                  dmp_frame_view *view_out)
+                                  dmp_frame_view *view, bool parsed)
 {
     struct hs_attempt *attempt;
-    dmp_frame_view view;
-    dmp_parse_result parsed;
-    dmp_core_limits limits;
     uint8_t body[DMP_HS_APP_PLAIN_MAX + 16U];
     size_t opened = 0U;
 
@@ -2748,41 +2772,44 @@ dmp_hs_status dmp_hs_open_logical(dmp_hs *hs, uint32_t index, const dmp_hs_prote
         *plain_len = 0U;
     }
     if (!live(hs) || incoming == NULL || incoming->frame == NULL || incoming->frame_len == 0U ||
-        plain == NULL || plain_len == NULL || view_out == NULL || index >= DMP_HS_ATTEMPT_MAX) {
+        plain == NULL || plain_len == NULL || view == NULL || index >= DMP_HS_ATTEMPT_MAX) {
         return DMP_HS_INVALID;
     }
     attempt = &hs->attempts[index];
     if (!attempt->used) {
         return DMP_HS_INVALID;
     }
-    limits.max_frame_bytes = 512U;
-    limits.max_message_bytes = 65535U;
-    limits.max_fragments = 32U;
-    memset(&view, 0, sizeof(view));
-    parsed = dmp_core_parse((dmp_bytes){incoming->frame, incoming->frame_len}, &limits, &view);
-    if (parsed.status != DMP_OK || (view.fields.options & DMP_OPT_SECURITY) == 0U) {
+    if (parsed) {
+        if (!logical_view_fits(view, incoming)) {
+            return DMP_HS_DROPPED;
+        }
+    } else if (dmp_core_parse((dmp_bytes){incoming->frame, incoming->frame_len},
+                              &logical_open_limits, view).status != DMP_OK) {
         return DMP_HS_DROPPED;
     }
-    if (attempt->terminal || !attempt->recv_open || attempt->local_rx_cid != view.fields.security.receive_cid ||
+    if ((view->fields.options & DMP_OPT_SECURITY) == 0U) {
+        return DMP_HS_DROPPED;
+    }
+    if (attempt->terminal || !attempt->recv_open || attempt->local_rx_cid != view->fields.security.receive_cid ||
         !context_matches(hs, attempt, incoming)) {
         return DMP_HS_DROPPED;
     }
-    if (view.fields.security.cipher == 2U) {
+    if (view->fields.security.cipher == 2U) {
         return DMP_HS_UNSUPPORTED;
     }
-    if (view.fields.security.cipher != attempt->cipher || view.trailer.size != 16U) {
+    if (view->fields.security.cipher != attempt->cipher || view->trailer.size != 16U) {
         return DMP_HS_DROPPED;
     }
     if ((!attempt->active && !dmp_hs_awaiting_ready(hs, index)) ||
-        view.fields.type == DMP_TYPE_HELLO) {
+        view->fields.type == DMP_TYPE_HELLO) {
         return attempt->active ? DMP_HS_DROPPED : DMP_HS_NOT_ACTIVE;
     }
-    if (lifetime_over(hs, attempt) || attempt->recv_plain > DMP_HS_PLAIN_LIMIT - view.payload.size) {
+    if (lifetime_over(hs, attempt) || attempt->recv_plain > DMP_HS_PLAIN_LIMIT - view->payload.size) {
         end_traffic(hs, attempt);
         return DMP_HS_EXPIRED;
     }
-    if (view.fields.security.pn >= DMP_HS_PN_LIMIT ||
-        !dmp_replay_window_admit(&attempt->replay, view.fields.security.pn)) {
+    if (view->fields.security.pn >= DMP_HS_PN_LIMIT ||
+        !dmp_replay_window_admit(&attempt->replay, view->fields.security.pn)) {
         return DMP_HS_DROPPED;
     }
     if (!traffic_authorized(hs, attempt)) {
@@ -2792,19 +2819,38 @@ dmp_hs_status dmp_hs_open_logical(dmp_hs *hs, uint32_t index, const dmp_hs_prote
         end_traffic(hs, attempt);
         return DMP_HS_DROPPED;
     }
-    if (view.payload.size > DMP_HS_APP_PLAIN_MAX || view.payload.size > plain_cap ||
-        !open_record_body(hs, attempt, &view, (dmp_buffer){body, sizeof(body)}, &opened)) {
+    if (view->payload.size > DMP_HS_APP_PLAIN_MAX || view->payload.size > plain_cap ||
+        !open_record_body(hs, attempt, view, (dmp_buffer){body, sizeof(body)}, &opened)) {
         return DMP_HS_DROPPED;
     }
     if (opened != 0U) {
         memcpy(plain, body, opened);
     }
     wipe(body, sizeof(body));
-    view.payload.data = plain;
-    view.payload.size = opened;
+    view->payload.data = plain;
+    view->payload.size = opened;
     *plain_len = opened;
-    *view_out = view;
     return DMP_HS_OK;
+}
+
+dmp_hs_status dmp_hs_open_logical(dmp_hs *hs, uint32_t index, const dmp_hs_protected *incoming,
+                                  uint8_t *plain, size_t plain_cap, size_t *plain_len,
+                                  dmp_frame_view *view_out)
+{
+    dmp_frame_view view;
+    dmp_hs_status status = open_logical(hs, index, incoming, plain, plain_cap, plain_len,
+                                       view_out == NULL ? NULL : &view, false);
+    if (status == DMP_HS_OK) {
+        *view_out = view;
+    }
+    return status;
+}
+
+dmp_hs_status dmp_hs_open_logical_view(dmp_hs *hs, uint32_t index, const dmp_hs_protected *incoming,
+                                       uint8_t *plain, size_t plain_cap, size_t *plain_len,
+                                       dmp_frame_view *view)
+{
+    return open_logical(hs, index, incoming, plain, plain_cap, plain_len, view, true);
 }
 
 int dmp_hs_traffic_identity(const dmp_hs *hs, uint32_t index, uint32_t *namespace_id,

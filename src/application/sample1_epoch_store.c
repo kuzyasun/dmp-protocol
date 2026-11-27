@@ -1,5 +1,7 @@
 #include "sample1_epoch_store.h"
 
+#include "../core/little_endian.h"
+
 #include <string.h>
 
 #include "dmp/integrity.h"
@@ -10,50 +12,18 @@ _Static_assert(sizeof(dmp_sample1_epoch_record_v1) == DMP_SAMPLE1_EPOCH_RECORD_V
                "dmp_sample1_epoch_record_v1 must have zero padding and exactly 24 bytes");
 #endif
 
-static void encode_u32_le(uint8_t *p, uint32_t val)
-{
-    p[0] = (uint8_t)(val & 0xFFU);
-    p[1] = (uint8_t)((val >> 8) & 0xFFU);
-    p[2] = (uint8_t)((val >> 16) & 0xFFU);
-    p[3] = (uint8_t)((val >> 24) & 0xFFU);
-}
-
-static uint32_t decode_u32_le(const uint8_t *p)
-{
-    return ((uint32_t)p[0]) |
-           (((uint32_t)p[1]) << 8) |
-           (((uint32_t)p[2]) << 16) |
-           (((uint32_t)p[3]) << 24);
-}
-
-static void encode_u64_le(uint8_t *p, uint64_t val)
-{
-    for (size_t i = 0U; i < 8U; i++) {
-        p[i] = (uint8_t)((val >> (i * 8U)) & 0xFFU);
-    }
-}
-
-static uint64_t decode_u64_le(const uint8_t *p)
-{
-    uint64_t val = 0U;
-    for (size_t i = 0U; i < 8U; i++) {
-        val |= ((uint64_t)p[i]) << (i * 8U);
-    }
-    return val;
-}
-
 static void serialize_record_v1(uint8_t out[DMP_SAMPLE1_EPOCH_RECORD_V1_BYTES],
                                 uint64_t epoch,
                                 uint32_t namespace_id,
                                 uint32_t origin_id)
 {
     uint32_t crc = 0U;
-    encode_u64_le(&out[0], epoch);
-    encode_u32_le(&out[8], DMP_SAMPLE1_EPOCH_RECORD_V1_VERSION);
-    encode_u32_le(&out[12], namespace_id);
-    encode_u32_le(&out[16], origin_id);
+    dmp_store_le64(&out[0], epoch);
+    dmp_store_le32(&out[8], DMP_SAMPLE1_EPOCH_RECORD_V1_VERSION);
+    dmp_store_le32(&out[12], namespace_id);
+    dmp_store_le32(&out[16], origin_id);
     (void)dmp_crc32c((dmp_bytes){ out, 20U }, &crc);
-    encode_u32_le(&out[20], crc);
+    dmp_store_le32(&out[20], crc);
 }
 
 static bool deserialize_and_validate_v1(const uint8_t in[DMP_SAMPLE1_EPOCH_RECORD_V1_BYTES],
@@ -70,15 +40,15 @@ static bool deserialize_and_validate_v1(const uint8_t in[DMP_SAMPLE1_EPOCH_RECOR
     if (dmp_crc32c((dmp_bytes){ in, 20U }, &computed_crc) != DMP_OK) {
         return false;
     }
-    stored_crc = decode_u32_le(&in[20]);
+    stored_crc = dmp_load_le32(&in[20]);
     if (computed_crc != stored_crc) {
         return false;
     }
 
-    epoch = decode_u64_le(&in[0]);
-    version = decode_u32_le(&in[8]);
-    ns = decode_u32_le(&in[12]);
-    orig = decode_u32_le(&in[16]);
+    epoch = dmp_load_le64(&in[0]);
+    version = dmp_load_le32(&in[8]);
+    ns = dmp_load_le32(&in[12]);
+    orig = dmp_load_le32(&in[16]);
 
     if (version != DMP_SAMPLE1_EPOCH_RECORD_V1_VERSION) {
         return false;

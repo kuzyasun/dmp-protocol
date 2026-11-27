@@ -449,6 +449,8 @@ Use a distinct unfragmented marker; it is not fragment index zero. A conflicting
 
 Permanent relay suppression over the whole retry horizon would block legitimate end-to-end retransmissions. Therefore relay state MUST permit a bounded later forwarding opportunity for a duplicate after a configured cooldown, provided its incoming TTL permits forwarding. It MUST also impose a maximum forward count per key, absolute expiry and per-origin/global airtime limits. Duplicates during the cooldown MUST NOT perpetually postpone eligibility or extend absolute expiry.
 
+A relay MAY reuse a duplicate-state entry for a different key after its absolute expiry and after any outstanding forward has settled. An exact match to a retained expired entry MUST be refused. Entries that have expired and have no outstanding forward do not participate in unfragmented/fragmented identity conflict checks. Reclamation MUST occur only as part of successful admission and MUST NOT replenish airtime budgets.
+
 Source retry delays and relay cooldowns MUST be coordinated for the deployment. Success is not guaranteed: an exhausted relay budget can cause final delivery failure. No universally correct timers are implied by this document.
 
 ### 10.5 Relay pipeline

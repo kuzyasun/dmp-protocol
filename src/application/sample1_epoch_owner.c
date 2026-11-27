@@ -1,27 +1,15 @@
 #include "sample1_epoch_owner.h"
 
+#include "../core/little_endian.h"
+
 #include <string.h>
-
-static void store_u32_le(uint8_t *out, uint32_t value)
-{
-    out[0] = (uint8_t)value;
-    out[1] = (uint8_t)(value >> 8U);
-    out[2] = (uint8_t)(value >> 16U);
-    out[3] = (uint8_t)(value >> 24U);
-}
-
-static void store_u64_le(uint8_t *out, uint64_t value)
-{
-    store_u32_le(out, (uint32_t)value);
-    store_u32_le(out + 4U, (uint32_t)(value >> 32U));
-}
 
 void dmp_sample1_encode_sample(uint8_t payload[DMP_SAMPLE1_TELEM_BYTES],
                                uint64_t epoch, uint32_t index, uint32_t value)
 {
-    store_u64_le(payload, epoch);
-    store_u32_le(payload + 8U, index);
-    store_u32_le(payload + 12U, value);
+    dmp_store_le64(payload, epoch);
+    dmp_store_le32(payload + 8U, index);
+    dmp_store_le32(payload + 12U, value);
 }
 
 static dmp_sample1_owner_result enter_owner(dmp_sample1_epoch_owner *owner)

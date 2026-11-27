@@ -35,7 +35,7 @@ _Static_assert(DMP_ENABLE_ENDPOINT_STREAM_R == 0 || DMP_ENABLE_ENDPOINT_STREAM_R
 #define dmp_hs_seal_logical(handshake, attempt, spec, out, capacity, written) \
     ((void)(handshake), (void)(attempt), (void)(spec), (void)(out), (void)(capacity), \
      (void)(written), DMP_HS_UNSUPPORTED)
-#define dmp_hs_open_logical(handshake, attempt, incoming, out, capacity, written, view) \
+#define dmp_hs_open_logical_view(handshake, attempt, incoming, out, capacity, written, view) \
     ((void)(handshake), (void)(attempt), (void)(incoming), (void)(out), (void)(capacity), \
      (void)(written), (void)(view), DMP_HS_UNSUPPORTED)
 #define dmp_hs_awaiting_ready(handshake, attempt) ((void)(handshake), (void)(attempt), false)
@@ -941,17 +941,6 @@ restore_route:
     }
 }
 
-static int find_tx(const dmp_endpoint *endpoint)
-{
-    int i;
-    for (i = 0; i < DMP_ENDPOINT_TX_SLOTS; i++) {
-        if (endpoint->tx[i].live == 0U) {
-            return i;
-        }
-    }
-    return -1;
-}
-
 static uint8_t *unack_data_payload(const dmp_endpoint *endpoint, uint32_t peer_slot)
 {
     return endpoint->data_best_effort_stride == 0U ? NULL :
@@ -1009,7 +998,7 @@ static void stop_unack_data(dmp_endpoint *endpoint, dmp_endpoint_peer_state *pee
                             dmp_time_ms now)
 {
     dmp_endpoint_unack_data *data = &peer->data;
-    size_t i;
+    dmp_endpoint_tx *tx = &endpoint->tx;
     if (!data->live || data->stop) {
         return;
     }
@@ -1018,19 +1007,15 @@ static void stop_unack_data(dmp_endpoint *endpoint, dmp_endpoint_peer_state *pee
         release_unack_data(endpoint, peer);
         return;
     }
-    for (i = 0U; i < DMP_ENDPOINT_TX_SLOTS; i++) {
-        dmp_endpoint_tx *tx = &endpoint->tx[i];
-        if (tx->live != 0U && tx->kind == KIND_DATA &&
-            dmp_peer_handle_equal(tx->peer, peer->handle) &&
-            tx->inner_token.generation == data->generation) {
-            const dmp_time_ms cancel_settle_by = data_settle_by(endpoint, now);
-            if (cancel_settle_by < tx->completion.data_settle_by) {
-                tx->completion.data_settle_by = cancel_settle_by;
-            }
-            if (endpoint->outer.cancel != NULL) {
-                (void)endpoint->outer.cancel(endpoint->outer.context, tx->outer_token);
-            }
-            return;
+    if (endpoint->wire_busy != 0U && tx->kind == KIND_DATA &&
+        dmp_peer_handle_equal(tx->peer, peer->handle) &&
+        tx->inner_token.generation == data->generation) {
+        const dmp_time_ms cancel_settle_by = data_settle_by(endpoint, now);
+        if (cancel_settle_by < tx->completion.data_settle_by) {
+            tx->completion.data_settle_by = cancel_settle_by;
+        }
+        if (endpoint->outer.cancel != NULL) {
+            (void)endpoint->outer.cancel(endpoint->outer.context, tx->outer_token);
         }
     }
 }
@@ -1066,57 +1051,53 @@ static void unack_data_complete(dmp_endpoint *endpoint, dmp_endpoint_peer_state 
 static void on_wire_complete(void *owner, dmp_tx_token token, dmp_tx_outcome outcome, dmp_time_ms when)
 {
     dmp_endpoint *endpoint = owner;
-    int i;
-    if (endpoint == NULL) {
+    dmp_endpoint_tx *tx;
+    dmp_tx_complete_fn complete = NULL;
+    void *complete_owner = NULL;
+    dmp_tx_token inner;
+    dmp_identity_handle context;
+    dmp_peer_handle peer;
+    bool peer_live;
+    uint8_t context_retained;
+    uint8_t kind;
+
+    if (endpoint == NULL || endpoint->wire_busy == 0U ||
+        endpoint->tx.outer_token.slot != token.slot ||
+        endpoint->tx.outer_token.generation != token.generation) {
         return;
     }
-    for (i = 0; i < DMP_ENDPOINT_TX_SLOTS; i++) {
-        dmp_endpoint_tx *tx = &endpoint->tx[i];
-        dmp_tx_complete_fn complete = NULL;
-        void *complete_owner = NULL;
-        dmp_tx_token inner;
-        dmp_identity_handle context;
-        dmp_peer_handle peer;
-        bool peer_live;
-        uint8_t context_retained;
-        uint8_t kind;
-        if (tx->live == 0U || tx->outer_token.slot != token.slot ||
-            tx->outer_token.generation != token.generation) {
-            continue;
-        }
-        kind = tx->kind;
-        if (kind == KIND_REL) {
-            complete = tx->completion.reliability.complete;
-            complete_owner = tx->completion.reliability.owner;
-        }
-        inner = tx->inner_token;
-        context = tx->context;
-        context_retained = tx->context_retained;
-        peer = tx->peer;
-        peer_live = select_peer(endpoint, peer) == DMP_OK;
-        if (kind == KIND_DATA && peer_live) {
-            report_data_settlement(endpoint, tx, &endpoint->peers[peer.slot], when);
-        }
-        memset(tx, 0, sizeof *tx);
-        endpoint->wire_busy = 0U;
-        endpoint->data_credit_pending = true;
-        if (context_retained != 0U) {
-            (void)dmp_identity_context_release(&endpoint->identity, context);
-        }
-        if (kind == KIND_REL && complete != NULL) {
-            complete(complete_owner, inner, outcome, when);
-        } else if (kind == KIND_DATA && peer_live) {
-            unack_data_complete(endpoint, &endpoint->peers[peer.slot], inner.generation,
-                                 outcome, when);
+    tx = &endpoint->tx;
+    kind = tx->kind;
+    if (kind == KIND_REL) {
+        complete = tx->completion.reliability.complete;
+        complete_owner = tx->completion.reliability.owner;
+    }
+    inner = tx->inner_token;
+    context = tx->context;
+    context_retained = tx->context_retained;
+    peer = tx->peer;
+    peer_live = select_peer(endpoint, peer) == DMP_OK;
+    if (kind == KIND_DATA && peer_live) {
+        report_data_settlement(endpoint, tx, &endpoint->peers[peer.slot], when);
+    }
+    memset(tx, 0, sizeof *tx);
+    endpoint->wire_busy = 0U;
+    endpoint->data_credit_pending = true;
+    if (context_retained != 0U) {
+        (void)dmp_identity_context_release(&endpoint->identity, context);
+    }
+    if (kind == KIND_REL && complete != NULL) {
+        complete(complete_owner, inner, outcome, when);
+    } else if (kind == KIND_DATA && peer_live) {
+        unack_data_complete(endpoint, &endpoint->peers[peer.slot], inner.generation,
+                             outcome, when);
 #if DMP_ENABLE_ENDPOINT_STREAM_R
-        } else if (kind == KIND_SYNC && peer_live) {
-            PEER(endpoint, sync_tx) = 0U;
-            if (outcome == DMP_TX_TRANSMITTED) {
-                PEER(endpoint, sync_pending) = 0U;
-            }
-#endif
+    } else if (kind == KIND_SYNC && peer_live) {
+        PEER(endpoint, sync_tx) = 0U;
+        if (outcome == DMP_TX_TRANSMITTED) {
+            PEER(endpoint, sync_pending) = 0U;
         }
-        return;
+#endif
     }
 }
 
@@ -1128,7 +1109,7 @@ static dmp_status submit_wire(dmp_endpoint *endpoint, uint8_t kind, dmp_bytes co
     dmp_tx_submission submission;
     dmp_buffer encoded;
     size_t written = 0U;
-    int slot;
+    dmp_endpoint_tx *tx = &endpoint->tx;
     dmp_status status;
     if (endpoint->wire_busy != 0U) {
         return DMP_BUSY;
@@ -1142,8 +1123,7 @@ static dmp_status submit_wire(dmp_endpoint *endpoint, uint8_t kind, dmp_bytes co
         return DMP_BUSY;
     }
 #endif
-    slot = find_tx(endpoint);
-    if (slot < 0 || endpoint->tx_generation == UINT64_MAX) {
+    if (endpoint->tx_generation == UINT64_MAX) {
         return DMP_QUOTA_EXHAUSTED;
     }
     encoded.data = (uint8_t *)core.data;
@@ -1166,24 +1146,22 @@ static dmp_status submit_wire(dmp_endpoint *endpoint, uint8_t kind, dmp_bytes co
         return status;
     }
     endpoint->tx_generation++;
-    memset(&endpoint->tx[slot], 0, sizeof endpoint->tx[slot]);
-    endpoint->tx[slot].live = 1U;
-    endpoint->tx[slot].kind = kind;
-    endpoint->tx[slot].context = context;
-    endpoint->tx[slot].context_retained = 1U;
-    endpoint->tx[slot].peer = PEER(endpoint, handle);
-    endpoint->tx[slot].outer_token.slot = (uint32_t)slot;
-    endpoint->tx[slot].outer_token.generation = endpoint->tx_generation;
-    endpoint->tx[slot].inner_token = inner;
+    memset(tx, 0, sizeof *tx);
+    tx->kind = kind;
+    tx->context = context;
+    tx->context_retained = 1U;
+    tx->peer = PEER(endpoint, handle);
+    tx->outer_token.generation = endpoint->tx_generation;
+    tx->inner_token = inner;
     if (kind == KIND_DATA) {
-        endpoint->tx[slot].completion.data_settle_by = data_settle_by(endpoint, not_after);
+        tx->completion.data_settle_by = data_settle_by(endpoint, not_after);
     } else if (kind == KIND_REL) {
-        endpoint->tx[slot].completion.reliability.complete = complete;
-        endpoint->tx[slot].completion.reliability.owner = complete_owner;
+        tx->completion.reliability.complete = complete;
+        tx->completion.reliability.owner = complete_owner;
     }
     endpoint->wire_busy = 1U;
     memset(&submission, 0, sizeof submission);
-    submission.token = endpoint->tx[slot].outer_token;
+    submission.token = tx->outer_token;
     submission.peer = PEER(endpoint, handle);
     submission.frame.data = encoded.data;
     submission.frame.size = written;
@@ -1193,7 +1171,7 @@ static dmp_status submit_wire(dmp_endpoint *endpoint, uint8_t kind, dmp_bytes co
     status = endpoint->outer.submit(endpoint->outer.context, &submission);
     if (status != DMP_OK) {
         dmp_status release_status = dmp_identity_context_release(&endpoint->identity, context);
-        memset(&endpoint->tx[slot], 0, sizeof endpoint->tx[slot]);
+        memset(tx, 0, sizeof *tx);
         endpoint->wire_busy = 0U;
         return release_status == DMP_OK ? status : release_status;
     }
@@ -1205,7 +1183,7 @@ static dmp_status submit_wire(dmp_endpoint *endpoint, uint8_t kind, dmp_bytes co
 static dmp_status submit_sync(dmp_endpoint *endpoint, dmp_time_ms now)
 {
     dmp_tx_submission submission;
-    int slot;
+    dmp_endpoint_tx *tx = &endpoint->tx;
     dmp_status status;
     if (endpoint->wire_busy != 0U || PEER(endpoint, sync_pending) == 0U ||
         PEER(endpoint, sync_tx) != 0U) {
@@ -1214,22 +1192,19 @@ static dmp_status submit_sync(dmp_endpoint *endpoint, dmp_time_ms now)
     if (endpoint->mem.stream_tx_capacity == 0U || endpoint->outer.caps.max_frame_bytes < 1U) {
         return DMP_QUOTA_EXHAUSTED;
     }
-    slot = find_tx(endpoint);
-    if (slot < 0 || endpoint->tx_generation == UINT64_MAX) {
+    if (endpoint->tx_generation == UINT64_MAX) {
         return DMP_QUOTA_EXHAUSTED;
     }
     endpoint->tx_generation++;
-    memset(&endpoint->tx[slot], 0, sizeof endpoint->tx[slot]);
-    endpoint->tx[slot].live = 1U;
-    endpoint->tx[slot].kind = KIND_SYNC;
-    endpoint->tx[slot].peer = PEER(endpoint, handle);
-    endpoint->tx[slot].outer_token.slot = (uint32_t)slot;
-    endpoint->tx[slot].outer_token.generation = endpoint->tx_generation;
+    memset(tx, 0, sizeof *tx);
+    tx->kind = KIND_SYNC;
+    tx->peer = PEER(endpoint, handle);
+    tx->outer_token.generation = endpoint->tx_generation;
     PEER(endpoint, sync_tx) = 1U;
     endpoint->wire_busy = 1U;
     endpoint->mem.stream_tx[0] = 0U;
     memset(&submission, 0, sizeof submission);
-    submission.token = endpoint->tx[slot].outer_token;
+    submission.token = tx->outer_token;
     submission.peer = PEER(endpoint, handle);
     submission.frame.data = endpoint->mem.stream_tx;
     submission.frame.size = 1U;
@@ -1239,7 +1214,7 @@ static dmp_status submit_sync(dmp_endpoint *endpoint, dmp_time_ms now)
     submission.owner = endpoint;
     status = endpoint->outer.submit(endpoint->outer.context, &submission);
     if (status != DMP_OK) {
-        memset(&endpoint->tx[slot], 0, sizeof endpoint->tx[slot]);
+        memset(tx, 0, sizeof *tx);
         endpoint->wire_busy = 0U;
         PEER(endpoint, sync_tx) = 0U;
         return status;
@@ -1275,16 +1250,14 @@ static dmp_status inner_submit(void *context, const dmp_tx_submission *submissio
 static dmp_status inner_cancel(void *context, dmp_tx_token token)
 {
     dmp_endpoint *endpoint = context;
-    int i;
+    const dmp_endpoint_tx *tx;
     if (endpoint == NULL || endpoint->outer.cancel == NULL) {
         return DMP_INVALID_ARGUMENT;
     }
-    for (i = 0; i < DMP_ENDPOINT_TX_SLOTS; i++) {
-        dmp_endpoint_tx *tx = &endpoint->tx[i];
-        if (tx->live != 0U && tx->kind == KIND_REL && tx->inner_token.slot == token.slot &&
-            tx->inner_token.generation == token.generation) {
-            return endpoint->outer.cancel(endpoint->outer.context, tx->outer_token);
-        }
+    tx = &endpoint->tx;
+    if (endpoint->wire_busy != 0U && tx->kind == KIND_REL && tx->inner_token.slot == token.slot &&
+        tx->inner_token.generation == token.generation) {
+        return endpoint->outer.cancel(endpoint->outer.context, tx->outer_token);
     }
     return DMP_INVALID_ARGUMENT;
 }
@@ -1292,21 +1265,19 @@ static dmp_status inner_cancel(void *context, dmp_tx_token token)
 static void cancel_receipts_after(dmp_endpoint *endpoint, dmp_identity_handle context,
                                    dmp_time_ms bound)
 {
-    for (size_t i = 0U; i < DMP_ENDPOINT_TX_SLOTS; i++) {
-        const dmp_endpoint_tx *tx = &endpoint->tx[i];
-        dmp_reliability_adapter_slot *adapter;
-        if (tx->live == 0U || tx->kind != KIND_REL ||
-            !dmp_identity_handle_equal(tx->context, context) ||
-            tx->inner_token.slot >= endpoint->reliability.storage.adapter_capacity) {
-            continue;
-        }
-        adapter = &endpoint->reliability.storage.adapters[tx->inner_token.slot];
-        if (adapter->live != 0U && adapter->receipt_kind != 0U && !adapter->completion_ready &&
-            adapter->generation == tx->inner_token.generation &&
-            !adapter->receipt_cancel_requested && adapter->not_after > bound) {
-            adapter->receipt_cancel_requested = true;
-            (void)endpoint->outer.cancel(endpoint->outer.context, tx->outer_token);
-        }
+    const dmp_endpoint_tx *tx = &endpoint->tx;
+    dmp_reliability_adapter_slot *adapter;
+    if (endpoint->wire_busy == 0U || tx->kind != KIND_REL ||
+        !dmp_identity_handle_equal(tx->context, context) ||
+        tx->inner_token.slot >= endpoint->reliability.storage.adapter_capacity) {
+        return;
+    }
+    adapter = &endpoint->reliability.storage.adapters[tx->inner_token.slot];
+    if (adapter->live != 0U && adapter->receipt_kind != 0U && !adapter->completion_ready &&
+        adapter->generation == tx->inner_token.generation &&
+        !adapter->receipt_cancel_requested && adapter->not_after > bound) {
+        adapter->receipt_cancel_requested = true;
+        (void)endpoint->outer.cancel(endpoint->outer.context, tx->outer_token);
     }
 }
 
@@ -2102,13 +2073,7 @@ static void clear_peer_freshness(dmp_endpoint *endpoint, dmp_peer_handle peer)
 
 static int peer_has_outer_tx(const dmp_endpoint *endpoint, dmp_peer_handle peer)
 {
-    size_t i;
-    for (i = 0U; i < DMP_ENDPOINT_TX_SLOTS; i++) {
-        if (endpoint->tx[i].live != 0U && dmp_peer_handle_equal(endpoint->tx[i].peer, peer)) {
-            return 1;
-        }
-    }
-    return 0;
+    return endpoint->wire_busy != 0U && dmp_peer_handle_equal(endpoint->tx.peer, peer);
 }
 
 static void retire_revoked_peers(dmp_endpoint *endpoint, dmp_time_ms now)
@@ -3350,14 +3315,8 @@ dmp_status dmp_endpoint_poll(dmp_endpoint *endpoint, dmp_time_ms now)
             }
         }
     }
-    if (endpoint->wire_busy != 0U) {
-        for (size_t i = 0U; i < DMP_ENDPOINT_TX_SLOTS; i++) {
-            dmp_endpoint_tx *tx = &endpoint->tx[i];
-            if (tx->live != 0U && tx->kind == KIND_DATA) {
-                report_data_settlement(endpoint, tx, &endpoint->peers[tx->peer.slot], now);
-                break;
-            }
-        }
+    if (endpoint->wire_busy != 0U && endpoint->tx.kind == KIND_DATA) {
+        report_data_settlement(endpoint, &endpoint->tx, &endpoint->peers[endpoint->tx.peer.slot], now);
     }
     freshness_maintenance(endpoint, now);
     status = dmp_reliability_maintain(&endpoint->reliability, now);
@@ -4213,23 +4172,10 @@ static dmp_status take_fragment(dmp_endpoint *endpoint, const dmp_frame_view *fr
     }
 }
 
-static int matching_attempt(const dmp_endpoint *endpoint, dmp_bytes core, uint32_t *attempt,
+static int matching_attempt(const dmp_endpoint *endpoint, uint32_t cid, uint32_t *attempt,
                             uint64_t *peer_epoch)
 {
-    dmp_frame_view view;
-    dmp_parse_result parsed;
-    dmp_core_limits limits;
-    uint32_t cid;
-
-    memset(&view, 0, sizeof view);
-    limits = receive_limits_of(endpoint);
-    parsed = dmp_core_parse(core, &limits, &view);
-    if (parsed.status != DMP_OK || (view.fields.options & DMP_OPT_SECURITY) == 0U ||
-        PEER(endpoint, association) == NULL) {
-        return 0;
-    }
-    cid = view.fields.security.receive_cid;
-    if (cid == 0U) {
+    if (cid == 0U || PEER(endpoint, association) == NULL) {
         return 0;
     }
     if (PEER(endpoint, association_bound) != 0U &&
@@ -4259,9 +4205,12 @@ static dmp_status open_protected(dmp_endpoint *endpoint, dmp_bytes core, dmp_fra
     uint32_t attempt = 0U;
     uint64_t peer_epoch = 0U;
     dmp_hs_status opened;
+    dmp_core_limits limits = receive_limits_of(endpoint);
 
     if (PEER(endpoint, revoked) != 0U || PEER(endpoint, context).slot >= endpoint->identity.capacity ||
-        !matching_attempt(endpoint, core, &attempt, &peer_epoch)) {
+        dmp_core_parse(core, &limits, view).status != DMP_OK ||
+        (view->fields.options & DMP_OPT_SECURITY) == 0U ||
+        !matching_attempt(endpoint, view->fields.security.receive_cid, &attempt, &peer_epoch)) {
         return DMP_AUTHENTICATION_FAILURE;
     }
     slot = &endpoint->identity.slots[PEER(endpoint, context).slot];
@@ -4272,7 +4221,7 @@ static dmp_status open_protected(dmp_endpoint *endpoint, dmp_bytes core, dmp_fra
     incoming.destination_id = slot->local.origin_id;
     incoming.namespace_id = slot->local.namespace_id;
     incoming.context_epoch = peer_epoch;
-    opened = dmp_hs_open_logical(PEER(endpoint, association), attempt, &incoming, plain, plain_cap,
+    opened = dmp_hs_open_logical_view(PEER(endpoint, association), attempt, &incoming, plain, plain_cap,
                                  plain_len, view);
     if (opened != DMP_HS_OK) {
         return from_hs(opened);

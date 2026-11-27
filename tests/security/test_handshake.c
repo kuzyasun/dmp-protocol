@@ -1769,6 +1769,8 @@ static int test_xx_pin_candidate(void)
     uint64_t epoch_i = 0U;
     uint64_t epoch_r = 0U;
     const uint8_t *cached;
+    dmp_hs_ingress ingress;
+    dmp_hs_completion first, third;
     int passed = 0;
 
     if (fixture == NULL || !derive_pins(fixture, init_pin, resp_pin) ||
@@ -1780,8 +1782,9 @@ static int test_xx_pin_candidate(void)
         return 0;
     }
     cached = dmp_hs_cached_flight(env.initiator, index, &cached_len);
+    set_ingress(&ingress, cached, cached_len, ID_INIT, ID_RESP, 1U, NN_EPOCH);
     if (!bytes_match("xx flight 1", cached, cached_len, flight1, len1) ||
-        !drive_flight(env.responder, cached, cached_len, ID_INIT, ID_RESP, 1U, NN_EPOCH, DMP_HS_OK)) {
+        accept_offer(env.responder, &ingress, &first) != DMP_HS_OK) {
         goto done;
     }
     cached = dmp_hs_cached_flight(env.responder, 0U, &cached_len);
@@ -1791,9 +1794,15 @@ static int test_xx_pin_candidate(void)
         goto done;
     }
     cached = dmp_hs_cached_flight(env.initiator, index, &cached_len);
+    set_ingress(&ingress, cached, cached_len, ID_INIT, ID_RESP, 3U, NN_EPOCH);
     if (!bytes_match("xx flight 3", cached, cached_len, flight3, len3) ||
-        !drive_flight(env.responder, cached, cached_len, ID_INIT, ID_RESP, 3U, NN_EPOCH,
-                      DMP_HS_CANDIDATE)) {
+        dmp_hs_offer(env.responder, &ingress, &third) != DMP_HS_AWAITING) {
+        goto done;
+    }
+    if (first.attempt_index != third.attempt_index || first.generation != third.generation ||
+        dmp_hs_accept(env.responder, &first) != DMP_HS_STALE ||
+        dmp_hs_accept(env.responder, &third) != DMP_HS_CANDIDATE) {
+        fprintf(stderr, "XX responder accepted a stale completion from flight 1\n");
         goto done;
     }
     passed = dmp_hs_view_of(env.initiator, index) == DMP_HS_VIEW_CANDIDATE &&
@@ -2249,9 +2258,20 @@ static int test_orphan_replay_and_quota(void)
     cached = dmp_hs_cached_flight(env.initiator, index, &cached_len);
     memcpy(flight1, cached, cached_len);
     flight1_len = cached_len;
-    if (!drive_flight(env.responder, flight1, flight1_len, ID_INIT, ID_RESP, 1U, NN_EPOCH,
-                      DMP_HS_CANDIDATE)) {
+    set_ingress(&ingress, flight1, flight1_len, ID_INIT, ID_RESP, 1U, NN_EPOCH);
+    if (dmp_hs_offer(env.responder, &ingress, &stale) != DMP_HS_AWAITING) {
+        fprintf(stderr, "orphan initial flight was not staged\n");
+        goto done;
+    }
+    memset(flight1, 0xA5, flight1_len);
+    if (dmp_hs_accept(env.responder, &stale) != DMP_HS_CANDIDATE) {
         fprintf(stderr, "orphan initial flight was not accepted as candidate\n");
+        goto done;
+    }
+    memcpy(flight1, cached, flight1_len);
+    if (dmp_hs_offer(env.responder, &ingress, NULL) != DMP_HS_OK ||
+        dmp_hs_noise_reads(env.responder, stale.attempt_index) != 1U) {
+        fprintf(stderr, "accepted duplicate did not retain the original staged bytes\n");
         goto done;
     }
     cached = dmp_hs_cached_flight(env.responder, 0U, &reply_len);
@@ -3888,7 +3908,7 @@ static int test_shared_epoch_refs_and_cleanup(void)
     store third_store = {0};
     box second_box = {0};
     box third_box = {0};
-    dmp_hs_admission_token cid, key_i, key_r, keep_cid, keep_i, keep_r;
+    dmp_hs_admission_token cid, key_i, key_r, keep_cid, keep_i, keep_r, keep_i_alias;
     uint32_t namespace_id = 0U;
     uint32_t local_id = 0U;
     uint32_t peer_id = 0U;
@@ -3953,6 +3973,12 @@ static int test_shared_epoch_refs_and_cleanup(void)
         fprintf(stderr, "shared-epoch owner cleanup did not stale its original tokens\n");
         goto done;
     }
+    if (dmp_hs_admission_retain(admission, keep_i, &keep_i_alias) != DMP_HS_OK ||
+        dmp_hs_admission_release(admission, keep_i) != DMP_HS_OK ||
+        dmp_hs_admission_retain(admission, keep_i, &cid) != DMP_HS_STALE) {
+        fprintf(stderr, "retaining an alias after root shutdown lost its exact backing key\n");
+        goto done;
+    }
     if (!init_extra_responder(&env, fixture, admission, &second, &second_script,
                               &second_store, &second_box)) {
         fprintf(stderr, "shared-epoch second responder initialization failed\n");
@@ -3993,7 +4019,7 @@ static int test_shared_epoch_refs_and_cleanup(void)
         goto done;
     }
     destroy_extra_hs(&second);
-    if (dmp_hs_admission_release(admission, keep_i) != DMP_HS_OK ||
+    if (dmp_hs_admission_release(admission, keep_i_alias) != DMP_HS_OK ||
         dmp_hs_admission_release(admission, keep_r) != DMP_HS_OK ||
         dmp_hs_admission_release(admission, keep_i) != DMP_HS_STALE ||
         !init_extra_responder(&env, fixture, admission, &third, &third_script,

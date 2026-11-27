@@ -848,6 +848,24 @@ static int test_stream_partial_timeout_profile(void)
                                     0U, FRAME_CAP, 16U, &profile, 0, DMP_OK) == 0);
     CHECK(left.endpoint.peers[0].decoder.config.partial_timeout_ms == 30U);
 
+    {
+        const dmp_peer_handle initial = {0U, 1U};
+        dmp_peer_handle replacement;
+        dmp_identity_context_config context = left.endpoint.mem.context;
+
+        CHECK(dmp_endpoint_rx(&left.endpoint, span(partial, sizeof partial), 100U) == DMP_OK);
+        context.peer.epoch++;
+        CHECK(dmp_endpoint_replace_none_peer_context(&left.endpoint, initial, &context,
+                                                      101U, &replacement) == DMP_OK);
+        CHECK(dmp_endpoint_rx(&left.endpoint, span(&continuation, 1U), 101U) == DMP_STALE_HANDLE);
+        CHECK(dmp_endpoint_rx_from(&left.endpoint, initial, span(&continuation, 1U),
+                                   101U) == DMP_STALE_HANDLE);
+        CHECK(!left.endpoint.peers[replacement.slot].decoder.timer_armed);
+        CHECK(dmp_endpoint_rx_from(&left.endpoint, replacement, span(partial, sizeof partial),
+                                   101U) == DMP_OK);
+        CHECK(left.endpoint.peers[replacement.slot].decoder.deadline == 131U);
+    }
+
     profile.frame_tx_ms = 0U;
     CHECK(boot_with_binding_profile(&left, 1, 100U, DMP_ENDPOINT_FRAMING_STREAM_R,
                                     0U, FRAME_CAP, 16U, &profile, 0,
@@ -1508,6 +1526,45 @@ static int test_packet_endpoint(void)
     memset(too_large, 0, sizeof too_large);
     CHECK(dmp_endpoint_rx_packet(&right.endpoint, span(too_large, sizeof too_large), now) ==
           DMP_LIMIT_EXHAUSTED);
+    {
+        const dmp_peer_handle initial = {0U, 1U};
+        const int deliveries = right.app.telems;
+        dmp_peer_handle current;
+        dmp_admitted_profile sender_profile = left.endpoint.profile;
+        dmp_endpoint_storage sender = left.endpoint.mem;
+        dmp_identity_context_config context = right.endpoint.mem.context;
+        dmp_bytes old_packet = span(left.wire.q[2].frame, left.wire.q[2].len);
+
+        context.peer.epoch++;
+        CHECK(dmp_endpoint_replace_none_peer_context(&right.endpoint, initial, &context,
+                                                      now, &current) == DMP_OK);
+        CHECK(dmp_endpoint_rx_packet(&right.endpoint, old_packet, now) == DMP_STALE_HANDLE);
+        CHECK(dmp_endpoint_rx_packet_from(&right.endpoint, initial, old_packet,
+                                          now) == DMP_STALE_HANDLE);
+        CHECK(dmp_endpoint_rx_packet_from(&right.endpoint, current, old_packet,
+                                          now) == DMP_MALFORMED);
+        CHECK(right.app.telems == deliveries);
+        CHECK(dmp_endpoint_submit_data(&right.endpoint, 1U, false, span(telem, sizeof telem),
+                                       (dmp_bytes){0}, now,
+                                       &(dmp_reliability_handle){0}) == DMP_STALE_HANDLE);
+
+        /* Model a producer restart after its outstanding transmission settled. */
+        sender.profile = &sender_profile;
+        sender.context.local = context.peer;
+        left.wire.delay = 0;
+        CHECK(dmp_endpoint_init(&left.endpoint, &sender, now) == DMP_OK);
+        CHECK(sample1_telem(telem, 5U, 1U, 700U) == sizeof telem);
+        CHECK(dmp_endpoint_submit_data(&left.endpoint, 1U, false, span(telem, sizeof telem),
+                                       (dmp_bytes){0}, now, &(dmp_reliability_handle){0}) == DMP_OK);
+        CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK);
+        CHECK(left.wire.n == 4 && left.wire.q[3].len > 0U);
+        CHECK(dmp_endpoint_rx_packet_from(&right.endpoint, current,
+                                          span(left.wire.q[3].frame, left.wire.q[3].len),
+                                          now) == DMP_OK);
+        CHECK(right.app.telems == deliveries + 1 && right.app.telem_n == sizeof telem);
+        CHECK(same_origin(right.app.last_source, context.peer));
+        CHECK(memcmp(right.app.telem, telem, sizeof telem) == 0);
+    }
     CHECK(boot_with_binding(&left, 1, now, DMP_ENDPOINT_FRAMING_PACKET, 255U,
                             FRAME_CAP, 16U, DMP_INVALID_ARGUMENT) == 0);
     CHECK(boot_with_binding(&left, 1, now, DMP_ENDPOINT_FRAMING_PACKET, 256U,
@@ -1738,6 +1795,8 @@ static int test_data_settlement(void)
                                      span(data, sizeof data), (dmp_bytes){0}, bound + 1U,
                                      &transfer) == DMP_OK);
     CHECK(dmp_endpoint_poll(&left.endpoint, bound + 1U) == DMP_OK && left.wire.pending);
+    CHECK(stale_token.slot == left.wire.token.slot &&
+          stale_token.generation != left.wire.token.generation);
     stale_complete(stale_owner, stale_token, DMP_TX_TRANSMITTED, bound + 1U);
     CHECK(left.app.data_settlement_overdue == 2 && left.app.data_releases == 2);
     CHECK(!dmp_endpoint_best_effort_available(&left.endpoint, replacement));

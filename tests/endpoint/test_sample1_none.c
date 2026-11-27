@@ -731,7 +731,7 @@ static int replace_node_context(node *self, uint64_t local_epoch,
                       "NONE context replacement failed: %u live=%u count=%u tx0=%u identity=%u retained=%u\n",
                       (unsigned)status, (unsigned)self->endpoint.peers[0].live,
                       (unsigned)self->endpoint.peer_count,
-                      (unsigned)self->endpoint.tx[0].live,
+                      (unsigned)self->endpoint.wire_busy,
                       (unsigned)self->identities[0].state,
                       (unsigned)self->identities[0].retained);
         return 1;

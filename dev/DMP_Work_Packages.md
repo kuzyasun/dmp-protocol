@@ -219,6 +219,7 @@ The table is the single status board. The coordinator fills Owner/Evidence with 
 | Package | Baseline | Status | Acceptance |
 | --- | --- | --- | --- |
 | E01 | `170a576` | done | Six core and two qualifier changes. Two independent review rounds and coordinator acceptance. S3/C3 strict four-peer reserve −4,112 B, observed central live peak −7,696 B, qualifier static RAM −9,040 B. Passed 196 host CTests, eight MCU ABI/layout checks, 465 independent peer tests and 20 matched P23 QEMU cases. [Scope](DMP_Post_Unified_DATA_Review.md) · [Verification](evidence/post-unified-implementation/README.md) |
+| E02 | `9665b2b` | done | RADIO cache rows can be reused after expiry and completion. One outer TX, 40-byte SEC-1 rows, compact per-attempt state, flight-bound acceptance, shared endian helpers and one-pass protected ingress. Strict S3/C3 live peak −3,376 B with one active peer and −6,640 B with four. Shared registry −2,048 B. All eight images shrank 112–496 B. Two independent reviews and coordinator acceptance. Passed 196 native CTests, 467 peer tests, 10 build-variant CTests, eight Cortex-M4 ABI/layout checks and 10 P23 QEMU checks. RBO host `job_01M8DDYF34CQ0BHBM45WH3833D`, targets `job_01M8DE65A8HQR6AX8CEZ3ESKTK`. |
 
 ### P02-P03 post-consolidation revalidation 2026-10-16
 

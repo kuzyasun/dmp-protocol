@@ -346,68 +346,58 @@ static dmp_stream_result feed_l(dmp_stream_decoder *decoder, dmp_bytes input,
 static dmp_stream_result feed_r(dmp_stream_decoder *decoder, dmp_bytes input,
                                 dmp_time_ms now)
 {
-    size_t index;
+    size_t index = 0U;
 
-    if (decoder->failed) {
-        return result(DMP_MALFORMED, DMP_STREAM_NONE, 0U, NULL, 0U);
-    }
     if (decoder->timer_armed && now > decoder->deadline) {
         decoder->phase = PHASE_R_DISCARD;
         decoder->used = 0U;
         decoder->timer_armed = false;
-        decoder->last_now = now;
-        return result(DMP_DEADLINE_EXPIRED, DMP_STREAM_DISCARDED,
-                      0U, NULL, 0U);
+        return result(DMP_DEADLINE_EXPIRED, DMP_STREAM_DISCARDED, 0U, NULL, 0U);
     }
 
-    for (index = 0U; index < input.size; ++index) {
-        uint8_t byte = input.data[index];
-        if (decoder->phase == PHASE_R_SYNC || decoder->phase == PHASE_R_DISCARD) {
-            if (byte == 0U) {
-                decoder->phase = PHASE_R_READY;
-                decoder->used = 0U;
-                decoder->timer_armed = false;
+    /* Use the same flat byte addresses as dmp_ranges_overlap for delimiter
+     * offsets that need not fit in ptrdiff_t. */
+    while (index < input.size) {
+        const uint8_t *start = input.data + index;
+        size_t remaining = input.size - index;
+        size_t room, scan, run;
+        const uint8_t *delimiter;
+        if (decoder->phase != PHASE_R_READY) {
+            delimiter = memchr(start, 0, remaining);
+            if (delimiter == NULL) {
+                break;
             }
+            decoder->phase = PHASE_R_READY;
+            index += (size_t)((uintptr_t)delimiter - (uintptr_t)start) + 1U;
             continue;
         }
-        if (byte == 0U) {
+        if (*start == 0U) {
+            size_t decoded_size = 0U;
+            uint32_t expected_crc, actual_crc;
+            dmp_status status;
+
+            ++index;
             if (decoder->used == 0U) {
                 continue;
             }
-            {
-                size_t decoded_size = 0U;
-                uint32_t expected_crc, actual_crc;
-                dmp_status status = dmp_cobs_decode_canonical(
-                    decoder->storage.data, decoder->used,
-                    decoder->config.max_core_bytes + 4U, &decoded_size);
-                decoder->used = 0U;
-                decoder->timer_armed = false;
-                decoder->last_now = now;
-                if (status != DMP_OK || decoded_size < 6U ||
-                    decoded_size > decoder->config.max_core_bytes + 4U) {
-                    return result(DMP_MALFORMED,
-                                  DMP_STREAM_DISCARDED, index + 1U, NULL, 0U);
-                }
-                expected_crc = dmp_load_le32(decoder->storage.data + (decoded_size - 4U));
-                {
-                    dmp_bytes bytes = { decoder->storage.data, decoded_size - 4U };
-                    status = dmp_crc32c(bytes, &actual_crc);
-                }
-                if (status != DMP_OK || actual_crc != expected_crc) {
-                    return result(DMP_INTEGRITY_FAILURE, DMP_STREAM_DISCARDED,
-                                  index + 1U, NULL, 0U);
-                }
-                return result(DMP_OK, DMP_STREAM_FRAME, index + 1U,
-                              decoder->storage.data, decoded_size - 4U);
-            }
-        }
-        if (decoder->used == decoder->expected) {
-            decoder->phase = PHASE_R_DISCARD;
+            status = dmp_cobs_decode_canonical(
+                decoder->storage.data, decoder->used,
+                decoder->config.max_core_bytes + 4U, &decoded_size);
             decoder->used = 0U;
             decoder->timer_armed = false;
-            decoder->last_now = now;
-            return result(DMP_MALFORMED, DMP_STREAM_DISCARDED,
-                          index + 1U, NULL, 0U);
+            if (status != DMP_OK || decoded_size < 6U ||
+                decoded_size > decoder->config.max_core_bytes + 4U) {
+                return result(DMP_MALFORMED, DMP_STREAM_DISCARDED, index, NULL, 0U);
+            }
+            expected_crc = dmp_load_le32(decoder->storage.data + decoded_size - 4U);
+            status = dmp_crc32c((dmp_bytes){decoder->storage.data, decoded_size - 4U},
+                                 &actual_crc);
+            if (status != DMP_OK || actual_crc != expected_crc) {
+                return result(DMP_INTEGRITY_FAILURE, DMP_STREAM_DISCARDED,
+                              index, NULL, 0U);
+            }
+            return result(DMP_OK, DMP_STREAM_FRAME, index,
+                          decoder->storage.data, decoded_size - 4U);
         }
         if (!decoder->timer_armed) {
             dmp_status status = dmp_deadline_after(
@@ -416,15 +406,37 @@ static dmp_stream_result feed_r(dmp_stream_decoder *decoder, dmp_bytes input,
                 decoder->failed = true;
                 decoder->phase = PHASE_R_DISCARD;
                 decoder->used = 0U;
-                decoder->last_now = now;
-                return result(status, DMP_STREAM_SESSION_FAILED,
-                              index + 1U, NULL, 0U);
+                return result(status, DMP_STREAM_SESSION_FAILED, index + 1U, NULL, 0U);
             }
             decoder->timer_armed = true;
         }
-        decoder->storage.data[decoder->used++] = byte;
+        if (remaining == 1U && decoder->used < decoder->expected) {
+            decoder->storage.data[decoder->used++] = *start;
+            break;
+        }
+        room = decoder->expected - decoder->used;
+        /* Inspect at most the first excess byte, leaving any delimiter after
+         * it for the caller to feed again in discard mode. */
+        scan = remaining <= room ? remaining : room + 1U;
+        delimiter = scan > 1U ? memchr(start + 1U, 0, scan - 1U) : NULL;
+        run = delimiter != NULL ? (size_t)((uintptr_t)delimiter - (uintptr_t)start) : scan;
+        if (run > room) {
+            if (room != 0U) {
+                memcpy(decoder->storage.data + decoder->used, start, room);
+            }
+            decoder->phase = PHASE_R_DISCARD;
+            decoder->used = 0U;
+            decoder->timer_armed = false;
+            return result(DMP_MALFORMED, DMP_STREAM_DISCARDED, index + run, NULL, 0U);
+        }
+        if (run == 1U) {
+            decoder->storage.data[decoder->used] = *start;
+        } else {
+            memcpy(decoder->storage.data + decoder->used, start, run);
+        }
+        decoder->used += run;
+        index += run;
     }
-    decoder->last_now = now;
     return result(DMP_OK, DMP_STREAM_NONE, input.size, NULL, 0U);
 }
 

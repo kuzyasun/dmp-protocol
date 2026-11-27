@@ -183,8 +183,10 @@ typedef struct dmp_hs_ingress {
     int partial;
 } dmp_hs_ingress;
 
+/* One deferred inbound flight within one attempt generation. */
 typedef struct dmp_hs_completion {
     uint32_t attempt_index;
+    uint8_t flight;
     uint64_t generation;
 } dmp_hs_completion;
 
@@ -298,6 +300,7 @@ dmp_hs_status dmp_hs_begin_episode(dmp_hs *hs);
 dmp_hs_status dmp_hs_schedule(dmp_hs *hs, uint32_t *attempt_index);
 dmp_hs_status dmp_hs_offer(dmp_hs *hs, const dmp_hs_ingress *ingress,
                            dmp_hs_completion *completion);
+/* Only the currently awaited flight's completion can advance the attempt. */
 dmp_hs_status dmp_hs_accept(dmp_hs *hs, const dmp_hs_completion *completion);
 dmp_hs_status dmp_hs_cancel(dmp_hs *hs, uint32_t attempt_index);
 dmp_hs_status dmp_hs_poll(dmp_hs *hs, uint32_t *attempt_index);
@@ -330,6 +333,11 @@ dmp_hs_status dmp_hs_seal_logical(dmp_hs *hs, uint32_t attempt_index, const dmp_
 dmp_hs_status dmp_hs_open_logical(dmp_hs *hs, uint32_t attempt_index, const dmp_hs_protected *incoming,
                                   uint8_t *plain, size_t plain_cap, size_t *plain_len,
                                   dmp_frame_view *view);
+/* Endpoint fast path. view must be the result of successful dmp_core_parse
+ * on incoming's exact immutable bytes. On success the payload points to plain. */
+dmp_hs_status dmp_hs_open_logical_view(dmp_hs *hs, uint32_t attempt_index,
+                                       const dmp_hs_protected *incoming, uint8_t *plain,
+                                       size_t plain_cap, size_t *plain_len, dmp_frame_view *view);
 int dmp_hs_traffic_identity(const dmp_hs *hs, uint32_t attempt_index, uint32_t *namespace_id,
                             uint32_t *local_id, uint32_t *peer_id, uint64_t *local_epoch,
                             uint64_t *peer_epoch);

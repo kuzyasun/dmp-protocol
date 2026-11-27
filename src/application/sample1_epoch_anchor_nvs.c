@@ -1,5 +1,7 @@
 #include "sample1_epoch_anchor_nvs.h"
 
+#include "../core/little_endian.h"
+
 #include <string.h>
 
 #include "dmp/integrity.h"
@@ -29,40 +31,6 @@ typedef struct {
     uint64_t pending_epoch;
 } anchor_record_state;
 
-static void encode_u32_le(uint8_t *out, uint32_t value)
-{
-    out[0] = (uint8_t)(value & 0xFFU);
-    out[1] = (uint8_t)((value >> 8U) & 0xFFU);
-    out[2] = (uint8_t)((value >> 16U) & 0xFFU);
-    out[3] = (uint8_t)((value >> 24U) & 0xFFU);
-}
-
-static uint32_t decode_u32_le(const uint8_t *in)
-{
-    return ((uint32_t)in[0]) |
-           (((uint32_t)in[1]) << 8U) |
-           (((uint32_t)in[2]) << 16U) |
-           (((uint32_t)in[3]) << 24U);
-}
-
-static void encode_u64_le(uint8_t *out, uint64_t value)
-{
-    size_t i;
-    for (i = 0U; i < 8U; ++i) {
-        out[i] = (uint8_t)((value >> (i * 8U)) & 0xFFU);
-    }
-}
-
-static uint64_t decode_u64_le(const uint8_t *in)
-{
-    uint64_t value = 0U;
-    size_t i;
-    for (i = 0U; i < 8U; ++i) {
-        value |= ((uint64_t)in[i]) << (i * 8U);
-    }
-    return value;
-}
-
 static bool encode_state(uint8_t out[ANCHOR_RECORD_V1_BYTES],
                          dmp_sample1_principal principal,
                          const anchor_record_state *state)
@@ -81,22 +49,22 @@ static bool encode_state(uint8_t out[ANCHOR_RECORD_V1_BYTES],
 
     (void)memset(out, 0, ANCHOR_RECORD_V1_BYTES);
     (void)memcpy(&out[ANCHOR_OFFSET_MAGIC], g_anchor_magic, sizeof(g_anchor_magic));
-    encode_u32_le(&out[ANCHOR_OFFSET_VERSION], ANCHOR_RECORD_V1_VERSION);
+    dmp_store_le32(&out[ANCHOR_OFFSET_VERSION], ANCHOR_RECORD_V1_VERSION);
     if (state->has_floor) {
         flags |= ANCHOR_FLAG_HAS_FLOOR;
     }
     if (state->is_pending) {
         flags |= ANCHOR_FLAG_PENDING;
     }
-    encode_u32_le(&out[ANCHOR_OFFSET_FLAGS], flags);
-    encode_u32_le(&out[ANCHOR_OFFSET_NAMESPACE], principal.namespace_id);
-    encode_u32_le(&out[ANCHOR_OFFSET_ORIGIN], principal.origin_id);
-    encode_u64_le(&out[ANCHOR_OFFSET_FLOOR], state->floor);
-    encode_u64_le(&out[ANCHOR_OFFSET_PENDING], state->pending_epoch);
+    dmp_store_le32(&out[ANCHOR_OFFSET_FLAGS], flags);
+    dmp_store_le32(&out[ANCHOR_OFFSET_NAMESPACE], principal.namespace_id);
+    dmp_store_le32(&out[ANCHOR_OFFSET_ORIGIN], principal.origin_id);
+    dmp_store_le64(&out[ANCHOR_OFFSET_FLOOR], state->floor);
+    dmp_store_le64(&out[ANCHOR_OFFSET_PENDING], state->pending_epoch);
     if (dmp_crc32c((dmp_bytes){ out, ANCHOR_OFFSET_CRC32C }, &crc) != DMP_OK) {
         return false;
     }
-    encode_u32_le(&out[ANCHOR_OFFSET_CRC32C], crc);
+    dmp_store_le32(&out[ANCHOR_OFFSET_CRC32C], crc);
     return true;
 }
 
@@ -113,13 +81,13 @@ static bool decode_state(const uint8_t in[ANCHOR_RECORD_V1_BYTES],
 
     if (in == NULL || state == NULL ||
         memcmp(&in[ANCHOR_OFFSET_MAGIC], g_anchor_magic, sizeof(g_anchor_magic)) != 0 ||
-        decode_u32_le(&in[ANCHOR_OFFSET_VERSION]) != ANCHOR_RECORD_V1_VERSION ||
+        dmp_load_le32(&in[ANCHOR_OFFSET_VERSION]) != ANCHOR_RECORD_V1_VERSION ||
         dmp_crc32c((dmp_bytes){ in, ANCHOR_OFFSET_CRC32C }, &crc) != DMP_OK ||
-        crc != decode_u32_le(&in[ANCHOR_OFFSET_CRC32C])) {
+        crc != dmp_load_le32(&in[ANCHOR_OFFSET_CRC32C])) {
         return false;
     }
 
-    flags = decode_u32_le(&in[ANCHOR_OFFSET_FLAGS]);
+    flags = dmp_load_le32(&in[ANCHOR_OFFSET_FLAGS]);
     if ((flags & ~(uint32_t)(ANCHOR_FLAG_HAS_FLOOR | ANCHOR_FLAG_PENDING)) != 0U) {
         return false;
     }
@@ -129,16 +97,16 @@ static bool decode_state(const uint8_t in[ANCHOR_RECORD_V1_BYTES],
         }
     }
 
-    ns = decode_u32_le(&in[ANCHOR_OFFSET_NAMESPACE]);
-    origin = decode_u32_le(&in[ANCHOR_OFFSET_ORIGIN]);
+    ns = dmp_load_le32(&in[ANCHOR_OFFSET_NAMESPACE]);
+    origin = dmp_load_le32(&in[ANCHOR_OFFSET_ORIGIN]);
     if (ns != expected_principal.namespace_id || origin != expected_principal.origin_id) {
         return false;
     }
 
     decoded.has_floor = (flags & ANCHOR_FLAG_HAS_FLOOR) != 0U;
     decoded.is_pending = (flags & ANCHOR_FLAG_PENDING) != 0U;
-    decoded.floor = decode_u64_le(&in[ANCHOR_OFFSET_FLOOR]);
-    decoded.pending_epoch = decode_u64_le(&in[ANCHOR_OFFSET_PENDING]);
+    decoded.floor = dmp_load_le64(&in[ANCHOR_OFFSET_FLOOR]);
+    decoded.pending_epoch = dmp_load_le64(&in[ANCHOR_OFFSET_PENDING]);
     if ((decoded.has_floor && decoded.floor == 0U) ||
         (!decoded.has_floor && decoded.floor != 0U) ||
         (decoded.is_pending && decoded.pending_epoch == 0U) ||
