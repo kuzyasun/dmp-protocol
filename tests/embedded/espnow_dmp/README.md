@@ -108,9 +108,11 @@ active manifest.
 
 The runner captures integrated heap, provider, static object and task stack counters on the S3
 and all three C3 boards after DMP workload, then after each raw ESP-NOW size. Resource deltas are
-relative to that connected-DMP baseline. The S3 controller includes a 1470-byte static test probe
-buffer, reported as `raw_mtu_probe_buffer_bytes` and included in `qualification_static_bytes`.
-The C3 receivers do not allocate this transmit-only buffer and report zero bytes for it.
+relative to that connected-DMP baseline. Both targets report zero dedicated probe buffer bytes
+in `raw_mtu_probe_buffer_bytes`. The S3 controller builds the probe in the 4096-byte command
+scratch already counted in `qualification_static_bytes`. ESP-NOW releases the scratch on return
+from the send call. The delayed completion reads the saved probe length and sequence. The
+`raw_mtu_probe_tx_capacity_bytes` counter reports 1470 on S3 and zero on the C3 receivers.
 The active authenticated DMP profile remains 256 bytes decoded Core / 263 bytes encoded Stream R,
 with 128-byte Service-2 chunks. The 1470-byte sweep proves link payload delivery and samples the
 integrated application under that traffic; it does not qualify a larger protected DMP chunk or

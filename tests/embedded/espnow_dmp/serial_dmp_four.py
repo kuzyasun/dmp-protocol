@@ -932,12 +932,20 @@ def run_dmp_four(
                         start_index=start_index,
                     )
                     checked = validate_resources_event(event, target, session)
-                    expected_probe_buffer_bytes = 1470 if target == "esp32s3" else 0
-                    if checked.get("raw_mtu_probe_buffer_bytes") != expected_probe_buffer_bytes:
+                    expected_probe_capacity = (
+                        checked["espnow_v2_payload_mtu_bytes"] if target == "esp32s3" else 0
+                    )
+                    dedicated_bytes = checked.get("raw_mtu_probe_buffer_bytes")
+                    if type(dedicated_bytes) is not int or dedicated_bytes != 0:
                         raise DmpTestError(
-                            f"{side} reported raw MTU test buffer size "
-                            f"{checked.get('raw_mtu_probe_buffer_bytes')}; "
-                            f"expected {expected_probe_buffer_bytes} bytes for {target}"
+                            f"{side} reported {dedicated_bytes!r} dedicated raw MTU probe bytes, "
+                            f"expected 0 for {target}"
+                        )
+                    capacity = checked.get("raw_mtu_probe_tx_capacity_bytes")
+                    if type(capacity) is not int or capacity != expected_probe_capacity:
+                        raise DmpTestError(
+                            f"{side} reported {capacity!r} raw MTU probe TX capacity bytes, "
+                            f"expected {expected_probe_capacity} for {target}"
                         )
                     board_samples[side] = checked
                 resource_snapshots.append({

@@ -292,16 +292,17 @@ static portMUX_TYPE g_callback_diag_mux = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t g_rx_callback_count;
 static uint32_t g_rx_callback_queue_drops;
 #if CONFIG_IDF_TARGET_ESP32S3
-static uint8_t g_raw_mtu_probe_buffer[QUAL_ESPNOW_V2_PAYLOAD_MTU_BYTES];
-#define QUAL_RAW_MTU_PROBE_BUFFER_BYTES QUAL_ESPNOW_V2_PAYLOAD_MTU_BYTES
+#define QUAL_RAW_MTU_PROBE_TX_CAPACITY_BYTES QUAL_ESPNOW_V2_PAYLOAD_MTU_BYTES
 #else
-#define QUAL_RAW_MTU_PROBE_BUFFER_BYTES 0U
+#define QUAL_RAW_MTU_PROBE_TX_CAPACITY_BYTES 0U
 #endif
 /* The command owner consumes entropy synchronously and DATA admission copies
- * the transfer input. Adapter completion uses its own frame buffer. */
+ * the transfer input. ESP-NOW consumes the raw probe bytes by send return. */
 static uint8_t g_command_scratch[QUAL_MAX_PAYLOAD_BYTES];
 _Static_assert(QUAL_ENTROPY_DIAGNOSTIC_BYTES <= sizeof(g_command_scratch),
                "Command scratch must fit the entropy diagnostic");
+_Static_assert(QUAL_RAW_MTU_PROBE_TX_CAPACITY_BYTES <= sizeof(g_command_scratch),
+               "Command scratch must fit the raw ESP-NOW MTU probe");
 static uint16_t g_entropy_bucket_counts[QUAL_ENTROPY_BUCKETS];
 static portMUX_TYPE g_provider_alloc_mux = portMUX_INITIALIZER_UNLOCKED;
 static size_t g_provider_live_requested_bytes;
@@ -530,7 +531,7 @@ static size_t qualification_static_storage_bytes(void)
            sizeof(g_stream_tx) + sizeof(g_stream_rx) +
            sizeof(g_assemblies) + sizeof(g_tombstones) +
            sizeof(g_assembly_payload) + sizeof(g_assembly_metadata) +
-           sizeof(g_data_staging) + sizeof(g_data_frame) + QUAL_RAW_MTU_PROBE_BUFFER_BYTES +
+           sizeof(g_data_staging) + sizeof(g_data_frame) +
            sizeof(g_command_scratch) +
            sizeof(g_sample_endpoint) + sizeof(g_sample_anchor) +
            sizeof(g_sample_store) +
@@ -605,7 +606,7 @@ static void report_resources(void)
            "\"heap_spiram_free_bytes\":%zu,\"heap_spiram_min_free_bytes\":%zu,"
            "\"heap_spiram_largest_block_bytes\":%zu,"
            "\"qualification_static_bytes\":%zu,\"qualification_dynamic_object_bytes\":%zu,"
-           "\"raw_mtu_probe_buffer_bytes\":%u,"
+           "\"raw_mtu_probe_buffer_bytes\":0,\"raw_mtu_probe_tx_capacity_bytes\":%u,"
            "\"provider_live_requested_bytes\":%zu,\"provider_peak_requested_bytes\":%zu,"
            "\"provider_largest_allocation_bytes\":%zu,\"provider_retained_bytes\":%zu,"
            "\"provider_scratch_limit_bytes\":%u,\"provider_retained_limit_bytes\":%u,"
@@ -619,7 +620,7 @@ static void report_resources(void)
            internal_free, internal_min, internal_largest, internal_used_since_ready,
            spiram_free, spiram_min, spiram_largest,
            qualification_static_storage_bytes(), qualification_dynamic_object_bytes(),
-           (unsigned)QUAL_RAW_MTU_PROBE_BUFFER_BYTES,
+           (unsigned)QUAL_RAW_MTU_PROBE_TX_CAPACITY_BYTES,
            provider_live, provider_peak, provider_largest,
            g_provider != NULL ? dmp_provider_retained(g_provider) : 0U,
            (unsigned)DMP_PROVIDER_SCRATCH_MAX, (unsigned)DMP_PROVIDER_RETAINED_MAX,
@@ -1097,11 +1098,13 @@ static bool init_dmp_stack(const char *profile_name)
         provider_ports.scratch_limit = DMP_PROVIDER_SCRATCH_MAX;
         provider_ports.retained_limit = DMP_PROVIDER_RETAINED_MAX;
 
-        g_provider = (dmp_provider *)calloc(1U, dmp_provider_size());
-        if (g_provider == NULL || dmp_provider_setup(g_provider, &provider_ports) != DMP_PROVIDER_OK) {
+        dmp_provider *provider = (dmp_provider *)calloc(1U, dmp_provider_size());
+        if (provider == NULL || dmp_provider_setup(provider, &provider_ports) != DMP_PROVIDER_OK) {
+            free(provider);
             ESP_LOGE(TAG, "dmp_provider_setup failed");
             return false;
         }
+        g_provider = provider;
     }
 
     /* Transport setup - caps set to manifest encoded MTU 263 */
@@ -2061,13 +2064,13 @@ static void trigger_raw_mtu_probe(uint32_t peer_idx, size_t payload_bytes,
         return;
     }
     if (payload_bytes < QUAL_RAW_MTU_PROBE_HEADER_BYTES ||
-        payload_bytes > QUAL_ESPNOW_V2_PAYLOAD_MTU_BYTES || probe_sequence == 0U) {
+        payload_bytes > QUAL_RAW_MTU_PROBE_TX_CAPACITY_BYTES || probe_sequence == 0U) {
         printf("{\"event\":\"raw_mtu_probe_failed\",\"session\":\"%s\","
                "\"peer_handle\":%u,\"reason\":\"invalid-payload-size-or-sequence\","
                "\"raw_payload_bytes\":%u,\"v2_limit\":%u,"
                "\"authenticated\":false}\n",
                session, (unsigned)peer_idx, (unsigned)payload_bytes,
-               QUAL_ESPNOW_V2_PAYLOAD_MTU_BYTES);
+               QUAL_RAW_MTU_PROBE_TX_CAPACITY_BYTES);
         return;
     }
     if (g_state.tx_live) {
@@ -2077,20 +2080,19 @@ static void trigger_raw_mtu_probe(uint32_t peer_idx, size_t payload_bytes,
         return;
     }
 
-    memcpy(g_raw_mtu_probe_buffer, RAW_MTU_PROBE_MAGIC, sizeof(RAW_MTU_PROBE_MAGIC));
-    memcpy(g_raw_mtu_probe_buffer + 8U, g_state.session_token, QUAL_SESSION_BYTES);
-    g_raw_mtu_probe_buffer[16] = (uint8_t)(payload_bytes & 0xffU);
-    g_raw_mtu_probe_buffer[17] = (uint8_t)((payload_bytes >> 8U) & 0xffU);
-    g_raw_mtu_probe_buffer[18] = (uint8_t)(probe_sequence & 0xffU);
-    g_raw_mtu_probe_buffer[19] = (uint8_t)((probe_sequence >> 8U) & 0xffU);
-    g_raw_mtu_probe_buffer[20] = (uint8_t)((probe_sequence >> 16U) & 0xffU);
-    g_raw_mtu_probe_buffer[21] = (uint8_t)((probe_sequence >> 24U) & 0xffU);
+    uint8_t *probe = g_command_scratch;
+    memcpy(probe, RAW_MTU_PROBE_MAGIC, sizeof(RAW_MTU_PROBE_MAGIC));
+    memcpy(probe + 8U, g_state.session_token, QUAL_SESSION_BYTES);
+    probe[16] = (uint8_t)(payload_bytes & 0xffU);
+    probe[17] = (uint8_t)((payload_bytes >> 8U) & 0xffU);
+    probe[18] = (uint8_t)(probe_sequence & 0xffU);
+    probe[19] = (uint8_t)((probe_sequence >> 8U) & 0xffU);
+    probe[20] = (uint8_t)((probe_sequence >> 16U) & 0xffU);
+    probe[21] = (uint8_t)((probe_sequence >> 24U) & 0xffU);
     for (size_t i = QUAL_RAW_MTU_PROBE_HEADER_BYTES; i < payload_bytes; ++i) {
         size_t pattern_index = i - QUAL_RAW_MTU_PROBE_HEADER_BYTES;
-        g_raw_mtu_probe_buffer[i] = (uint8_t)((pattern_index * 31U +
-                                               probe_sequence * 17U +
-                                               g_state.session_token[pattern_index % QUAL_SESSION_BYTES]) &
-                                              0xffU);
+        probe[i] = (uint8_t)((pattern_index * 31U + probe_sequence * 17U +
+                              g_state.session_token[pattern_index % QUAL_SESSION_BYTES]) & 0xffU);
     }
 
     g_state.tx_live = true;
@@ -2102,7 +2104,8 @@ static void trigger_raw_mtu_probe(uint32_t peer_idx, size_t payload_bytes,
     g_state.current_tx_owner = NULL;
     g_state.current_tx_len = payload_bytes;
     memcpy(g_state.current_tx_mac, peer->mac, sizeof(g_state.current_tx_mac));
-    esp_err_t err = esp_now_send(peer->mac, g_raw_mtu_probe_buffer, payload_bytes);
+    /* Completion reports the saved length and sequence after scratch is reused. */
+    esp_err_t err = esp_now_send(peer->mac, probe, payload_bytes);
     if (err != ESP_OK) {
         g_state.tx_live = false;
         g_state.current_tx_raw_mtu_probe = false;

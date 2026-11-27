@@ -153,9 +153,10 @@ class EspNowDmpStub:
                 "heap_spiram_free_bytes": 0,
                 "heap_spiram_min_free_bytes": 0,
                 "heap_spiram_largest_block_bytes": 0,
-                "qualification_static_bytes": 40000 + (1470 if self.target == "esp32s3" else 0),
+                "qualification_static_bytes": 40000,
                 "qualification_dynamic_object_bytes": 3000,
-                "raw_mtu_probe_buffer_bytes": 1470 if self.target == "esp32s3" else 0,
+                "raw_mtu_probe_buffer_bytes": 0,
+                "raw_mtu_probe_tx_capacity_bytes": 1470 if self.target == "esp32s3" else 0,
                 "provider_live_requested_bytes": 1000,
                 "provider_peak_requested_bytes": 12000,
                 "provider_largest_allocation_bytes": 8192,
@@ -1416,19 +1417,12 @@ class TestRunnerStub(unittest.TestCase):
             set(result["raw_mtu_resource_snapshots"][0]["boards"]),
             {"s3", "c3_0", "c3_1", "c3_2"},
         )
-        self.assertEqual(
-            result["raw_mtu_resource_snapshots"][0]["boards"]["s3"][
-                "raw_mtu_probe_buffer_bytes"
-            ],
-            1470,
-        )
-        for peer_index in range(3):
-            self.assertEqual(
-                result["raw_mtu_resource_snapshots"][0]["boards"][f"c3_{peer_index}"][
-                    "raw_mtu_probe_buffer_bytes"
-                ],
-                0,
-            )
+        for snapshot in result["raw_mtu_resource_snapshots"]:
+            for board, resource in snapshot["boards"].items():
+                self.assertEqual(resource["raw_mtu_probe_buffer_bytes"], 0)
+                self.assertEqual(
+                    resource["raw_mtu_probe_tx_capacity_bytes"], 1470 if board == "s3" else 0
+                )
         self.assertEqual(
             result["raw_mtu_resource_changes"][-1]["changes_from_connected_dmp_baseline"]["c3_2"][
                 "internal_heap_free_bytes_change"

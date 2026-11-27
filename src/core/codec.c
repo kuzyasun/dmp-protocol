@@ -1,4 +1,4 @@
-#include "dmp/core.h"
+#include "codec_internal.h"
 
 #include "byte_span.h"
 #include "extension_values.h"
@@ -444,11 +444,18 @@ static void emit_header(const dmp_frame_spec *f, uint8_t *out, size_t h)
     (void)at; (void)h;
 }
 
+typedef enum {
+    ENCODE_FRAME,
+    ENCODE_HEADER,
+    MEASURE_HEADER
+} encode_mode;
+
 static dmp_status encode_common(const dmp_frame_spec *f, const dmp_core_limits *lim,
-                                dmp_buffer out, size_t *written, int header_only)
+                                dmp_buffer out, size_t *written, encode_mode mode)
 {
     size_t h = 0U, total = 0U, required;
     dmp_status st;
+    bool header_only = mode != ENCODE_FRAME;
     if (written == NULL) return DMP_INVALID_ARGUMENT;
     if (f != NULL && (dmp_ranges_overlap(written, sizeof *written, f, sizeof *f) ||
         dmp_ranges_overlap(written, sizeof *written, f->extensions.data, f->extensions.size) ||
@@ -463,10 +470,15 @@ static dmp_status encode_common(const dmp_frame_spec *f, const dmp_core_limits *
     st = encode_preflight(f, lim, &h, &total);
     if (st != DMP_OK) return st;
     required = header_only ? h : total;
-    if (out.capacity < required || (required != 0U && out.data == NULL)) return DMP_LIMIT_EXHAUSTED;
+    if (mode != MEASURE_HEADER &&
+        (out.capacity < required || (required != 0U && out.data == NULL))) return DMP_LIMIT_EXHAUSTED;
     if ((!header_only && f->payload.size != 0U && f->payload.data == NULL) ||
         f->trailer.size != ((f->fields.options & DMP_OPT_SECURITY) ? 16U : (f->fields.options & DMP_OPT_INTEGRITY) ? 4U : 0U) ||
         (!header_only && f->trailer.size != 0U && f->trailer.data == NULL)) return DMP_INVALID_ARGUMENT;
+    if (mode == MEASURE_HEADER) {
+        *written = h;
+        return DMP_OK;
+    }
     if (dmp_ranges_overlap(written, sizeof *written, out.data, out.capacity) ||
         dmp_ranges_overlap(written, sizeof *written, f, sizeof *f) ||
         dmp_ranges_overlap(written, sizeof *written, f->extensions.data, f->extensions.size) ||
@@ -486,10 +498,13 @@ static dmp_status encode_common(const dmp_frame_spec *f, const dmp_core_limits *
 }
 dmp_status dmp_core_encode_header(const dmp_frame_spec *f, const dmp_core_limits *lim,
                                   dmp_buffer out, size_t *written)
-{ return encode_common(f, lim, out, written, 1); }
+{ return encode_common(f, lim, out, written, ENCODE_HEADER); }
 dmp_status dmp_core_encode(const dmp_frame_spec *f, const dmp_core_limits *lim,
                            dmp_buffer out, size_t *written)
-{ return encode_common(f, lim, out, written, 0); }
+{ return encode_common(f, lim, out, written, ENCODE_FRAME); }
+dmp_status dmp_core_measure_header(const dmp_frame_spec *f, const dmp_core_limits *lim,
+                                   size_t *written)
+{ return encode_common(f, lim, (dmp_buffer){0}, written, MEASURE_HEADER); }
 
 dmp_status dmp_extension_next(dmp_bytes extensions, size_t *cursor,
                               dmp_extension_view *out)

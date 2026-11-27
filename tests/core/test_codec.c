@@ -1,5 +1,7 @@
 #include "dmp/core.h"
 
+#include "../../src/core/codec_internal.h"
+
 #include <stdio.h>
 #include <string.h>
 
@@ -170,6 +172,71 @@ static int test_encoder_preflight_and_header_placeholders(void)
     CHECK(written == 0U && memcmp(output, before, sizeof output) == 0);
     return 0;
 }
+
+static int measure_matches_encoding(const dmp_frame_spec *f, const dmp_core_limits *lim,
+                                    dmp_status expected, size_t expected_header)
+{
+    uint8_t out[DMP_MAX_HEADER_BYTES], before[DMP_MAX_HEADER_BYTES];
+    size_t measured = 99U, written = 99U;
+
+    memset(out, 0xa5, sizeof out);
+    memcpy(before, out, sizeof out);
+    CHECK(dmp_core_measure_header(f, lim, &measured) == expected);
+    CHECK(dmp_core_encode_header(f, lim, (dmp_buffer){out, sizeof out}, &written) == expected);
+    CHECK(measured == expected_header && written == expected_header);
+    CHECK(memcmp(out + written, before + written, sizeof out - written) == 0);
+    if (expected == DMP_OK) {
+        CHECK(out[1] == expected_header);
+    }
+    return 0;
+}
+
+static int test_validated_header_size(void)
+{
+    static const uint8_t service[] = {17U, 1U, 2U};
+    dmp_frame_spec f = {0};
+    dmp_core_limits lim = limits;
+    size_t overlapping_output = 99U;
+    uint8_t out[DMP_MAX_HEADER_BYTES];
+
+    f.fields.type = DMP_TYPE_DATA;
+    f.fields.options = DMP_OPT_SEQ | DMP_OPT_INTEGRITY;
+    f.fields.seq = 128U;
+    f.fields.integrity = 1U;
+    f.payload.size = 12U;
+    f.trailer.size = 4U;
+    lim.max_frame_bytes = 22U;
+    CHECK(measure_matches_encoding(&f, &lim, DMP_OK, 6U) == 0);
+    --lim.max_frame_bytes;
+    CHECK(measure_matches_encoding(&f, &lim, DMP_LIMIT_EXHAUSTED, 0U) == 0);
+
+    f.fields.options = DMP_OPT_SEQ | DMP_OPT_ROUTE | DMP_OPT_FRAG | DMP_OPT_SECURITY | DMP_OPT_EXT;
+    f.fields.route = (dmp_route_fields){1U, 15U, UINT32_MAX, UINT32_MAX - 1U};
+    f.fields.fragment = (dmp_fragment_fields){2U, 64U, 129U};
+    f.fields.security = (dmp_security_fields){1U, UINT32_MAX, (UINT64_C(1) << 24) - 1U};
+    f.extensions = (dmp_bytes){service, sizeof service};
+    f.payload.size = 1U;
+    f.trailer.size = 16U;
+    lim.max_frame_bytes = 50U;
+    CHECK(measure_matches_encoding(&f, &lim, DMP_OK, 33U) == 0);
+
+    --f.trailer.size;
+    CHECK(measure_matches_encoding(&f, &lim, DMP_INVALID_ARGUMENT, 0U) == 0);
+    --lim.max_frame_bytes;
+    CHECK(measure_matches_encoding(&f, &lim, DMP_LIMIT_EXHAUSTED, 0U) == 0);
+    --f.payload.size;
+    CHECK(measure_matches_encoding(&f, &lim, DMP_MALFORMED, 0U) == 0);
+
+    f.trailer.size = 16U;
+    f.payload = (dmp_bytes){(const uint8_t *)&overlapping_output, 1U};
+    ++lim.max_frame_bytes;
+    CHECK(dmp_core_measure_header(&f, &lim, &overlapping_output) == DMP_INVALID_ARGUMENT);
+    CHECK(dmp_core_encode_header(&f, &lim, (dmp_buffer){out, sizeof out},
+                                 &overlapping_output) == DMP_INVALID_ARGUMENT);
+    CHECK(overlapping_output == 99U);
+    return 0;
+}
+
 static int test_extension_iterator(void)
 {
     static const uint8_t ext[] = {0x80,0x02,0x00}; /* Raw tag 256, unknown safe ID 64. */
@@ -482,11 +549,13 @@ static int test_header_and_capacity_boundaries(void)
     f.extensions=(dmp_bytes){ext,252U};
     CHECK(dmp_core_encode(&f,&limits,(dmp_buffer){out,255U},&written)==DMP_OK);
     CHECK(written==255U && parse_ok(out,written,&v) && v.header.size==255U);
+    CHECK(measure_matches_encoding(&f, &limits, DMP_OK, DMP_MAX_HEADER_BYTES) == 0);
     memset(out,0xa5,sizeof out); memcpy(before,out,sizeof out);
     CHECK(dmp_core_encode(&f,&limits,(dmp_buffer){out,254U},&written)==DMP_LIMIT_EXHAUSTED);
     CHECK(written==0U && memcmp(out,before,sizeof out)==0);
     ext[1]=0xfa; f.extensions.size=253U;
     CHECK(rejects_both_encoders(&f,DMP_LIMIT_EXHAUSTED)==0);
+    CHECK(measure_matches_encoding(&f, &limits, DMP_LIMIT_EXHAUSTED, 0U) == 0);
     memset(&f,0,sizeof f);
     f.fields.type=DMP_TYPE_DATA; f.fields.options=DMP_OPT_SEQ|DMP_OPT_SECURITY;
     f.fields.security.cipher=1; f.trailer=(dmp_bytes){NULL,15U};
@@ -503,6 +572,7 @@ int main(void)
     CHECK(test_malformed_and_limits() == 0);
     CHECK(test_roles_and_safe_unknown() == 0);
     CHECK(test_encoder_preflight_and_header_placeholders() == 0);
+    CHECK(test_validated_header_size() == 0);
     CHECK(test_extension_iterator() == 0);
     CHECK(test_role_extension_precedence() == 0);
     CHECK(test_extension_structure_and_roles() == 0);
