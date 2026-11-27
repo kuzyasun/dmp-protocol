@@ -13,6 +13,11 @@ silicon, exercising:
 - Pure packet transport over native ESP-NOW on ESP-IDF v6.1.
 - Controllable roles via line-oriented JSON serial commands (`ROLE controller` vs `ROLE peer`).
 
+Both targets require the shared handshake admission registry
+(`DMP_HS_SHARED_ADMISSION_ONLY=ON`) and omit the private plaintext inspection API
+(`DMP_ENABLE_TEST_APIS=OFF`). The app applies these values when configuring new
+and existing build directories.
+
 > [!CAUTION]
 > **Test-Only Credentials**: The pre-shared key (PSK) and profile hashes compiled into
 > this qualification target are fixed and public. They are strictly for automated test

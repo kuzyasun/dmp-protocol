@@ -25,6 +25,12 @@ endif()
 set(SDKCONFIG_DEFAULTS
     "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults;${_dmp_target_defaults}")
 set(SDKCONFIG "${CMAKE_BINARY_DIR}/sdkconfig")
+# The qualifier uses shared admission for every peer. Set both values before
+# loading the DMP component, including when reconfiguring an existing build.
+set(DMP_ENABLE_TEST_APIS OFF CACHE BOOL
+    "Retain the private handshake plaintext inspection API" FORCE)
+set(DMP_HS_SHARED_ADMISSION_ONLY ON CACHE BOOL
+    "Require an external admission registry for SEC-1 handshakes" FORCE)
 set(DMP_ESP_NOW_QUAL_DIAGNOSTICS ON CACHE BOOL
     "Enable handshake failure-stage diagnostics in the ESP-NOW qualification image")
 get_filename_component(DMP_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)

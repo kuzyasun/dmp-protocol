@@ -65,12 +65,17 @@ typedef struct dmp_provider_ports {
 
 typedef struct dmp_provider dmp_provider;
 
+struct NoiseHandshakeState_s;
+struct NoiseCipherState_s;
+
 typedef struct dmp_provider_handshake {
-    uint64_t words[8];
+    uint32_t magic;
+    struct NoiseHandshakeState_s *state;
 } dmp_provider_handshake;
 
 typedef struct dmp_provider_cipher {
-    uint64_t words[4];
+    uint32_t magic;
+    struct NoiseCipherState_s *state;
 } dmp_provider_cipher;
 
 typedef struct dmp_provider_handshake_keys {

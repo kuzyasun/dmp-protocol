@@ -42,25 +42,7 @@ struct dmp_provider {
     dmp_provider_child children[DMP_PROVIDER_CHILD_SLOTS];
 };
 
-typedef struct dmp_provider_handshake_body {
-    uint32_t magic;
-    uint32_t secret_len;
-    NoiseHandshakeState *state;
-    uint8_t secret[DMP_PROVIDER_KEY_LEN];
-} dmp_provider_handshake_body;
-
-typedef struct dmp_provider_cipher_body {
-    uint32_t magic;
-    uint32_t reserved;
-    NoiseCipherState *state;
-} dmp_provider_cipher_body;
-
 static dmp_provider *g_active;
-
-_Static_assert(sizeof(dmp_provider_handshake_body) <= sizeof(dmp_provider_handshake),
-               "handshake object is smaller than its private body");
-_Static_assert(sizeof(dmp_provider_cipher_body) <= sizeof(dmp_provider_cipher),
-               "cipher object is smaller than its private body");
 
 static void wipe(void *data, size_t size)
 {
@@ -73,22 +55,6 @@ static int provider_live(const dmp_provider *provider)
 {
     return provider != NULL && provider->magic == DMP_PROVIDER_MAGIC &&
            provider->ready && g_active == provider;
-}
-
-static dmp_provider_handshake_body *handshake_body(dmp_provider_handshake *handshake)
-{
-    return (dmp_provider_handshake_body *)handshake;
-}
-
-static const dmp_provider_handshake_body *handshake_body_const(
-    const dmp_provider_handshake *handshake)
-{
-    return (const dmp_provider_handshake_body *)handshake;
-}
-
-static dmp_provider_cipher_body *cipher_body(dmp_provider_cipher *cipher)
-{
-    return (dmp_provider_cipher_body *)cipher;
 }
 
 static int supported_suite(const char *protocol_name)
@@ -443,7 +409,6 @@ dmp_provider_status dmp_provider_handshake_open(
     dmp_provider *provider, dmp_provider_handshake *handshake,
     const char *protocol_name, int role, const dmp_provider_handshake_keys *keys)
 {
-    dmp_provider_handshake_body *body;
     NoiseHandshakeState *state = NULL;
     NoiseDHState *static_dh;
     int noise_role = 0;
@@ -524,13 +489,8 @@ dmp_provider_status dmp_provider_handshake_open(
     if (!register_child(provider, handshake, sizeof(*handshake))) {
         return fail_handshake(provider, handshake, state, DMP_PROVIDER_NO_MEMORY);
     }
-    body = handshake_body(handshake);
-    body->magic = DMP_PROVIDER_HANDSHAKE_MAGIC;
-    body->state = state;
-    if (needs_psk) {
-        memcpy(body->secret, keys->psk, DMP_PROVIDER_KEY_LEN);
-        body->secret_len = DMP_PROVIDER_KEY_LEN;
-    }
+    handshake->magic = DMP_PROVIDER_HANDSHAKE_MAGIC;
+    handshake->state = state;
     return DMP_PROVIDER_OK;
 }
 
@@ -539,7 +499,6 @@ dmp_provider_status dmp_provider_handshake_write(
     const uint8_t *payload, size_t payload_len, uint8_t *message,
     size_t message_cap, size_t *message_len)
 {
-    dmp_provider_handshake_body *body;
     NoiseBuffer message_buffer;
     NoiseBuffer payload_buffer;
     uint8_t empty = 0U;
@@ -551,8 +510,7 @@ dmp_provider_status dmp_provider_handshake_write(
         (payload == NULL && payload_len != 0U)) {
         return DMP_PROVIDER_INVALID;
     }
-    body = handshake_body(handshake);
-    if (body->magic != DMP_PROVIDER_HANDSHAKE_MAGIC || body->state == NULL) {
+    if (handshake->magic != DMP_PROVIDER_HANDSHAKE_MAGIC || handshake->state == NULL) {
         return DMP_PROVIDER_INVALID;
     }
     provider->entropy_failed = 0;
@@ -560,7 +518,7 @@ dmp_provider_status dmp_provider_handshake_write(
     payload_bytes = payload_len == 0U ? &empty : payload;
     noise_buffer_set_output(message_buffer, message, message_cap);
     noise_buffer_set_input(payload_buffer, (uint8_t *)payload_bytes, payload_len);
-    error = noise_handshakestate_write_message(body->state, &message_buffer, &payload_buffer);
+    error = noise_handshakestate_write_message(handshake->state, &message_buffer, &payload_buffer);
     if (error != NOISE_ERROR_NONE) {
         wipe_output(message, message_cap, message_len);
         return map_noise(provider, error);
@@ -574,7 +532,6 @@ dmp_provider_status dmp_provider_handshake_read(
     const uint8_t *message, size_t message_len, uint8_t *payload,
     size_t payload_cap, size_t *payload_len)
 {
-    dmp_provider_handshake_body *body;
     NoiseBuffer message_buffer;
     NoiseBuffer payload_buffer;
     uint8_t message_copy[512];
@@ -585,8 +542,7 @@ dmp_provider_status dmp_provider_handshake_read(
         message_len > sizeof(message_copy) || payload_cap == 0U) {
         return DMP_PROVIDER_INVALID;
     }
-    body = handshake_body(handshake);
-    if (body->magic != DMP_PROVIDER_HANDSHAKE_MAGIC || body->state == NULL) {
+    if (handshake->magic != DMP_PROVIDER_HANDSHAKE_MAGIC || handshake->state == NULL) {
         return DMP_PROVIDER_INVALID;
     }
     provider->entropy_failed = 0;
@@ -596,7 +552,7 @@ dmp_provider_status dmp_provider_handshake_read(
     }
     noise_buffer_set_input(message_buffer, message_copy, message_len);
     noise_buffer_set_output(payload_buffer, payload, payload_cap);
-    error = noise_handshakestate_read_message(body->state, &message_buffer, &payload_buffer);
+    error = noise_handshakestate_read_message(handshake->state, &message_buffer, &payload_buffer);
     wipe(message_copy, sizeof(message_copy));
     if (error != NOISE_ERROR_NONE) {
         wipe_output(payload, payload_cap, payload_len);
@@ -609,20 +565,18 @@ dmp_provider_status dmp_provider_handshake_read(
 dmp_provider_status dmp_provider_handshake_hash(
     dmp_provider *provider, const dmp_provider_handshake *handshake, uint8_t hash[32])
 {
-    const dmp_provider_handshake_body *body;
     int error;
 
     if (!provider_live(provider) || handshake == NULL || hash == NULL) {
         return DMP_PROVIDER_INVALID;
     }
-    body = handshake_body_const(handshake);
-    if (body->magic != DMP_PROVIDER_HANDSHAKE_MAGIC || body->state == NULL) {
+    if (handshake->magic != DMP_PROVIDER_HANDSHAKE_MAGIC || handshake->state == NULL) {
         return DMP_PROVIDER_INVALID;
     }
-    error = noise_handshakestate_get_handshake_hash(body->state, hash, DMP_PROVIDER_HASH_LEN);
+    error = noise_handshakestate_get_handshake_hash(handshake->state, hash, DMP_PROVIDER_HASH_LEN);
     if (error != NOISE_ERROR_NONE) {
         wipe(hash, DMP_PROVIDER_HASH_LEN);
-        return map_noise((dmp_provider *)provider, error);
+        return map_noise(provider, error);
     }
     return DMP_PROVIDER_OK;
 }
@@ -631,23 +585,21 @@ dmp_provider_status dmp_provider_handshake_remote_public(
     dmp_provider *provider, const dmp_provider_handshake *handshake,
     uint8_t public_key[32])
 {
-    const dmp_provider_handshake_body *body;
     NoiseDHState *remote;
     int error;
 
     if (!provider_live(provider) || handshake == NULL || public_key == NULL) {
         return DMP_PROVIDER_INVALID;
     }
-    body = handshake_body_const(handshake);
-    if (body->magic != DMP_PROVIDER_HANDSHAKE_MAGIC || body->state == NULL) {
+    if (handshake->magic != DMP_PROVIDER_HANDSHAKE_MAGIC || handshake->state == NULL) {
         wipe(public_key, DMP_PROVIDER_KEY_LEN);
         return DMP_PROVIDER_INVALID;
     }
-    if (noise_handshakestate_has_remote_public_key(body->state) == 0) {
+    if (noise_handshakestate_has_remote_public_key(handshake->state) == 0) {
         wipe(public_key, DMP_PROVIDER_KEY_LEN);
         return DMP_PROVIDER_REJECTED;
     }
-    remote = noise_handshakestate_get_remote_public_key_dh(body->state);
+    remote = noise_handshakestate_get_remote_public_key_dh(handshake->state);
     if (remote == NULL) {
         wipe(public_key, DMP_PROVIDER_KEY_LEN);
         return DMP_PROVIDER_REJECTED;
@@ -664,9 +616,6 @@ dmp_provider_status dmp_provider_handshake_split(
     dmp_provider *provider, dmp_provider_handshake *handshake,
     dmp_provider_cipher *send, dmp_provider_cipher *receive)
 {
-    dmp_provider_handshake_body *body;
-    dmp_provider_cipher_body *send_body;
-    dmp_provider_cipher_body *receive_body;
     NoiseCipherState *send_state = NULL;
     NoiseCipherState *receive_state = NULL;
     int error;
@@ -674,16 +623,15 @@ dmp_provider_status dmp_provider_handshake_split(
     if (!provider_live(provider) || handshake == NULL || send == NULL || receive == NULL) {
         return DMP_PROVIDER_INVALID;
     }
-    body = handshake_body(handshake);
-    if (body->magic != DMP_PROVIDER_HANDSHAKE_MAGIC || body->state == NULL) {
+    if (handshake->magic != DMP_PROVIDER_HANDSHAKE_MAGIC || handshake->state == NULL) {
         return DMP_PROVIDER_INVALID;
     }
     wipe(send, sizeof(*send));
     wipe(receive, sizeof(*receive));
-    if (noise_handshakestate_get_action(body->state) != NOISE_ACTION_SPLIT) {
+    if (noise_handshakestate_get_action(handshake->state) != NOISE_ACTION_SPLIT) {
         return DMP_PROVIDER_REJECTED;
     }
-    error = noise_handshakestate_split(body->state, &send_state, &receive_state);
+    error = noise_handshakestate_split(handshake->state, &send_state, &receive_state);
     if (error != NOISE_ERROR_NONE || send_state == NULL || receive_state == NULL) {
         if (send_state != NULL) {
             (void)noise_cipherstate_free(send_state);
@@ -703,29 +651,24 @@ dmp_provider_status dmp_provider_handshake_split(
         wipe(receive, sizeof(*receive));
         return DMP_PROVIDER_NO_MEMORY;
     }
-    send_body = cipher_body(send);
-    receive_body = cipher_body(receive);
-    send_body->magic = DMP_PROVIDER_CIPHER_MAGIC;
-    send_body->state = send_state;
-    receive_body->magic = DMP_PROVIDER_CIPHER_MAGIC;
-    receive_body->state = receive_state;
+    send->magic = DMP_PROVIDER_CIPHER_MAGIC;
+    send->state = send_state;
+    receive->magic = DMP_PROVIDER_CIPHER_MAGIC;
+    receive->state = receive_state;
     return DMP_PROVIDER_OK;
 }
 
 dmp_provider_status dmp_provider_handshake_close(dmp_provider *provider,
                                                 dmp_provider_handshake *handshake)
 {
-    dmp_provider_handshake_body *body;
-
     if (!provider_live(provider) || handshake == NULL) {
         return DMP_PROVIDER_INVALID;
     }
-    body = handshake_body(handshake);
-    if (body->magic != DMP_PROVIDER_HANDSHAKE_MAGIC) {
+    if (handshake->magic != DMP_PROVIDER_HANDSHAKE_MAGIC) {
         return DMP_PROVIDER_INVALID;
     }
-    if (body->state != NULL) {
-        (void)noise_handshakestate_free(body->state);
+    if (handshake->state != NULL) {
+        (void)noise_handshakestate_free(handshake->state);
     }
     unregister_child(provider, handshake);
     wipe(handshake, sizeof(*handshake));
@@ -736,7 +679,6 @@ dmp_provider_status dmp_provider_cipher_from_key(
     dmp_provider *provider, dmp_provider_cipher *cipher, const uint8_t *key,
     size_t key_len)
 {
-    dmp_provider_cipher_body *body;
     NoiseCipherState *state = NULL;
     int error;
 
@@ -767,9 +709,8 @@ dmp_provider_status dmp_provider_cipher_from_key(
         (void)noise_cipherstate_free(state);
         return DMP_PROVIDER_NO_MEMORY;
     }
-    body = cipher_body(cipher);
-    body->magic = DMP_PROVIDER_CIPHER_MAGIC;
-    body->state = state;
+    cipher->magic = DMP_PROVIDER_CIPHER_MAGIC;
+    cipher->state = state;
     return DMP_PROVIDER_OK;
 }
 
@@ -778,7 +719,6 @@ dmp_provider_status dmp_provider_cipher_encrypt(
     const uint8_t *aad, size_t aad_len, uint8_t *buffer, size_t plaintext_len,
     size_t buffer_cap, size_t *out_len)
 {
-    dmp_provider_cipher_body *body;
     NoiseBuffer noise_buffer;
     int error;
 
@@ -786,18 +726,17 @@ dmp_provider_status dmp_provider_cipher_encrypt(
         (aad == NULL && aad_len != 0U) || packet_number == UINT64_MAX) {
         return DMP_PROVIDER_INVALID;
     }
-    body = cipher_body(cipher);
-    if (body->magic != DMP_PROVIDER_CIPHER_MAGIC || body->state == NULL) {
+    if (cipher->magic != DMP_PROVIDER_CIPHER_MAGIC || cipher->state == NULL) {
         return DMP_PROVIDER_INVALID;
     }
     *out_len = 0U;
-    error = noise_cipherstate_set_nonce(body->state, packet_number);
+    error = noise_cipherstate_set_nonce(cipher->state, packet_number);
     if (error != NOISE_ERROR_NONE) {
         wipe_output(buffer, buffer_cap, out_len);
         return map_noise(provider, error);
     }
     noise_buffer_set_inout(noise_buffer, buffer, plaintext_len, buffer_cap);
-    error = noise_cipherstate_encrypt_with_ad(body->state, aad, aad_len, &noise_buffer);
+    error = noise_cipherstate_encrypt_with_ad(cipher->state, aad, aad_len, &noise_buffer);
     if (error != NOISE_ERROR_NONE) {
         wipe_output(buffer, buffer_cap, out_len);
         return map_noise(provider, error);
@@ -811,7 +750,6 @@ dmp_provider_status dmp_provider_cipher_decrypt(
     const uint8_t *aad, size_t aad_len, uint8_t *buffer, size_t cipher_len,
     size_t buffer_cap, size_t *out_len)
 {
-    dmp_provider_cipher_body *body;
     NoiseBuffer noise_buffer;
     int error;
 
@@ -820,8 +758,7 @@ dmp_provider_status dmp_provider_cipher_decrypt(
         cipher_len > buffer_cap) {
         return DMP_PROVIDER_INVALID;
     }
-    body = cipher_body(cipher);
-    if (body->magic != DMP_PROVIDER_CIPHER_MAGIC || body->state == NULL) {
+    if (cipher->magic != DMP_PROVIDER_CIPHER_MAGIC || cipher->state == NULL) {
         return DMP_PROVIDER_INVALID;
     }
     *out_len = 0U;
@@ -829,7 +766,7 @@ dmp_provider_status dmp_provider_cipher_decrypt(
     /* Explicit packet number. The saved monotonic counter is restored and a
      * failed tag does not commit a receive. */
     error = noise_cipherstate_decrypt_with_ad_at_nonce(
-        body->state, packet_number, aad, aad_len, &noise_buffer);
+        cipher->state, packet_number, aad, aad_len, &noise_buffer);
     if (error != NOISE_ERROR_NONE) {
         wipe_output(buffer, buffer_cap, out_len);
         return map_noise(provider, error);
@@ -841,17 +778,14 @@ dmp_provider_status dmp_provider_cipher_decrypt(
 dmp_provider_status dmp_provider_cipher_close(dmp_provider *provider,
                                              dmp_provider_cipher *cipher)
 {
-    dmp_provider_cipher_body *body;
-
     if (!provider_live(provider) || cipher == NULL) {
         return DMP_PROVIDER_INVALID;
     }
-    body = cipher_body(cipher);
-    if (body->magic != DMP_PROVIDER_CIPHER_MAGIC) {
+    if (cipher->magic != DMP_PROVIDER_CIPHER_MAGIC) {
         return DMP_PROVIDER_INVALID;
     }
-    if (body->state != NULL) {
-        (void)noise_cipherstate_free(body->state);
+    if (cipher->state != NULL) {
+        (void)noise_cipherstate_free(cipher->state);
     }
     unregister_child(provider, cipher);
     wipe(cipher, sizeof(*cipher));
