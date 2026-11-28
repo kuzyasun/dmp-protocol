@@ -2324,6 +2324,167 @@ static int with_unknown(const held *in, held *out, dmp_time_ms now, int corrupt_
     return encode_test_stream_frame(spec, out, corrupt_core_crc);
 }
 
+static int check_stream_last_complete_status(const held *good, const held *fragment,
+                                             const held *next, dmp_time_ms now)
+{
+    const uint8_t sync = 0U;
+    uint8_t input[2U * FRAME_CAP + 1U];
+
+    CHECK(next->len > 1U);
+    for (int duplicate = 0; duplicate <= 1; ++duplicate) {
+        const dmp_status fragment_status = duplicate ? DMP_DUPLICATE : DMP_INCOMPLETE;
+        for (int fragment_last = 0; fragment_last <= 1; ++fragment_last) {
+            const held *first = fragment_last ? good : fragment;
+            const held *last = fragment_last ? fragment : good;
+            const size_t complete_size = first->len + last->len;
+
+            CHECK(boot(&right, 0, now) == 0);
+            CHECK(dmp_endpoint_rx(&right.endpoint, span(&sync, 1U), now) == DMP_OK);
+            if (duplicate) {
+                CHECK(dmp_endpoint_rx(&right.endpoint, span(fragment->frame, fragment->len),
+                                      now) == DMP_INCOMPLETE);
+            }
+            memcpy(input, first->frame, first->len);
+            memcpy(input + first->len, last->frame, last->len);
+            input[complete_size] = next->frame[0];
+            CHECK(dmp_endpoint_rx(&right.endpoint, span(input, complete_size + 1U), now) ==
+                  (fragment_last ? fragment_status : DMP_OK));
+            CHECK(right.app.telems == 1 && right.app.assembled == 0);
+            CHECK(dmp_endpoint_rx(&right.endpoint, span(next->frame + 1U, next->len - 1U),
+                                  now) == DMP_OK);
+            CHECK(right.app.telems == 2 && right.app.assembled == 0);
+        }
+    }
+    return 0;
+}
+
+static int test_stream_recovery(void)
+{
+    const dmp_time_ms now = 1000U;
+    const dmp_peer_handle peer = {0U, 1U};
+    const uint8_t sync = 0U;
+    const uint8_t malformed[] = {0x09U, 0x11U, 0U};
+    /* The canonical candidate for 45 02 AA BB with its envelope CRC changed
+     * from 39 EE 4C 1F to 38 EE 4C 1F. */
+    const uint8_t bad_envelope_crc[] = {0x09U, 0x45U, 0x02U, 0xAAU, 0xBBU,
+                                        0x38U, 0xEEU, 0x4CU, 0x1FU, 0U};
+    uint8_t oversized[FRAME_CAP];
+    size_t oversized_bound;
+    uint8_t input[3U * FRAME_CAP];
+    uint8_t telem[SAMPLE1_TELEM_BYTES];
+    held bad_core_crc;
+    dmp_time_ms partial_timeout;
+    size_t i;
+
+    CHECK(boot(&left, 1, now) == 0);
+    CHECK(boot(&right, 0, now) == 0);
+    CHECK(sync_stream_r_pair(now) == 0);
+    for (uint32_t index = 1U; index <= 2U; ++index) {
+        CHECK(sample1_telem(telem, 1U, index, 100U + index) == sizeof telem);
+        CHECK(dmp_endpoint_submit_data(&left.endpoint, 1U, false, span(telem, sizeof telem),
+                                       (dmp_bytes){0}, now,
+                                       &(dmp_reliability_handle){0}) == DMP_OK);
+        CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK);
+    }
+    CHECK(left.wire.n == 2);
+    CHECK(with_unknown(&left.wire.q[0], &bad_core_crc, now, 1) == 0);
+    partial_timeout = right.endpoint.peers[peer.slot].decoder.config.partial_timeout_ms;
+    CHECK(dmp_stream_encoded_bound(DMP_STREAM_R,
+                                   right.endpoint.peers[peer.slot].decoder.config.max_core_bytes,
+                                   &oversized_bound) == DMP_OK);
+    CHECK(oversized_bound < sizeof oversized);
+    memset(oversized, 0x01, oversized_bound);
+    oversized[oversized_bound] = 0U;
+
+    const struct {
+        dmp_bytes record;
+        size_t error_offset;
+        dmp_status status;
+    } faults[] = {
+        {span(bad_envelope_crc, sizeof bad_envelope_crc), sizeof bad_envelope_crc,
+         DMP_INTEGRITY_FAILURE},
+        {span(malformed, sizeof malformed), sizeof malformed, DMP_MALFORMED},
+        {span(oversized, oversized_bound + 1U), oversized_bound, DMP_MALFORMED},
+        {span(bad_core_crc.frame, bad_core_crc.len), bad_core_crc.len, DMP_INTEGRITY_FAILURE},
+        {span(malformed + 1U, sizeof malformed - 1U), 1U, DMP_DEADLINE_EXPIRED},
+    };
+    for (i = 0U; i < sizeof faults / sizeof faults[0]; ++i) {
+        size_t record_size = faults[i].record.size;
+        size_t first_end = record_size + left.wire.q[0].len;
+        size_t total = first_end + left.wire.q[1].len;
+        CHECK(total <= sizeof input);
+        memcpy(input, faults[i].record.data, record_size);
+        memcpy(input + record_size, left.wire.q[0].frame, left.wire.q[0].len);
+        memcpy(input + first_end, left.wire.q[1].frame, left.wire.q[1].len);
+
+        /* Include both one-read cases and every split through the discard,
+         * delimiter, and the two good records. */
+        for (size_t split = 0U; split <= total; ++split) {
+            dmp_time_ms received_at = now;
+            bool first_reports_error = split >= faults[i].error_offset;
+            CHECK(boot(&right, 0, now) == 0);
+            right.app.synchronized = 1;
+            right.app.epoch = 1U;
+            CHECK(dmp_endpoint_rx_from(&right.endpoint, peer, span(&sync, 1U), now) == DMP_OK);
+            if (faults[i].status == DMP_DEADLINE_EXPIRED) {
+                CHECK(dmp_endpoint_rx_from(&right.endpoint, peer, span(malformed, 1U),
+                                           now) == DMP_OK);
+                received_at = now + partial_timeout + 1U;
+            }
+            CHECK(dmp_endpoint_rx_from(&right.endpoint, peer, span(input, split), received_at) ==
+                  (first_reports_error ? faults[i].status : DMP_OK));
+            CHECK(right.app.telems == (split == total ? 2 : split >= first_end ? 1 : 0));
+            CHECK(dmp_endpoint_rx_from(&right.endpoint, peer, span(input + split, total - split),
+                                       received_at) == (first_reports_error ? DMP_OK : faults[i].status));
+            CHECK(right.app.telems == 2);
+            CHECK(right.app.rollbacks == 0 && right.app.violations == 0);
+            CHECK(right.app.live_index == 2U && right.app.live_value == 102U);
+        }
+    }
+
+    /* The first discard's diagnostic survives a different later discard. */
+    CHECK(boot(&right, 0, now) == 0);
+    CHECK(dmp_endpoint_rx_from(&right.endpoint, peer, span(&sync, 1U), now) == DMP_OK);
+    memcpy(input, bad_envelope_crc, sizeof bad_envelope_crc);
+    memcpy(input + sizeof bad_envelope_crc, malformed, sizeof malformed);
+    memcpy(input + sizeof bad_envelope_crc + sizeof malformed, left.wire.q[0].frame,
+           left.wire.q[0].len);
+    CHECK(dmp_endpoint_rx_from(&right.endpoint, peer,
+                               span(input, sizeof bad_envelope_crc + sizeof malformed +
+                                    left.wire.q[0].len), now) == DMP_INTEGRITY_FAILURE);
+    CHECK(right.app.telems == 1);
+
+    /* Complete a malformed candidate exactly at its deadline, then fail to
+     * represent a new deadline. The terminal decoder status takes precedence. */
+    CHECK(boot(&right, 0, now) == 0);
+    CHECK(dmp_endpoint_rx_from(&right.endpoint, peer, span(&sync, 1U), now) == DMP_OK);
+    CHECK(dmp_endpoint_rx_from(&right.endpoint, peer, span(malformed, sizeof malformed - 1U),
+                               UINT64_MAX - partial_timeout) == DMP_OK);
+    input[0] = 0U;
+    memcpy(input + 1U, left.wire.q[0].frame, left.wire.q[0].len);
+    CHECK(dmp_endpoint_rx_from(&right.endpoint, peer, span(input, 1U + left.wire.q[0].len),
+                               UINT64_MAX) == DMP_LIMIT_EXHAUSTED);
+    CHECK(dmp_endpoint_rx_from(&right.endpoint, peer,
+                               span(left.wire.q[0].frame, left.wire.q[0].len), UINT64_MAX) ==
+          DMP_MALFORMED);
+    CHECK(right.app.telems == 0);
+
+    /* Mix a delivered sample and the first slice of an independent message.
+     * The next sample begins in the same input and completes in a later read. */
+    {
+        uint8_t body[BODY];
+        pattern(body, sizeof body, 0x40U);
+        CHECK(dmp_endpoint_submit_data(&left.endpoint, 2U, false, span(body, sizeof body),
+                                       (dmp_bytes){0}, now,
+                                       &(dmp_reliability_handle){0}) == DMP_OK);
+        CHECK(dmp_endpoint_poll(&left.endpoint, now) == DMP_OK);
+        CHECK(left.wire.n == 3);
+        CHECK(check_stream_last_complete_status(&left.wire.q[0], &left.wire.q[2],
+                                                &left.wire.q[1], now) == 0);
+    }
+    return 0;
+}
+
 static int test_fragment_tlv(void)
 {
     uint8_t body[BODY];
@@ -2998,6 +3159,9 @@ int main(int argc, char **argv)
     if (strcmp(name, "stream_timeout_profile") == 0 || strcmp(name, "all") == 0) {
         failed |= test_stream_partial_timeout_profile();
     }
+    if (strcmp(name, "stream_recovery") == 0 || strcmp(name, "all") == 0) {
+        failed |= test_stream_recovery();
+    }
     if (strcmp(name, "sample_snapshot") == 0 || strcmp(name, "all") == 0) {
         failed |= test_sample_snapshot();
     }
@@ -3081,6 +3245,7 @@ int main(int argc, char **argv)
         strcmp(name, "single_frame_profile") != 0 &&
         strcmp(name, "selective_profile_runtime") != 0 &&
         strcmp(name, "stream_timeout_profile") != 0 &&
+        strcmp(name, "stream_recovery") != 0 &&
         strcmp(name, "sample_snapshot") != 0 &&
         strcmp(name, "fragment") != 0 && strcmp(name, "fragment_replay") != 0 &&
         strcmp(name, "data_modes") != 0 && strcmp(name, "data_local_lifetime") != 0 &&

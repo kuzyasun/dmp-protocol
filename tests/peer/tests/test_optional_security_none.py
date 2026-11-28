@@ -116,13 +116,14 @@ class NoneEndpointTests(unittest.TestCase):
         self.assertEqual(initial, ["READY"])
         return process, frames
 
-    def _driver_call(self, process, command):
+    def _driver_call(self, process, command, *, expect_rx_error=False):
         self.assertIsNotNone(process.stdin)
         self.assertIsNotNone(process.stdout)
         process.stdin.write(command + "\n")
         process.stdin.flush()
         frames = []
         state = None
+        rx_error = False
         while True:
             line = process.stdout.readline()
             if not line:
@@ -130,12 +131,16 @@ class NoneEndpointTests(unittest.TestCase):
                 self.fail(f"shared C producer exited in {command!r}: {diagnostics}")
             line = line.rstrip("\r\n")
             if line == ".":
+                self.assertEqual(rx_error, expect_rx_error, command)
                 return frames, state
             if line.startswith("F "):
                 _, slot, encoded = line.split(" ", 2)
                 frames.append((int(slot), bytes.fromhex(encoded)))
             elif line.startswith("S "):
                 state = int(line[2:])
+            elif line == "ERR RX" and expect_rx_error:
+                self.assertFalse(rx_error, command)
+                rx_error = True
             elif line.startswith("ERR"):
                 self.fail(f"shared C producer rejected {command!r}: {line}")
             else:
@@ -330,10 +335,12 @@ class NoneEndpointTests(unittest.TestCase):
         def deliver_to_consumer(peer, wire):
             return peer.handle(Receive(0, wire, self.next_time()))
 
-        def route_consumer_events(peer, slot, events):
+        def route_consumer_events(peer, slot, events, *, prefix=b""):
             returned = []
             for wire in self._settle(peer, events):
-                frames, _ = self._driver_call(driver, f"RX {slot} {wire.hex()}")
+                frames, _ = self._driver_call(driver, f"RX {slot} {(prefix + wire).hex()}",
+                                              expect_rx_error=bool(prefix))
+                prefix = b""
                 for route, frame in frames:
                     recipient = peer_by_slot.get(route)
                     if recipient is not None:
@@ -370,14 +377,15 @@ class NoneEndpointTests(unittest.TestCase):
             self.assertTrue(all(peer.stream_r_decoder._synced
                                 for peer in peers.values()))
 
-            # Check STATUS on both consumer roles before issuing their READs.
+            # The second consumer sends its STATUS after a truncated COBS
+            # record in the same read. Both peers must get their own reply.
             for node_id in (20, 30):
                 peer = peers[node_id]
                 status_events = route_consumer_events(
                     peer, slots[node_id], peer.handle(ApplicationRequest(
                         service_id=1, payload=b"\x02", exchange_id=700 + node_id,
                         at_ms=self.next_time(),
-                    ))
+                    )), prefix=b"\x02\x00" if node_id == 30 else b""
                 )
                 self.assertTrue(any(
                     isinstance(event, ApplicationEvent) and

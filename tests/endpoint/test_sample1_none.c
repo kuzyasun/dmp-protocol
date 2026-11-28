@@ -2271,9 +2271,8 @@ static int run_shared_producer_peer_driver(void)
                     &producer.endpoint,
                     producer.endpoint.peers[parsed_slot].handle,
                     span(frame, frame_length), producer.tx.now) != DMP_OK) {
-                (void)printf("ERR RX\n.\n");
-                (void)fflush(stdout);
-                continue;
+                /* A later record in the same read can still have queued a notice. */
+                (void)printf("ERR RX\n");
             }
             if (process_sample_notice(&producer, producer.tx.now) < 0) {
                 return 9;

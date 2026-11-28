@@ -501,11 +501,18 @@ dmp_status dmp_endpoint_abandon_request(dmp_endpoint *endpoint,
 
 dmp_status dmp_endpoint_poll(dmp_endpoint *endpoint, dmp_time_ms now);
 
-/* One direction of a Stream R byte stream. DMP_QUOTA_EXHAUSTED is the admitted
- * reassembly refusal and does not evict an existing assembly. DMP_DUPLICATE
- * means an identical fragment was ignored. DMP_INCOMPLETE means the transfer
- * is still short of its last slice. Keep input readable and unchanged
- * until the call returns. A DATA terminal fence can outlive its payload slot. */
+/* One direction of a Stream R byte stream. Complete candidates are processed
+ * in order, including after a discarded envelope or rejected Core record.
+ * The return value is the first such error in this call, otherwise the last
+ * complete Core record's status (DMP_OK, DMP_INCOMPLETE or DMP_DUPLICATE), or
+ * DMP_OK when no complete record or error was seen. A terminal decoder error
+ * stops processing and takes precedence. A route error takes precedence if
+ * the addressed peer cannot be selected initially or while input remains.
+ * Callbacks for accepted records may already have run when an error is
+ * returned. Keep input readable and unchanged until return. After a recoverable
+ * record error, advance to new stream bytes as after success.
+ * A full reassembly quota refuses a new assembly without
+ * evicting an existing one. A DATA terminal fence can outlive its payload slot. */
 dmp_status dmp_endpoint_rx(dmp_endpoint *endpoint, dmp_bytes input, dmp_time_ms now);
 dmp_status dmp_endpoint_rx_from(dmp_endpoint *endpoint, dmp_peer_handle peer,
                                  dmp_bytes input, dmp_time_ms now);

@@ -4747,40 +4747,64 @@ dmp_status dmp_endpoint_rx_from(dmp_endpoint *endpoint, dmp_peer_handle peer,
                                 dmp_bytes input, dmp_time_ms now)
 {
 #if DMP_ENABLE_ENDPOINT_STREAM_R
-    dmp_status status = DMP_OK;
+    dmp_status diagnostic = DMP_OK;
+    dmp_status last_frame_status = DMP_OK;
+    dmp_status route_status;
+    bool retried_timeout = false;
     if (!ready(endpoint) || !dmp_bytes_valid(input)) {
         return DMP_INVALID_ARGUMENT;
     }
     if (endpoint->mem.framing_mode != DMP_ENDPOINT_FRAMING_STREAM_R) {
         return DMP_UNSUPPORTED;
     }
-    status = select_peer_route(endpoint, peer);
-    if (status != DMP_OK) {
-        return status;
+    route_status = select_peer_route(endpoint, peer);
+    if (route_status != DMP_OK) {
+        return route_status;
     }
     while (input.size != 0U) {
         dmp_stream_result fed = dmp_stream_feed(&PEER(endpoint, decoder), input, now);
-        if (fed.status != DMP_OK) {
+        if (fed.status != DMP_OK && fed.event != DMP_STREAM_DISCARDED) {
             return fed.status;
         }
-        if (fed.consumed == 0U || fed.consumed > input.size) {
-            return fed.consumed == 0U ? status : DMP_MALFORMED;
+        if (fed.consumed > input.size) {
+            return DMP_MALFORMED;
+        }
+        if (fed.consumed == 0U) {
+            /* A pending candidate can expire before the decoder reads any of
+             * this chunk. It has entered discard mode and disarmed its timer. */
+            if (fed.event != DMP_STREAM_DISCARDED || fed.status != DMP_DEADLINE_EXPIRED ||
+                retried_timeout) {
+                return DMP_MALFORMED;
+            }
+            retried_timeout = true;
         }
         input.data += fed.consumed;
         input.size -= fed.consumed;
         if (fed.event == DMP_STREAM_NONE) {
-            return status;
+            break;
+        }
+        if (fed.event == DMP_STREAM_DISCARDED && fed.status != DMP_OK) {
+            if (diagnostic == DMP_OK) {
+                diagnostic = fed.status;
+            }
+            continue;
         }
         if (fed.event != DMP_STREAM_FRAME) {
-            return fed.status == DMP_OK ? DMP_MALFORMED : fed.status;
+            return DMP_MALFORMED;
         }
-        status = take_frame(endpoint, fed.frame, now);
-        if (status != DMP_OK && status != DMP_INCOMPLETE && status != DMP_DUPLICATE) {
-            return status;
+        last_frame_status = take_frame(endpoint, fed.frame, now);
+        if (diagnostic == DMP_OK && last_frame_status != DMP_OK &&
+            last_frame_status != DMP_INCOMPLETE && last_frame_status != DMP_DUPLICATE) {
+            diagnostic = last_frame_status;
+        }
+        /* Frame processing can select routes internally. Continue only on the
+         * addressed peer generation, even if other routes are now active. */
+        route_status = select_peer_route(endpoint, peer);
+        if (input.size != 0U && route_status != DMP_OK) {
+            return route_status;
         }
     }
-    (void)select_active_route(endpoint);
-    return status;
+    return diagnostic != DMP_OK ? diagnostic : last_frame_status;
 #else
     (void)peer;
     (void)now;

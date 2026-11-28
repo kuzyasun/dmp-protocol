@@ -2368,7 +2368,7 @@ static int test_transport_reject_retry(void)
     return 0;
 }
 
-static int test_alter(void)
+static int test_alter(bool joined)
 {
     const noise_fixture_probe_fixture_t *fixture = find_fixture("nnpsk0");
     session env;
@@ -2403,11 +2403,20 @@ static int test_alter(void)
     CHECK(core_n > 1U);
     core[core_n - 1U] ^= 0x01U;
     CHECK(wrap_core(core, core_n, wrapped, sizeof wrapped, &wrapped_n) == 1);
-    status = dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n), now);
-    CHECK(status == DMP_AUTHENTICATION_FAILURE);
-    CHECK(right.app.results == 0);
-    CHECK(deliver_all(&left, &right, now) == 0);
-    CHECK(right.app.results == 1);
+    if (joined) {
+        uint8_t read_buffer[2U * FRAME_CAP];
+        memcpy(read_buffer, wrapped, wrapped_n);
+        memcpy(read_buffer + wrapped_n, left.wire.q[0].frame, left.wire.q[0].len);
+        status = dmp_endpoint_rx(&right.endpoint,
+                                 span(read_buffer, wrapped_n + left.wire.q[0].len), now);
+        CHECK(status == DMP_AUTHENTICATION_FAILURE);
+    } else {
+        status = dmp_endpoint_rx(&right.endpoint, span(wrapped, wrapped_n), now);
+        CHECK(status == DMP_AUTHENTICATION_FAILURE);
+        CHECK(right.app.results == 0);
+        CHECK(deliver_all(&left, &right, now) == 0);
+    }
+    CHECK(right.app.results == 1 && same_handle(right.app.result_request, handle));
     CHECK(right.app.result_n == sizeof READ_RSP);
     CHECK(memcmp(right.app.result, READ_RSP, sizeof READ_RSP) == 0);
     close_session(&env);
@@ -10124,7 +10133,8 @@ int main(int argc, char **argv) {
     failed |= test_transport_reject_retry();
   }
   if (strcmp(name, "alter") == 0 || strcmp(name, "all") == 0) {
-    failed |= test_alter();
+    failed |= test_alter(false);
+    failed |= test_alter(true);
   }
   if (strcmp(name, "loss") == 0 || strcmp(name, "all") == 0) {
     failed |= test_loss();
