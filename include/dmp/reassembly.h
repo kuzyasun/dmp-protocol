@@ -46,6 +46,7 @@ typedef struct {
     uint32_t status_mask;
     uint8_t collection_armed;
     uint8_t status_expected;
+    uint8_t pending_acceptance;
 } dmp_reassembly_slot;
 
 /* Tombstones never retain payload or pin an identity-table slot. EXPIRED and
@@ -152,7 +153,7 @@ dmp_status dmp_reassembly_on_fragment(dmp_reassembly *engine,
                                       dmp_time_ms now,
                                       dmp_reassembly_handle *completed);
 
-/* Expires every due incomplete transfer, turning each reserved tombstone into
+/* Expires due incomplete or deferred transfers, turning each reserved tombstone into
  * a no-reopen identity fence counted in expired_count. Also reclaims expired
  * best-effort DATA completions. expired_count is published on success. */
 dmp_status dmp_reassembly_poll(dmp_reassembly *engine, dmp_time_ms now,

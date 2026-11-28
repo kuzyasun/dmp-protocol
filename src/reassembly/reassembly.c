@@ -1,4 +1,5 @@
 #include "dmp/reassembly.h"
+#include "pending_acceptance.h"
 
 #include "../core/byte_span.h"
 #include "../core/extension_values.h"
@@ -500,7 +501,8 @@ static dmp_status retained_key(const dmp_reassembly *engine, dmp_message_key key
                              slot->total_size, metadata)) {
             return DMP_MALFORMED;
         }
-        return slot->complete == 0U && dmp_deadline_reached(now, slot->deadline)
+        return (slot->complete == 0U || slot->pending_acceptance != 0U) &&
+                       dmp_deadline_reached(now, slot->deadline)
                    ? DMP_DEADLINE_EXPIRED : DMP_INCOMPLETE;
     }
     tomb = find_terminal(engine, key, input->context, now);
@@ -794,7 +796,8 @@ static dmp_status inspect_fragment(const dmp_reassembly *engine, const dmp_reass
     if (retained == DMP_INCOMPLETE) {
         const dmp_reassembly_slot *slot = &engine->storage.assemblies[admission->slot];
 
-        if (slot->complete == 0U && (slot->received_bitmap & fragment_bit(fragment->index)) != 0U &&
+        if ((slot->complete == 0U || slot->pending_acceptance != 0U) &&
+            (slot->received_bitmap & fragment_bit(fragment->index)) != 0U &&
             memcmp(payload_ptr_const(engine, admission->slot) + admission->offset,
                    input->plaintext.data, input->plaintext.size) != 0) {
             return DMP_MALFORMED;
@@ -924,7 +927,7 @@ dmp_status dmp_reassembly_poll(dmp_reassembly *engine, dmp_time_ms now, size_t *
         dmp_reassembly_slot *slot = &engine->storage.assemblies[i];
         dmp_status status;
 
-        if (slot->live == 0U || slot->complete != 0U ||
+        if (slot->live == 0U || (slot->complete != 0U && slot->pending_acceptance == 0U) ||
             !dmp_deadline_reached(now, slot->deadline)) {
             continue;
         }
@@ -952,6 +955,16 @@ static const dmp_reassembly_slot *complete_slot(const dmp_reassembly *engine,
         return NULL;
     }
     return slot;
+}
+
+dmp_status dmp_reassembly_defer_acceptance(dmp_reassembly *engine,
+                                         dmp_reassembly_handle handle)
+{
+    if (complete_slot(engine, handle) == NULL) {
+        return DMP_STALE_HANDLE;
+    }
+    engine->storage.assemblies[handle.slot].pending_acceptance = 1U;
+    return DMP_OK;
 }
 
 dmp_status dmp_reassembly_get(const dmp_reassembly *engine, dmp_reassembly_handle handle,

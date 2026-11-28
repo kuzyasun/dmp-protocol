@@ -189,6 +189,7 @@ typedef struct {
     uint8_t acknowledged;
     uint8_t reserved;
     uint8_t context_retained;
+    uint8_t fragmented;
     dmp_peer_handle peer;
     dmp_identity_handle context;
     dmp_message_key request;
@@ -221,6 +222,8 @@ typedef struct {
     uint32_t total_size;
     uint8_t options;
     uint8_t type;
+    uint8_t route_mode;
+    uint8_t integrity;
 } dmp_reliability_rx_shape;
 
 typedef struct {

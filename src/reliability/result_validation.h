@@ -10,12 +10,23 @@ typedef struct {
     dmp_reliability_result_validate_fn validate;
     void *user;
     const dmp_frame_view *logical_frame;
-    bool discarded_result;
+    bool retained_fragment;
+    bool accepted;
+    bool rejected;
 } dmp_reliability_result_validation;
 
-/* Run policy for a first correlated application result before changing its
- * request state. The policy is optional; a non-NULL validation reports an
- * unaccepted result separately from the RX status. */
+static inline bool fragmented_exchange(const dmp_frame_view *frame)
+{
+    return (frame->fields.options & DMP_OPT_FRAG) != 0U &&
+           (frame->fields.type == DMP_TYPE_REQ || frame->fields.type == DMP_TYPE_RSP ||
+            frame->fields.type == DMP_TYPE_ERR);
+}
+
+/* Run policy for a first correlated application result. A non-NULL validation
+ * reports new acceptance or a correlated protocol rejection separately from
+ * receipt send status.
+ * retained_fragment restricts processing to a duplicate with matching retained
+ * identity and metadata. Its plaintext may be a single verified slice. */
 dmp_status dmp_reliability_on_rx_validate_result(dmp_reliability *engine,
                                                  const dmp_reliability_input *input,
                                                  dmp_time_ms now,

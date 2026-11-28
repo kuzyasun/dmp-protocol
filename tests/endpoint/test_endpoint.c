@@ -151,9 +151,9 @@ typedef struct {
     dmp_data_local_outcome data_outcome;
     int have_pending;
     dmp_reliability_handle pending;
-    uint8_t req[32];
+    uint8_t req[MESSAGE];
     size_t req_n;
-    uint8_t result[64];
+    uint8_t result[MESSAGE];
     size_t result_n;
     uint8_t telem[SAMPLE1_TELEM_BYTES];
     size_t telem_n;
@@ -2268,41 +2268,18 @@ static int core_of(const held *in, uint8_t *core, size_t cap, size_t *n, dmp_tim
     return 0;
 }
 
-static int with_unknown(const held *in, held *out, dmp_time_ms now, int corrupt_core_crc)
+static int encode_test_stream_frame(dmp_frame_spec spec, held *out, int corrupt_core_crc)
 {
-    uint8_t core[MTU];
-    uint8_t ext[128];
     uint8_t encoded[MTU];
     uint8_t stream[FRAME_CAP];
     uint8_t core_crc[4] = {0U, 0U, 0U, 0U};
     uint32_t crc = 0U;
-    size_t core_n = 0U;
     size_t written = 0U;
     size_t framed = 0U;
-    dmp_core_limits limits;
-    dmp_frame_view view;
-    dmp_parse_result parsed;
-    dmp_frame_spec spec;
-    dmp_buffer buf;
-    CHECK(core_of(in, core, sizeof core, &core_n, now) == 0);
-    limits.max_frame_bytes = MTU;
-    limits.max_message_bytes = MESSAGE;
-    limits.max_fragments = 16U;
-    parsed = dmp_core_parse(span(core, core_n), &limits, &view);
-    CHECK(parsed.status == DMP_OK);
-    CHECK(view.extensions.size + sizeof UNKNOWN_SAFE <= sizeof ext);
-    if (view.extensions.size != 0U) {
-        memcpy(ext, view.extensions.data, view.extensions.size);
-    }
-    memcpy(ext + view.extensions.size, UNKNOWN_SAFE, sizeof UNKNOWN_SAFE);
-    memset(&spec, 0, sizeof spec);
-    spec.fields = view.fields;
-    spec.fields.options = (uint8_t)(spec.fields.options | DMP_OPT_EXT);
-    spec.extensions = span(ext, view.extensions.size + sizeof UNKNOWN_SAFE);
-    spec.payload = view.payload;
+    const dmp_core_limits limits = {MTU, MESSAGE, 16U};
+    dmp_buffer buf = {encoded, sizeof encoded};
+
     spec.trailer = span(core_crc, sizeof core_crc);
-    buf.data = encoded;
-    buf.capacity = sizeof encoded;
     CHECK(dmp_core_encode(&spec, &limits, buf, &written) == DMP_OK);
     CHECK(written >= sizeof core_crc);
     CHECK(dmp_crc32c(span(encoded, written - sizeof core_crc), &crc) == DMP_OK);
@@ -2323,6 +2300,28 @@ static int with_unknown(const held *in, held *out, dmp_time_ms now, int corrupt_
     out->len = framed + 1U;
     out->used = 1;
     return 0;
+}
+
+static int with_unknown(const held *in, held *out, dmp_time_ms now, int corrupt_core_crc)
+{
+    uint8_t core[MTU];
+    uint8_t ext[128];
+    size_t core_n = 0U;
+    const dmp_core_limits limits = {MTU, MESSAGE, 16U};
+    dmp_frame_view view;
+    dmp_frame_spec spec = {0};
+    CHECK(core_of(in, core, sizeof core, &core_n, now) == 0);
+    CHECK(dmp_core_parse(span(core, core_n), &limits, &view).status == DMP_OK);
+    CHECK(view.extensions.size + sizeof UNKNOWN_SAFE <= sizeof ext);
+    if (view.extensions.size != 0U) {
+        memcpy(ext, view.extensions.data, view.extensions.size);
+    }
+    memcpy(ext + view.extensions.size, UNKNOWN_SAFE, sizeof UNKNOWN_SAFE);
+    spec.fields = view.fields;
+    spec.fields.options = (uint8_t)(spec.fields.options | DMP_OPT_EXT);
+    spec.extensions = span(ext, view.extensions.size + sizeof UNKNOWN_SAFE);
+    spec.payload = view.payload;
+    return encode_test_stream_frame(spec, out, corrupt_core_crc);
 }
 
 static int test_fragment_tlv(void)
@@ -2368,6 +2367,269 @@ static int test_fragment_tlv(void)
     }
     CHECK(right.app.assembled == 0);
     CHECK(right.app.body_n == 0U);
+    return 0;
+}
+
+static int send_test_slices(node *from, dmp_time_ms now)
+{
+    from->wire.now = now;
+    for (int slice = 0; slice < 5; slice++) {
+        CHECK(dmp_endpoint_poll(&from->endpoint, now) == DMP_OK);
+    }
+    CHECK(from->wire.n == 5);
+    return 0;
+}
+
+static int replay_while_reused(const held *original, node *receiver, dmp_time_ms now)
+{
+    held changed;
+    const uint64_t generation = receiver->assemblies[0].generation;
+    const uint32_t bitmap = receiver->assemblies[0].received_bitmap;
+    const dmp_time_ms deadline = receiver->assemblies[0].deadline;
+    const int submits = receiver->wire.submits;
+
+    CHECK(receiver->assemblies[0].live != 0U && receiver->assemblies[0].complete == 0U);
+    CHECK(with_unknown(original, &changed, now, 0) == 0);
+    CHECK(dmp_endpoint_rx(&receiver->endpoint, span(changed.frame, changed.len), now) ==
+          DMP_MALFORMED);
+    CHECK(receiver->wire.submits == submits);
+    CHECK(dmp_endpoint_rx(&receiver->endpoint, span(original->frame, original->len), now) ==
+          DMP_DUPLICATE);
+    CHECK(receiver->wire.submits == submits + 1);
+    CHECK(receiver->assemblies[0].generation == generation &&
+          receiver->assemblies[0].received_bitmap == bitmap &&
+          receiver->assemblies[0].deadline == deadline);
+    return 0;
+}
+
+static int test_fragment_exchange(void)
+{
+    dmp_time_ms now = 1000U;
+    dmp_reliability_handle request;
+    held first_req = {0};
+    held first_result = {0};
+    uint8_t req[BODY];
+    uint8_t result[BODY];
+    CHECK(boot(&left, 1, now) == 0 && boot(&right, 0, now) == 0);
+    CHECK(sync_stream_r_pair(now) == 0);
+    left.app.hold_complete = 1;
+
+    for (int exchange = 0; exchange < 2; exchange++) {
+        const bool application_error = exchange != 0;
+        pattern(req, sizeof req, (uint8_t)(0x40 + exchange));
+        pattern(result, sizeof result, (uint8_t)(0x80 + exchange));
+        CHECK(dmp_endpoint_submit_req(&right.endpoint, 2U, span(req, sizeof req), now,
+                                      &request) == DMP_OK);
+        CHECK(send_test_slices(&right, now) == 0);
+        if (exchange == 0) {
+            first_req = right.wire.q[4];
+        } else {
+            CHECK(deliver(&right, &left, now, 1) == 0);
+            left.wire.now = now;
+            CHECK(replay_while_reused(&first_req, &left, now) == 0);
+            CHECK(deliver(&left, &right, now, -1) == 0);
+        }
+        CHECK(deliver(&right, &left, now, -1) == 0);
+        CHECK(left.app.accepts == exchange + 1 && left.app.assembled == exchange + 1);
+        CHECK(left.app.req_n == sizeof req && memcmp(left.app.req, req, sizeof req) == 0);
+        CHECK(left.app.body_n == sizeof req && memcmp(left.app.body, req, sizeof req) == 0);
+        CHECK(left.assemblies[0].live == 0U);
+
+        if (exchange == 0) {
+            const dmp_time_ms receipt_due = now + left.endpoint.profile.receipt_delay_ms;
+            left.wire.now = receipt_due;
+            left.wire.drop_remaining = 1;
+            CHECK(dmp_endpoint_poll(&left.endpoint, receipt_due) == DMP_OK);
+            CHECK(left.wire.drop_remaining == 0 && left.wire.n == 0);
+            now += right.endpoint.profile.response_timeout_ms;
+            CHECK(send_test_slices(&right, now) == 0);
+            left.wire.now = now;
+            CHECK(deliver(&right, &left, now, 1) == 0);
+            right.wire.n = 0;
+            CHECK(left.wire.n == 1 && left.app.accepts == 1 && left.app.assembled == 1);
+            CHECK(deliver(&left, &right, now, -1) == 0);
+        }
+
+        CHECK(dmp_endpoint_complete(&left.endpoint, left.app.pending, application_error, 65U,
+                                    span(result, sizeof result), now) == DMP_OK);
+        CHECK(send_test_slices(&left, now) == 0);
+        right.wire.now = now;
+        if (exchange == 0) {
+            first_result = left.wire.q[4];
+            right.app.drop_result_receipt = 1;
+        } else {
+            CHECK(deliver(&left, &right, now, 1) == 0);
+            CHECK(replay_while_reused(&first_result, &right, now) == 0);
+            CHECK(deliver(&right, &left, now, -1) == 0);
+        }
+        CHECK(deliver(&left, &right, now, -1) == 0);
+        CHECK(right.app.results == exchange + 1 && right.app.assembled == exchange + 1);
+        CHECK(right.app.request_outcomes == exchange + 1 &&
+              right.app.last_outcome.event == (application_error ? DMP_ENDPOINT_APPLICATION_ERROR :
+                                                                   DMP_ENDPOINT_RESULT));
+        CHECK(same_request(right.app.last_outcome.request, request));
+        CHECK(right.app.result_n == sizeof result &&
+              memcmp(right.app.result, result, sizeof result) == 0);
+        CHECK(right.app.body_n == sizeof result &&
+              memcmp(right.app.body, result, sizeof result) == 0);
+        CHECK(right.assemblies[0].live == 0U);
+        if (exchange == 0) {
+            CHECK(right.wire.drop_remaining == 0 && right.wire.n == 0);
+            now += left.endpoint.profile.response_timeout_ms;
+            CHECK(send_test_slices(&left, now) == 0);
+            right.wire.now = now;
+            CHECK(deliver(&left, &right, now, 1) == 0);
+            left.wire.n = 0;
+            CHECK(right.wire.n == 1 && right.app.results == 1 && right.app.assembled == 1);
+        }
+        CHECK(deliver(&right, &left, now, -1) == 0);
+        now++;
+    }
+    return 0;
+}
+
+static int test_fragment_protocol_rejection(void)
+{
+    const dmp_time_ms now = 1000U;
+    dmp_reliability_handle request;
+    uint8_t body[BODY];
+    dmp_frame_spec rejection = {0};
+    held encoded;
+    uint8_t extensions[] = {
+        5U, 11U, 1U, 20U, 9U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, /* REPLY_TO */
+        11U, 9U, 1U, 7U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,          /* CONTEXT */
+        15U, 1U, 10U, 17U, 1U, 2U, 21U, 1U, 6U                  /* ORIGIN, SERVICE, STATUS */
+    };
+    int submits;
+
+    CHECK(boot(&left, 1, now) == 0 && boot(&right, 0, now) == 0);
+    CHECK(sync_stream_r_pair(now) == 0);
+    pattern(body, sizeof body, 0x92U);
+    CHECK(dmp_endpoint_submit_req(&right.endpoint, 2U, span(body, 1U), now,
+                                  &request) == DMP_OK);
+    CHECK(dmp_endpoint_poll(&right.endpoint, now) == DMP_OK && right.wire.n == 1);
+    right.wire.n = 0;
+    submits = right.wire.submits;
+
+    /* A peer can return a fragmented best-effort rejection with an opaque
+     * diagnostic and the full configured plaintext REPLY_TO tuple. */
+    CHECK(right.senders[request.slot].own.seq < 127U);
+    extensions[12] = (uint8_t)right.senders[request.slot].own.seq;
+    rejection.fields.type = DMP_TYPE_ERR;
+    rejection.fields.options = DMP_OPT_SEQ | DMP_OPT_FRAG | DMP_OPT_EXT | DMP_OPT_INTEGRITY;
+    rejection.fields.seq = 100U;
+    rejection.fields.integrity = 1U;
+    rejection.fields.fragment.chunk_size = 64U;
+    rejection.fields.fragment.total_size = (uint32_t)sizeof body;
+    rejection.extensions = span(extensions, sizeof extensions);
+
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (attempt == 2) {
+            /* A new diagnostic with no matching request is ignored. */
+            rejection.fields.seq++;
+            extensions[12]++;
+        }
+        for (uint32_t index = 0U; index < 5U; index++) {
+            const int expected_notices = attempt == 0 && index != 4U ? 0 : 1;
+            rejection.fields.fragment.index = index;
+            rejection.payload = span(body + index * 64U, 64U);
+            CHECK(encode_test_stream_frame(rejection, &encoded, 0) == 0);
+            CHECK(dmp_endpoint_rx(&right.endpoint, span(encoded.frame, encoded.len),
+                                  now + (dmp_time_ms)attempt) ==
+                  (index == 4U ? DMP_OK : DMP_INCOMPLETE));
+            CHECK(right.app.request_outcomes == expected_notices &&
+                  right.app.assembled == expected_notices);
+        }
+        CHECK(right.assemblies[0].live == 0U && right.wire.submits == submits);
+        CHECK(right.app.request_outcomes == 1 && right.app.assembled == 1);
+    }
+    CHECK(right.app.last_outcome.event == DMP_ENDPOINT_REJECTED &&
+          right.app.last_outcome.wire_status == 6U &&
+          same_request(right.app.last_outcome.request, request));
+    CHECK(right.app.last_outcome.payload.size == 0U);
+    CHECK(right.app.body_n == sizeof body && memcmp(right.app.body, body, sizeof body) == 0);
+
+    CHECK(dmp_endpoint_submit_req(&right.endpoint, 2U, span(body, 1U), now + 3U,
+                                  &request) == DMP_OK);
+    right.wire.now = now + 3U;
+    CHECK(dmp_endpoint_poll(&right.endpoint, now + 3U) == DMP_OK);
+    CHECK(deliver(&right, &left, now + 3U, -1) == 0 && left.app.accepts == 1);
+    CHECK(dmp_endpoint_complete(&left.endpoint, left.app.pending, false, 0U,
+                                span(body, sizeof body), now + 3U) == DMP_OK);
+    CHECK(send_test_slices(&left, now + 3U) == 0);
+    CHECK(deliver(&left, &right, now + 3U, -1) == 0);
+    CHECK(right.app.request_outcomes == 2 && right.app.assembled == 2 &&
+          right.assemblies[0].live == 0U);
+    CHECK(right.app.last_outcome.event == DMP_ENDPOINT_RESULT &&
+          same_request(right.app.last_outcome.request, request));
+    return 0;
+}
+
+static int test_fragment_busy(bool expire)
+{
+    const dmp_time_ms now = 1000U;
+    dmp_time_ms receipt_due;
+    dmp_time_ms deadline;
+    dmp_config caller;
+    dmp_reliability_handle request;
+    held last;
+    uint8_t req[BODY];
+
+    fill_direct(&caller);
+    caller.operations_per_service = 2U; /* The responder admits only one. */
+    CHECK(boot(&left, 1, now) == 0);
+    CHECK(boot_with_binding_profile(&right, 0, now, DMP_ENDPOINT_FRAMING_STREAM_R,
+                                    0U, FRAME_CAP, 16U, &caller, 0, DMP_OK) == 0);
+    CHECK(sync_stream_r_pair(now) == 0);
+    receipt_due = now + left.endpoint.profile.receipt_delay_ms;
+    pattern(req, sizeof req, 0x70U);
+    CHECK(dmp_endpoint_submit_req(&right.endpoint, 2U, span(req, 1U), now, &request) == DMP_OK);
+    CHECK(dmp_endpoint_poll(&right.endpoint, now) == DMP_OK);
+    CHECK(deliver(&right, &left, now, -1) == 0 && left.app.accepts == 1);
+    left.wire.now = receipt_due;
+    CHECK(dmp_endpoint_poll(&left.endpoint, receipt_due) == DMP_OK && left.wire.n == 1);
+    CHECK(deliver(&left, &right, receipt_due, -1) == 0);
+
+    CHECK(dmp_endpoint_submit_req(&right.endpoint, 2U, span(req, sizeof req), receipt_due,
+                                  &request) == DMP_OK);
+    CHECK(send_test_slices(&right, receipt_due) == 0);
+    CHECK(deliver(&right, &left, receipt_due, 4) == 0);
+    last = right.wire.q[0];
+    right.wire.n = 0;
+    CHECK(dmp_endpoint_rx(&left.endpoint, span(last.frame, last.len), receipt_due) == DMP_BUSY);
+    CHECK(left.app.accepts == 1 && left.app.assembled == 0 && left.wire.n == 0);
+    deadline = receipt_due + left.endpoint.profile.assembly_ms;
+    CHECK(left.assemblies[0].live != 0U && left.assemblies[0].complete != 0U &&
+          left.assemblies[0].deadline == deadline);
+    if (expire) {
+        const dmp_bytes final_slice = span(last.frame, last.len);
+        CHECK(dmp_endpoint_rx(&left.endpoint, final_slice, deadline - 1U) == DMP_BUSY);
+        CHECK(left.assemblies[0].deadline == deadline);
+        CHECK(dmp_endpoint_rx(&left.endpoint, final_slice, deadline) == DMP_DEADLINE_EXPIRED);
+        left.wire.now = deadline;
+        CHECK(dmp_endpoint_poll(&left.endpoint, deadline) == DMP_OK);
+        CHECK(left.assemblies[0].live == 0U && left.app.accepts == 1 &&
+              left.app.assembled == 0 && left.wire.n == 0);
+        CHECK(dmp_endpoint_rx(&left.endpoint, final_slice, deadline + 1U) == DMP_DEADLINE_EXPIRED);
+
+        /* The first service may still have work in progress. Another service
+         * on this peer can now put a new identity into the same slot. */
+        CHECK(dmp_endpoint_submit_req(&right.endpoint, 1U, span(req, sizeof req),
+                                      deadline + 1U, &request) == DMP_OK);
+        CHECK(send_test_slices(&right, deadline + 1U) == 0);
+        CHECK(deliver(&right, &left, deadline + 1U, -1) == 0);
+        CHECK(left.app.accepts == 2 && left.app.assembled == 1 &&
+              left.assemblies[0].live == 0U);
+        CHECK(left.app.body_n == sizeof req && memcmp(left.app.body, req, sizeof req) == 0);
+        return 0;
+    }
+    CHECK(dmp_endpoint_complete(&left.endpoint, left.app.pending, false, 0U,
+                                span(req, 1U), receipt_due + 1U) == DMP_OK);
+    CHECK(dmp_endpoint_rx(&left.endpoint, span(last.frame, last.len), receipt_due + 1U) ==
+          DMP_DUPLICATE);
+    CHECK(left.app.accepts == 2 && left.app.assembled == 1 && left.assemblies[0].live == 0U);
+    CHECK(left.app.req_n == sizeof req && memcmp(left.app.req, req, sizeof req) == 0);
+    CHECK(left.app.body_n == sizeof req && memcmp(left.app.body, req, sizeof req) == 0);
     return 0;
 }
 
@@ -2741,6 +3003,10 @@ int main(int argc, char **argv)
     }
     if (strcmp(name, "fragment") == 0 || strcmp(name, "all") == 0) {
         failed |= test_fragment();
+        failed |= test_fragment_exchange();
+        failed |= test_fragment_protocol_rejection();
+        failed |= test_fragment_busy(false);
+        failed |= test_fragment_busy(true);
     }
     if (strcmp(name, "data_modes") == 0 || strcmp(name, "all") == 0) {
         failed |= test_data_modes();

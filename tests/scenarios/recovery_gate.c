@@ -90,6 +90,8 @@ typedef struct {
     dmp_reliability_handle pending;
     int accepts;
     int results;
+    int application_errors;
+    int rejections;
     int assembled;
     int data_accepted;
     int data_delivered;
@@ -269,6 +271,11 @@ static void on_notice(void *user, const dmp_endpoint_notice *notice)
         self->app.data_accepted++;
     } else if (notice->event == DMP_ENDPOINT_DATA_DELIVERED) {
         self->app.data_delivered++;
+    } else if (notice->event == DMP_ENDPOINT_APPLICATION_ERROR) {
+        self->app.application_errors++;
+        self->app.wire_status = notice->wire_status;
+        copy_body(self->app.result_body, &self->app.result_n, sizeof self->app.result_body,
+                  notice->payload);
     } else if (notice->event == DMP_ENDPOINT_RESULT) {
         self->app.results++;
         self->app.wire_status = notice->wire_status;
@@ -279,6 +286,9 @@ static void on_notice(void *user, const dmp_endpoint_notice *notice)
                       notice->payload);
             self->app.grants++;
         }
+    } else if (notice->event == DMP_ENDPOINT_REJECTED) {
+        self->app.rejections++;
+        self->app.wire_status = notice->wire_status;
     } else if (notice->event == DMP_ENDPOINT_UNKNOWN) {
         self->app.unknowns++;
     } else if (notice->event == DMP_ENDPOINT_LOCAL_UNSENT) {
@@ -556,7 +566,9 @@ static int allow_service1_result(node *self)
     return dmp_endpoint_set_grants(&self->endpoint, grants, count + 1U) == DMP_OK ? 0 : 1;
 }
 
-static int boot_node(node *self, int producer, int profile, dmp_time_ms now, int deny_service2)
+static int boot_node_with_operation_limit(node *self, int producer, int profile,
+                                          dmp_time_ms now, int deny_service2,
+                                          uint32_t operations)
 {
     dmp_config input;
     dmp_admitted_profile admitted;
@@ -602,6 +614,7 @@ static int boot_node(node *self, int producer, int profile, dmp_time_ms now, int
     input.data_local_attempts = 2U;
     input.data_settle_ms = input.queue_ms + input.frame_tx_ms + 25U;
     input.receipt_repeat_gap_ms = input.origin_route ? input.receipt_delay_ms : 0U;
+    input.operations_per_service = operations;
     if (dmp_config_admit(&input, &admitted) != DMP_OK) {
         return 1;
     }
@@ -685,6 +698,11 @@ static int boot_node(node *self, int producer, int profile, dmp_time_ms now, int
         return 1;
     }
     return install_grants(self, deny_service2);
+}
+
+static int boot_node(node *self, int producer, int profile, dmp_time_ms now, int deny_service2)
+{
+    return boot_node_with_operation_limit(self, producer, profile, now, deny_service2, 1U);
 }
 
 static uint32_t retained_payload(const node *n)
@@ -1072,8 +1090,9 @@ static int bind_pair(session *env, uint32_t index)
            dmp_endpoint_bind(&right.endpoint, env->responder, 0U) == DMP_OK;
 }
 
-static int open_pair(session *env, port_ctx *port, int profile, dmp_time_ms now, int deny_service2,
-                     uint32_t *index)
+static int open_pair_with_operation_limit(session *env, port_ctx *port, int profile,
+                                         dmp_time_ms now, int deny_service2,
+                                         uint32_t *index, uint32_t caller_operations)
 {
     const noise_fixture_probe_fixture_t *fixture = find_fixture();
     const uint8_t *profile_hash = profile == PROF_RETRY ? RETRY_SHA :
@@ -1084,13 +1103,20 @@ static int open_pair(session *env, port_ctx *port, int profile, dmp_time_ms now,
         !activate(env, *index)) {
         return 1;
     }
-    if (boot_node(&left, 1, profile, now, deny_service2) != 0 ||
+    if (boot_node_with_operation_limit(&left, 1, profile, now, deny_service2,
+                                       caller_operations) != 0 ||
         boot_node(&right, 0, profile, now, deny_service2) != 0 || !bind_pair(env, *index)) {
         return 1;
     }
     left.wire.now = now;
     right.wire.now = now;
     return 0;
+}
+
+static int open_pair(session *env, port_ctx *port, int profile, dmp_time_ms now, int deny_service2,
+                     uint32_t *index)
+{
+    return open_pair_with_operation_limit(env, port, profile, now, deny_service2, index, 1U);
 }
 
 /* Handshake is up and bound, but the attempt is not active yet. */
@@ -2863,6 +2889,81 @@ static int test_async_radio(session *env, port_ctx *port)
         report("async-radio-fragmented-rsp-status-overlap", port, "pass");
         close_session(env);
     }
+    return 0;
+}
+
+static int test_completed_request_lease_expiry(session *env, port_ctx *port)
+{
+    const dmp_time_ms now = 50000U;
+    const dmp_time_ms first_receipt_at = now + 1U + RADIO_RECEIPT_MS;
+    const dmp_time_ms fragmented_at = first_receipt_at + 2U;
+    uint32_t attempt = 0U;
+    uint8_t token[16];
+    uint8_t body[256];
+    captured frames[8];
+    captured probe;
+    captured rejection;
+    dmp_reliability_handle handle;
+    dmp_status status;
+    dmp_time_ms expires_at;
+
+    dmp_test_opaque_fill(body, sizeof body, 0x76U);
+    CHECK(open_pair_with_operation_limit(env, port, PROF_RADIO, now, 0, &attempt, 2U) == 0);
+    CHECK(request_freshness_token(&left, now, 12000U, token, NULL, NULL, 1));
+    CHECK(dmp_endpoint_submit_req_fresh(&left.endpoint, 2U, span(body, 1U),
+                                        span(token, sizeof token), now + 1U, &handle) == DMP_OK);
+    CHECK(pump_sender(&left, now + 1U, 1) == 0);
+    CHECK(take_queue(&left, frames, 8, now + 1U) == 1 && frames[0].type == DMP_TYPE_REQ);
+    CHECK(deliver_one(&right, &frames[0], now + 1U, &status) == 0 && status == DMP_OK);
+    CHECK(right.app.accepts == 1);
+    CHECK(pump_sender(&right, first_receipt_at, 1) == 0);
+    CHECK(take_queue(&right, frames, 8, first_receipt_at) == 1 && frames[0].type == DMP_TYPE_ACK);
+    CHECK(deliver_one(&left, &frames[0], first_receipt_at, &status) == 0 && status == DMP_OK);
+
+    /* The caller can send another operation, while the responder has only
+     * one application operation credit and still holds the first request. */
+    CHECK(request_freshness_token(&left, fragmented_at - 1U, 5000U, token, NULL, NULL, 1));
+    {
+        const dmp_endpoint_freshness_slot *lease = freshness_record(&right, token);
+        CHECK(lease != NULL);
+        expires_at = lease->expires_at;
+    }
+    CHECK(dmp_endpoint_submit_req_fresh(&left.endpoint, 2U, span(body, sizeof body),
+                                        span(token, sizeof token), fragmented_at,
+                                        &handle) == DMP_OK);
+    CHECK(pump_sender(&left, fragmented_at, 8) == 0);
+    CHECK(take_queue(&left, frames, 8, fragmented_at) == 8);
+    for (size_t index = 0U; index < 8U; index++) {
+        CHECK(frames[index].type == DMP_TYPE_REQ && frames[index].index == index);
+        CHECK(deliver_one(&right, &frames[index], fragmented_at, &status) == 0);
+        CHECK(status == (index == 7U ? DMP_BUSY : DMP_INCOMPLETE));
+    }
+    CHECK(right.app.accepts == 1 && right.app.assembled == 0 && right.wire.n == 0);
+    CHECK(right.assemblies[0].live != 0U && right.assemblies[0].complete != 0U &&
+          expires_at < right.assemblies[0].deadline);
+
+    /* A fresh-PN final probe can no longer authorize acceptance. The
+     * protocol rejection frees the assembly before its collection deadline. */
+    CHECK(reseal_new_pn(env, attempt, &frames[7], span(body + 224U, 32U),
+                        expires_at, &probe));
+    CHECK(deliver_one(&right, &probe, expires_at, &status) == 0 && status == DMP_OK);
+    CHECK(right.app.accepts == 1 && right.app.assembled == 0 &&
+          right.assemblies[0].live == 0U);
+    CHECK(pump_sender(&right, expires_at, 1) == 0);
+    CHECK(take_queue(&right, &rejection, 1, expires_at) == 1 && rejection.type == DMP_TYPE_ERR);
+
+    /* Drop the original rejection. A later probe gets the retained decision
+     * without reopening the assembly or delivering another request. */
+    CHECK(reseal_new_pn(env, attempt, &frames[7], span(body + 224U, 32U),
+                        expires_at + 1U, &probe));
+    CHECK(deliver_one(&right, &probe, expires_at + 1U, &status) == 0 && status == DMP_DUPLICATE);
+    CHECK(right.app.accepts == 1 && right.assemblies[0].live == 0U);
+    CHECK(pump_sender(&right, expires_at + 1U, 1) == 0);
+    CHECK(take_queue(&right, &rejection, 1, expires_at + 1U) == 1 &&
+          rejection.type == DMP_TYPE_ERR);
+    CHECK(deliver_one(&left, &rejection, expires_at + 1U, &status) == 0 && status == DMP_OK);
+    CHECK(left.app.rejections == 1 && left.app.wire_status == 6U);
+    close_session(env);
     return 0;
 }
 
@@ -4888,6 +4989,7 @@ static int test_gaps(session *env, port_ctx *port)
         captured probe[4];
         captured discard[QUEUE];
         captured held[4];
+        captured next_requests[8];
         uint32_t drop = 3U;
         int held_n = 0;
         int nstatus;
@@ -4899,6 +5001,7 @@ static int test_gaps(session *env, port_ctx *port)
         uint64_t receipt_pn;
         size_t i;
         dmp_time_ms result_at = now + RADIO_RECEIPT_MS + 1U;
+        dmp_time_ms active_duplicate_at = result_at + RADIO_RECEIPT_MS;
         dmp_time_ms status_at = result_at + RADIO_COLLECT_MS;
         dmp_time_ms probe_at;
         dmp_time_ms duplicate_at;
@@ -4912,6 +5015,7 @@ static int test_gaps(session *env, port_ctx *port)
             CHECK(status == DMP_OK || status == DMP_INCOMPLETE || status == DMP_DUPLICATE);
         }
         CHECK(right.app.accepts == 1 && right.app.have_pending != 0);
+        CHECK(right.app.assembled == 1 && right.assemblies[0].live == 0U);
         pending = right.app.pending;
 
         /* Resend every request slice with the same logical SEQ and fresh PN
@@ -4954,17 +5058,20 @@ static int test_gaps(session *env, port_ctx *port)
         CHECK(held_n == 1 && held[0].index == 3U);
         CHECK(left.app.results == 0);
 
-        /* A duplicate during the cached result transfer cannot start a second
-         * RSP burst. The active transfer continues on its existing schedule. */
+        /* A duplicate during the cached result transfer repeats only the
+         * request ACK. The active result keeps its schedule and budget. */
         for (i = 0U; i < 8U; i++) {
             CHECK(reseal_new_pn(env, index, &request_frames[i], span(body + i * 32U, 32U),
-                                result_at + 1U, &retained_duplicates[i]));
-            CHECK(deliver_one(&right, &retained_duplicates[i], result_at + 1U, &status) == 0);
+                                active_duplicate_at, &retained_duplicates[i]));
+            CHECK(deliver_one(&right, &retained_duplicates[i], active_duplicate_at, &status) == 0);
             CHECK(status == DMP_OK || status == DMP_DUPLICATE);
         }
-        CHECK(right.app.accepts == 1 && right.wire.n == 0);
-        CHECK(dmp_endpoint_poll(&right.endpoint, result_at + 1U) == DMP_OK);
-        CHECK(right.wire.n == 0);
+        CHECK(right.app.accepts == 1);
+        CHECK(dmp_endpoint_poll(&right.endpoint, active_duplicate_at) == DMP_OK);
+        nack = take_queue(&right, ack, 4, active_duplicate_at);
+        CHECK(nack == 1 && ack[0].type == DMP_TYPE_ACK);
+        CHECK(deliver_one(&left, &ack[0], active_duplicate_at, &status) == 0);
+        CHECK(status == DMP_OK || status == DMP_DUPLICATE);
         left.wire.now = status_at;
         CHECK(dmp_endpoint_poll(&left.endpoint, status_at) == DMP_OK);
         CHECK(left.assemblies[0].status_mask == (UINT32_C(1) << 3U));
@@ -4979,6 +5086,7 @@ static int test_gaps(session *env, port_ctx *port)
         CHECK(status == DMP_OK || status == DMP_DUPLICATE);
         CHECK(left.app.results == 1 && left.app.result_n == sizeof result);
         CHECK(memcmp(left.app.result_body, result, sizeof result) == 0);
+        CHECK(left.app.assembled == 1 && left.assemblies[0].live == 0U);
 
         /* Drop the result receipt, then let the sender's real timeout probe
          * recover an ACK without invoking the result callback twice. */
@@ -5010,8 +5118,13 @@ static int test_gaps(session *env, port_ctx *port)
         CHECK(live_result_senders == 0 && right.app.accepts == 1);
 
         /* A burst of duplicate slices can consume only one paced receipt.
-         * The remaining offers reuse the receipt SEQ with a fresh PN. */
+         * Reuse the single slot for a new request before the repeat. */
         duplicate_at = probe_at + RADIO_RECEIPT_MS + 1U;
+        CHECK(submit_req(&left, 1U, span(body, 256U), duplicate_at, &handle) == DMP_OK);
+        CHECK(pump_sender(&left, duplicate_at, 8) == 0);
+        CHECK(take_queue(&left, next_requests, 8, duplicate_at) == 8);
+        CHECK(deliver_one(&right, &next_requests[0], duplicate_at, &status) == 0);
+        CHECK(status == DMP_INCOMPLETE && right.assemblies[0].received_bitmap == 1U);
         for (i = 0U; i < 8U; i++) {
             CHECK(reseal_new_pn(env, index, &request_frames[i], span(body + i * 32U, 32U),
                                 duplicate_at, &retained_duplicates[i]));
@@ -5019,19 +5132,36 @@ static int test_gaps(session *env, port_ctx *port)
             CHECK(status == DMP_OK || status == DMP_DUPLICATE);
         }
         CHECK(right.app.accepts == 1 && left.app.results == 1);
-        right.wire.now = duplicate_at + RADIO_RECEIPT_MS;
-        CHECK(dmp_endpoint_poll(&right.endpoint, duplicate_at + RADIO_RECEIPT_MS) == DMP_OK);
-        nack = take_queue(&right, discard, QUEUE, duplicate_at + RADIO_RECEIPT_MS);
+        CHECK(right.assemblies[0].live != 0U && right.assemblies[0].received_bitmap == 1U);
+        nack = take_queue(&right, discard, QUEUE, duplicate_at);
         CHECK(nack == 1 && discard[0].type == DMP_TYPE_ACK);
         {
             uint8_t core[MTU];
             size_t core_size;
             dmp_frame_view receipt;
-            CHECK(captured_view(&discard[0], duplicate_at + RADIO_RECEIPT_MS, core,
-                                &core_size, &receipt));
+            CHECK(captured_view(&discard[0], duplicate_at, core, &core_size, &receipt));
             CHECK(receipt.fields.seq == receipt_seq && receipt.fields.security.pn > receipt_pn);
         }
-        CHECK(left.app.results == 1 && right.app.accepts == 1);
+
+        for (i = 1U; i < 8U; i++) {
+            CHECK(deliver_one(&right, &next_requests[i], duplicate_at, &status) == 0);
+            CHECK(status == DMP_OK || status == DMP_INCOMPLETE);
+        }
+        CHECK(right.app.accepts == 2 && right.app.assembled == 2 &&
+              right.assemblies[0].live == 0U);
+        CHECK(dmp_endpoint_complete(&right.endpoint, right.app.pending, true, 65U,
+                                    span(result, sizeof result), duplicate_at) == DMP_OK);
+        CHECK(pump_sender(&right, duplicate_at, 16) == 0);
+        CHECK(take_queue(&right, responses, 16, duplicate_at) == 16);
+        for (i = 0U; i < 16U; i++) {
+            CHECK(responses[i].type == DMP_TYPE_ERR && responses[i].index == i);
+            CHECK(deliver_one(&left, &responses[i], duplicate_at, &status) == 0);
+            CHECK(status == DMP_OK || status == DMP_INCOMPLETE);
+        }
+        CHECK(left.app.application_errors == 1 && left.app.assembled == 2 &&
+              left.assemblies[0].live == 0U);
+        CHECK(left.app.wire_status == 65U && left.app.result_n == sizeof result &&
+              memcmp(left.app.result_body, result, sizeof result) == 0);
     }
     report("fragmented-result-loss-duplicate-req", port, "pass");
     close_session(env);
@@ -5145,6 +5275,10 @@ int main(int argc, char **argv)
     if (failed == 0 && (strcmp(name, "freshness") == 0 || strcmp(name, "all") == 0)) {
         failed |= test_freshness(&env, &port);
         close_session(&env);
+        if (failed == 0) {
+            failed |= test_completed_request_lease_expiry(&env, &port);
+            close_session(&env);
+        }
     }
     if (strcmp(name, "geometry") != 0 && strcmp(name, "r6") != 0 && strcmp(name, "r7") != 0 &&
         strcmp(name, "retry_all") != 0 && strcmp(name, "relay_sample") != 0 &&

@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 import struct
 import subprocess
@@ -27,6 +27,7 @@ from dmp_peer.events import (  # noqa: E402
     TxSubmit,
     TxTerminal,
 )
+from dmp_peer.frame import parse_frame  # noqa: E402
 from dmp_peer.sample1 import Sample  # noqa: E402
 from dmp_peer.stream_r import StreamRDecoder, encode_stream_r  # noqa: E402
 from dmp_peer.testing import PeerEndpoint  # noqa: E402
@@ -398,6 +399,8 @@ def _pump(
     initial_c_frames: list[bytes],
     clock: _Clock,
     initial_peer_frames: list[bytes] | None = None,
+    *,
+    drop_c_wire: Callable[[bytes], bool] | None = None,
 ) -> list[Any]:
     pending = deque(("c", frame) for frame in initial_c_frames)
     pending.extend(("peer", frame) for frame in (initial_peer_frames or []))
@@ -407,6 +410,8 @@ def _pump(
             return observed
         side, wire = pending.popleft()
         if side == "c":
+            if drop_c_wire is not None and drop_c_wire(wire):
+                continue
             events = peer.handle(Receive(link=0, bytes=wire, at_ms=clock.next()))
             peer_frames, peer_events = _settle(peer, events, clock)
             observed.extend(peer_events)
@@ -769,27 +774,51 @@ class TestP23CPrimaryInterop(unittest.TestCase):
                 self._exercise_large_request_result(profile, seed)
 
     def _exercise_large_request_result(self, profile: str, seed: int) -> None:
-        request_payload = bytes((index % 256) ^ 0x5A for index in range(1024))
-        expected_result = bytes((index % 256) ^ 0xA5 for index in range(1024))
         c_endpoint, peer, clock = self.open_pair(b"\x5a" * 32, seed, manifest_name=profile)
-        request = c_endpoint.submit_req(2, request_payload, clock.next())
-        self.assertEqual(request.status, 0)
-        peer_events: list[Any] = []
-        for _ in range(64):
-            peer_events.extend(_pump(c_endpoint, peer, request.frames, clock))
-            if c_endpoint.last_state.results:
-                break
-            request = c_endpoint.poll(clock.advance(21))
+        self.assertEqual(peer.manifest.values["limits"]["assemblies_per_peer"], 1)
+        dropped: list[bytes] = []
+
+        def lose_second_result_ack(wire: bytes) -> bool:
+            if c_endpoint.last_state.results != 2 or dropped:
+                return False
+            dropped.append(wire)
+            return True
+
+        # Both payloads exceed the full core MTU in each direction.
+        for expected_count, size in enumerate((1024, 513), start=1):
+            request_payload = bytes((index % 256) ^ 0x5A for index in range(size))
+            expected_result = bytes((index % 256) ^ 0xA5 for index in range(size))
+            request = c_endpoint.submit_req(2, request_payload, clock.next())
             self.assertEqual(request.status, 0)
-        self.assertTrue(any(
-            isinstance(event, ApplicationEvent)
-            and event.kind == "request_accepted"
-            and event.service_id == 2
-            and event.payload == request_payload
-            for event in peer_events
-        ))
-        self.assertEqual(c_endpoint.last_state.results, 1)
-        self.assertEqual(c_endpoint.last_state.result, expected_result)
+            peer_events: list[Any] = []
+            for _ in range(64):
+                peer_events.extend(_pump(c_endpoint, peer, request.frames, clock,
+                                         drop_c_wire=lose_second_result_ack))
+                if c_endpoint.last_state.results == expected_count:
+                    break
+                request = c_endpoint.poll(clock.advance(21))
+                self.assertEqual(request.status, 0)
+            accepted = [
+                event.payload for event in peer_events if isinstance(event, ApplicationEvent)
+                and event.kind == "request_accepted" and event.service_id == 2
+            ]
+            self.assertEqual(accepted, [request_payload])
+            self.assertEqual(c_endpoint.last_state.results, expected_count)
+            self.assertEqual(c_endpoint.last_state.result, expected_result)
+
+        self.assertEqual(len(dropped), 1)
+        decoder = StreamRDecoder(max_encoded=263, max_core=256, candidate_timeout_ms=26, await_sync=False)
+        frames = [e.frame for e in decoder.feed(dropped[0], at_ms=clock.now_ms) if e.kind == "frame"]
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(parse_frame(frames[0], max_frame=256).message_type, 6)  # ACK
+        waiting = [r for r in peer.delivery.retained_results.values() if not r.acknowledged]
+        self.assertEqual(len(waiting), 1)
+        timeout = peer.manifest.values["timing"]["response_timeout_ms"]
+        retransmission, _ = _settle(peer, peer.handle(Advance(now_ms=clock.advance(timeout))), clock)
+        self.assertTrue(retransmission)
+        _pump(c_endpoint, peer, [], clock, initial_peer_frames=retransmission)
+        self.assertTrue(waiting[0].acknowledged)
+        self.assertEqual(c_endpoint.last_state.results, 2)
 
     def test_xx_rejects_wrong_remote_pin_without_activation_or_application_traffic(self) -> None:
         c_endpoint, peer, clock, peer_confirmation = self.open_xx_through_noise_confirmation(
