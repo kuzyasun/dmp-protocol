@@ -247,11 +247,12 @@ class TestPersistentEpochTransition(unittest.TestCase):
             )
 
         self.assertIs(observed["serial_factory"], serial_factory)
+        self.assertNotIn("expected_ready", observed)
         self.assertEqual(result["result"], "PASS")
         self.assertFalse(result["reset_verified"])
         self.assertEqual(result["epoch_progression"]["current_owner_previous_epoch"], 3)
 
-    def test_serial_reboot_transition_accepts_fixed_controller(self):
+    def test_serial_reboot_transition_accepts_both_fixed_roles(self):
         def ready_event(target, mac, boot_id, reason):
             return {
                 "event": "ready",
@@ -267,7 +268,8 @@ class TestPersistentEpochTransition(unittest.TestCase):
                 "espnow_v1_payload_mtu_bytes": 250,
                 "espnow_v2_payload_mtu_bytes": 1470,
                 "espnow_version": 2,
-                "peer_capacity": 1 if target == "esp32s3" else 4,
+                "peer_capacity": 1,
+                "fixed_role": "controller" if target == "esp32s3" else "peer",
                 "entropy_ready": True,
                 "test_mode": "authenticated-dmp-endpoint",
             }
@@ -368,6 +370,12 @@ class TestPersistentEpochTransition(unittest.TestCase):
 
         self.assertEqual(opened_ports, ["COM37", "COM37", "COM40", "COM40"])
         self.assertIs(pair_call["serial_factory"], serial_factory)
+        self.assertEqual(pair_call["expected_ready"], {
+            "s3": {"target": "esp32s3", "mac": "20:6e:f1:b0:f0:2c", "peer_capacity": 1,
+                   "fixed_role": "controller", "boot_id": s3_after},
+            "c3": {"target": "esp32c3", "mac": "94:a9:90:7b:ef:00", "peer_capacity": 1,
+                   "fixed_role": "peer", "boot_id": c3_after},
+        })
         self.assertTrue(result["reset_verified"])
         self.assertEqual(result["epoch_progression"]["current_owner_previous_epoch"], 3)
         self.assertEqual(result["current_pair"]["nvs_epoch_check"]["reserved_epoch"], 4)
@@ -447,7 +455,7 @@ class TestPersistentEpochTransition(unittest.TestCase):
         self.assertNotIn(("write", "SESSION 0123456789abcdef"), handle.operations)
         self.assertTrue(handle.closed)
 
-    def test_external_power_preflight_accepts_fresh_boots_with_fixed_controller(self):
+    def test_external_power_preflight_accepts_fresh_boots_with_both_fixed_roles(self):
         def ready(target, mac, boot_id):
             return {
                 "event": "ready", "target": target, "idf": "ESP-IDF v6.1",
@@ -455,7 +463,8 @@ class TestPersistentEpochTransition(unittest.TestCase):
                 "channel": 1, "boot_id": boot_id, "reset_reason": "power_on",
                 "decoded_core_mtu_bytes": 256, "stream_r_encoded_mtu_bytes": 263,
                 "espnow_v1_payload_mtu_bytes": 250, "espnow_v2_payload_mtu_bytes": 1470,
-                "espnow_version": 2, "peer_capacity": 1 if target == "esp32s3" else 4,
+                "espnow_version": 2, "peer_capacity": 1,
+                "fixed_role": "controller" if target == "esp32s3" else "peer",
                 "test_mode": "authenticated-dmp-endpoint",
             }
 
@@ -491,6 +500,12 @@ class TestPersistentEpochTransition(unittest.TestCase):
             current_dir = root / "evidence" / "pair_stub"
 
             def pair_runner(**kwargs):
+                self.assertEqual(kwargs["expected_ready"], {
+                    "s3": {"target": "esp32s3", "mac": "20:6e:f1:b0:f0:2c", "peer_capacity": 1,
+                           "fixed_role": "controller", "boot_id": "c" * 16},
+                    "c3": {"target": "esp32c3", "mac": "94:a9:90:7b:ef:00", "peer_capacity": 1,
+                           "fixed_role": "peer", "boot_id": "d" * 16},
+                })
                 current_dir.mkdir(parents=True)
                 result = {
                     "result": "PASS", "test_mode": "authenticated-dmp-endpoint",
@@ -531,6 +546,23 @@ class TestPersistentEpochTransition(unittest.TestCase):
         self.assertNotIn("nvs_flash_erase(", source)
         self.assertIn('\\"reason\\":\\"nvs-init\\"', source)
         self.assertIn('\\"erase_attempted\\":false', source)
+
+    def test_external_power_pair_must_use_the_boot_seen_in_preflight(self):
+        previous = {"s3_boot_id": "a" * 16, "c3_boot_id": "b" * 16}
+        current = {"s3_boot_id": "e" * 16, "c3_boot_id": "d" * 16,
+                   "s3_reset_reason": "power_on", "c3_reset_reason": "power_on"}
+        pair_runs = [(previous, nvs_event(1, 2)), (current, nvs_event(3, 4))]
+        preflights = [{"boot_id_after": boot_id * 16, "ready_identity": {}} for boot_id in ("c", "d")]
+        with tempfile.TemporaryDirectory() as temp:
+            with patch("serial_dmp_restart.load_pair_nvs_event", side_effect=pair_runs), patch(
+                "serial_dmp_restart.observe_external_power_reset", side_effect=preflights
+            ):
+                with self.assertRaisesRegex(DmpTestError, "S3 pair run boot identity does not match external-power"):
+                    run_persistent_transition(
+                        s3_port="COM37", c3_port="COM40", previous_run=temp,
+                        reset_mode="external-power", operator_confirms_power_cycle=True,
+                        evidence_dir=temp, pair_runner=lambda **kwargs: {"evidence_dir": temp},
+                    )
 
     def test_reboot_confirmation_is_flushed_before_restart(self):
         source = FIRMWARE_MAIN.read_text(encoding="utf-8")
@@ -666,42 +698,44 @@ class TestPersistentEpochTransition(unittest.TestCase):
         self.assertFalse(after_handle.dtr)
         self.assertFalse(after_handle.rts)
 
-    def test_serial_reboot_rejects_nonsoftware_reset_reason(self):
+    def test_serial_reboot_rejects_nonsoftware_reset_and_changed_firmware_kind(self):
         common_ready = {
             "event": "ready", "target": "esp32s3", "idf": "ESP-IDF v6.1",
             "firmware": "dmp-espnow-dmp/0.1", "mac": "28:37:2f:75:5d:64",
             "channel": 1, "decoded_core_mtu_bytes": 256,
             "stream_r_encoded_mtu_bytes": 263, "espnow_v1_payload_mtu_bytes": 250,
             "espnow_v2_payload_mtu_bytes": 1470, "espnow_version": 2,
-            "peer_capacity": 4, "entropy_ready": True,
+            "peer_capacity": 1, "fixed_role": "controller", "entropy_ready": True,
             "test_mode": "authenticated-dmp-endpoint",
         }
         before = {**common_ready, "boot_id": "a" * 16, "reset_reason": "power_on"}
-        after = {**common_ready, "boot_id": "b" * 16, "reset_reason": "panic"}
-        handles = [
-            FakeSerial({
-                "INFO": [before],
-                "REBOOT": [{
-                    "event": "reboot_requested", "target": "esp32s3", "boot_id": before["boot_id"]
-                }],
-            }),
-            FakeSerial({"INFO": [after]}),
-        ]
+        rebooted = {**common_ready, "boot_id": "b" * 16, "reset_reason": "software"}
+        universal = {**rebooted, "peer_capacity": 4}
+        del universal["fixed_role"]
+        for after, error in (({**rebooted, "reset_reason": "panic"}, "expected 'software'"),
+                             (universal, "S3 ready changed peer_capacity")):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as temp:
+                handles = [
+                    FakeSerial({
+                        "INFO": [before],
+                        "REBOOT": [{
+                            "event": "reboot_requested", "target": "esp32s3", "boot_id": before["boot_id"]
+                        }],
+                    }),
+                    FakeSerial({"INFO": [after]}),
+                ]
 
-        def factory(port, **kwargs):
-            handle = handles.pop(0)
-            handle.port = port
-            handle.dtr = False
-            handle.rts = False
-            handle.open()
-            return handle
+                def factory(port, **kwargs):
+                    handle = handles.pop(0)
+                    handle.port = port
+                    handle.open()
+                    return handle
 
-        with tempfile.TemporaryDirectory() as temp:
-            with self.assertRaisesRegex(DmpTestError, "expected 'software'"):
-                request_serial_restart(
-                    "COM37", "s3", "esp32s3", "c" * 16, Path(temp),
-                    timeout=1.0, serial_factory=factory,
-                )
+                with self.assertRaisesRegex(DmpTestError, error):
+                    request_serial_restart(
+                        "COM37", "s3", "esp32s3", "c" * 16, Path(temp),
+                        timeout=1.0, serial_factory=factory,
+                    )
 
 
 if __name__ == "__main__":

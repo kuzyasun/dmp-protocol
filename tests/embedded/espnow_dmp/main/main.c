@@ -54,11 +54,38 @@
 #include <string.h>
 #include <unistd.h>
 
-#ifdef DMP_QUAL_FIXED_RETRY2_CONTROLLER
+#if defined(DMP_QUAL_FIXED_RETRY2_CONTROLLER) && defined(DMP_QUAL_FIXED_RETRY2_PEER)
+#error "Select only one fixed retry-2 qualifier role"
+#endif
+#if defined(DMP_QUAL_FIXED_RETRY2_CONTROLLER) || defined(DMP_QUAL_FIXED_RETRY2_PEER)
+#define DMP_QUAL_FIXED_RETRY2 1
+#endif
+
+#if defined(DMP_QUAL_FIXED_RETRY2_CONTROLLER)
 #include "../qualification_retry2_controller_storage.h"
 #define QUAL_MAX_PEERS QUAL_FIXED_RETRY2_CONTROLLER_PEERS
+#define QUAL_FIXED_ROLE ROLE_CONTROLLER
+#define QUAL_FIXED_ROLE_NAME "controller"
+#define QUAL_FIXED_NODE QUAL_FIXED_RETRY2_CONTROLLER_NODE
+#define QUAL_FIXED_SCRATCH QUAL_FIXED_RETRY2_CONTROLLER_SCRATCH
+typedef qual_retry2_controller_buffers qual_fixed_buffers;
+#define qual_fixed_storage_init qual_retry2_controller_storage_init
+#elif defined(DMP_QUAL_FIXED_RETRY2_PEER)
+#include "../qualification_retry2_peer_storage.h"
+#define QUAL_MAX_PEERS QUAL_FIXED_RETRY2_PEER_PEERS
+#define QUAL_FIXED_ROLE ROLE_PEER
+#define QUAL_FIXED_ROLE_NAME "peer"
+#define QUAL_FIXED_NODE QUAL_FIXED_RETRY2_PEER_NODE
+#define QUAL_FIXED_SCRATCH QUAL_FIXED_RETRY2_PEER_SCRATCH
+#define QUAL_SAMPLE1_PRODUCER_ENABLED 0
+typedef qual_retry2_peer_buffers qual_fixed_buffers;
+#define qual_fixed_storage_init qual_retry2_peer_storage_init
 #else
 #define QUAL_MAX_PEERS 4U
+#endif
+
+#ifndef QUAL_SAMPLE1_PRODUCER_ENABLED
+#define QUAL_SAMPLE1_PRODUCER_ENABLED 1
 #endif
 
 #define QUAL_CHANNEL 1U
@@ -86,10 +113,10 @@ _Static_assert(ESP_NOW_MAX_TOTAL_PEER_NUM >= QUAL_MAX_PEERS,
                "ESP-NOW peer table must fit qualification peers");
 _Static_assert(QUAL_RAW_MTU_PROBE_HEADER_BYTES < QUAL_ESPNOW_V2_PAYLOAD_MTU_BYTES,
                "Raw MTU probe header must fit inside an ESP-NOW v2 payload");
-#ifdef DMP_QUAL_FIXED_RETRY2_CONTROLLER
+#ifdef DMP_QUAL_FIXED_RETRY2
 _Static_assert(QUAL_FIXED_RETRY2_CORE_MTU == QUAL_DECODED_CORE_MTU_BYTES &&
                QUAL_FIXED_RETRY2_ENCODED_MTU == QUAL_STREAM_R_ENCODED_MTU_BYTES,
-               "Fixed retry-2 controller must use the qualifier's transport MTUs");
+               "Fixed retry-2 storage must use the qualifier's transport MTUs");
 #endif
 
 /*
@@ -238,13 +265,12 @@ static const char *profile_sample1_anchor_key(const char *profile_name)
     return strcmp(profile_name, "retry-2") == 0 ? "s1_anch_test" : "s1_anch_mp";
 }
 
-#ifdef DMP_QUAL_FIXED_RETRY2_CONTROLLER
+#ifdef DMP_QUAL_FIXED_RETRY2
 static bool fixed_configuration_matches(const qual_profile *profile, qual_role role,
                                         uint32_t node_id, uint32_t scratch_slots)
 {
-    return profile == &QUAL_PROFILES[0] && role == ROLE_CONTROLLER &&
-           node_id == QUAL_FIXED_RETRY2_CONTROLLER_NODE &&
-           scratch_slots == QUAL_FIXED_RETRY2_CONTROLLER_SCRATCH;
+    return profile == &QUAL_PROFILES[0] && role == QUAL_FIXED_ROLE &&
+           node_id == QUAL_FIXED_NODE && scratch_slots == QUAL_FIXED_SCRATCH;
 }
 #else
 static bool profile_peer_count_fits(const qual_profile *profile)
@@ -280,8 +306,8 @@ static dmp_provider *g_provider = NULL;
 
 /* Endpoint storage buffers */
 static void *g_admission_storage = NULL;
-#ifdef DMP_QUAL_FIXED_RETRY2_CONTROLLER
-static qual_retry2_controller_buffers g_fixed_buffers;
+#ifdef DMP_QUAL_FIXED_RETRY2
+static qual_fixed_buffers g_fixed_buffers;
 #else
 static dmp_endpoint_peer_state g_peer_states[QUAL_MAX_PEERS];
 static dmp_identity_slot g_identity_slots[QUAL_MAX_PEERS * 3U];
@@ -566,7 +592,7 @@ static bool g_sample1_active = false;
 static size_t qualification_static_storage_bytes(void)
 {
     return sizeof(g_state) + sizeof(g_endpoint) + sizeof(g_transport) +
-#ifdef DMP_QUAL_FIXED_RETRY2_CONTROLLER
+#ifdef DMP_QUAL_FIXED_RETRY2
            sizeof(g_fixed_buffers) +
 #else
            sizeof(g_peer_states) + sizeof(g_identity_slots) +
@@ -580,8 +606,9 @@ static size_t qualification_static_storage_bytes(void)
            sizeof(g_data_staging) + sizeof(g_data_frame) +
 #endif
            sizeof(g_command_scratch) +
-           sizeof(g_sample_endpoint) + sizeof(g_sample_anchor) +
-           sizeof(g_sample_store);
+           (QUAL_SAMPLE1_PRODUCER_ENABLED
+                ? sizeof(g_sample_endpoint) + sizeof(g_sample_anchor) + sizeof(g_sample_store)
+                : 0U);
 }
 
 static size_t qualification_dynamic_object_bytes(void)
@@ -775,7 +802,7 @@ static void execute_nvs_check(void)
     uint64_t started_us = (uint64_t)esp_timer_get_time();
     format_session(session);
 
-    if (!g_state.stack_initialized ||
+    if (!QUAL_SAMPLE1_PRODUCER_ENABLED || !g_state.stack_initialized ||
         g_state.local_node_id != g_state.active_profile->producer) {
         printf("{\"event\":\"nvs_epoch_check\",\"session\":\"%s\","
                "\"status\":\"fail_not_producer\"}\n", session);
@@ -850,7 +877,7 @@ static void on_endpoint_notice(void *user, const dmp_endpoint_notice *notice)
     char session[QUAL_SESSION_BYTES * 2U + 1U];
     format_session(session);
 
-    if (g_sample_endpoint.initialized != 0U &&
+    if (QUAL_SAMPLE1_PRODUCER_ENABLED && g_sample_endpoint.initialized != 0U &&
         ((notice->event == DMP_ENDPOINT_REQUEST && notice->service_id == QUAL_SERVICE_SAMPLE1) ||
          notice->event == DMP_ENDPOINT_DATA_RELEASED || notice->event == DMP_ENDPOINT_DATA_CREDIT)) {
         (void)dmp_sample1_endpoint_handle_notice(&g_sample_endpoint, notice, hw_hs_now_ms(NULL));
@@ -1120,6 +1147,9 @@ static void log_ready(void)
            "\"decoded_core_mtu_bytes\":%u,\"stream_r_encoded_mtu_bytes\":%u,"
            "\"espnow_v1_payload_mtu_bytes\":%u,\"espnow_v2_payload_mtu_bytes\":%u,"
            "\"espnow_version\":%" PRIu32 ",\"peer_capacity\":%u,"
+#ifdef DMP_QUAL_FIXED_RETRY2
+           "\"fixed_role\":\"" QUAL_FIXED_ROLE_NAME "\","
+#endif
            "\"entropy_ready\":%s,"
            "\"test_mode\":\"authenticated-dmp-endpoint\"}\n",
            CONFIG_IDF_TARGET, mac_text, QUAL_CHANNEL, g_boot_id,
@@ -1134,7 +1164,7 @@ static bool init_dmp_stack(const qual_profile *profile, qual_role role, uint32_t
                            uint32_t handshake_scratch_slots)
 {
     dmp_admitted_profile *admitted = &g_command_scratch.startup.admitted;
-#ifdef DMP_QUAL_FIXED_RETRY2_CONTROLLER
+#ifdef DMP_QUAL_FIXED_RETRY2
     if (!fixed_configuration_matches(profile, role, local_node_id, handshake_scratch_slots)) {
         return false;
     }
@@ -1208,8 +1238,8 @@ static bool init_dmp_stack(const qual_profile *profile, qual_role role, uint32_t
 
     /* Endpoint storage */
     dmp_endpoint_storage storage;
-#ifdef DMP_QUAL_FIXED_RETRY2_CONTROLLER
-    qual_retry2_controller_storage_init(&storage, &g_fixed_buffers);
+#ifdef DMP_QUAL_FIXED_RETRY2
+    qual_fixed_storage_init(&storage, &g_fixed_buffers);
     storage.profile_authority = &profile->config;
 #else
     memset(&storage, 0, sizeof storage);
@@ -1252,7 +1282,7 @@ static bool init_dmp_stack(const qual_profile *profile, qual_role role, uint32_t
     }
     storage.handshake_admission = g_admission_storage;
     storage.handshake_admission_capacity = admission_size;
-#ifndef DMP_QUAL_FIXED_RETRY2_CONTROLLER
+#ifndef DMP_QUAL_FIXED_RETRY2
     storage.handshake_max_pending = admitted->peers * profile->handshake_budget.max_pending;
     storage.handshake_max_scratch = handshake_scratch_slots;
     storage.handshake_global_work = profile->handshake_budget.global_work;
@@ -1305,9 +1335,11 @@ static bool init_dmp_stack(const qual_profile *profile, qual_role role, uint32_t
     }
 
     /* Only the manifest SAMPLE-1 producer owns the durable epoch and sample. */
-    g_sample1_active = false;
-    g_state.sample_flush_pending = false;
-    if (local_node_id == profile->producer) {
+    if (QUAL_SAMPLE1_PRODUCER_ENABLED) {
+        g_sample1_active = false;
+        g_state.sample_flush_pending = false;
+    }
+    if (QUAL_SAMPLE1_PRODUCER_ENABLED && local_node_id == profile->producer) {
         if (g_sample_nvs_handle == 0) {
             esp_err_t nvs_status = nvs_open("dmp_test_nvs", NVS_READWRITE,
                                             &g_sample_nvs_handle);
@@ -1596,7 +1628,7 @@ static bool activate_authenticated_peer(qual_peer_entry *peer, uint32_t attempt_
         endpoint_status = dmp_endpoint_set_peer_grants(
             &g_endpoint, peer->handle, grants, grant_count);
     }
-    if (endpoint_status == DMP_OK && g_sample1_active) {
+    if (QUAL_SAMPLE1_PRODUCER_ENABLED && endpoint_status == DMP_OK && g_sample1_active) {
         sample_status = dmp_sample1_endpoint_activate_peer(
             &g_sample_endpoint, peer->handle);
     }
@@ -2242,15 +2274,9 @@ static uint32_t sample_endpoint_live_peer_records(void)
 static void rotate_sample1_epoch(uint32_t sample_value)
 {
     char session[QUAL_SESSION_BYTES * 2U + 1U];
-    uint64_t previous_epoch = g_sample_endpoint.owner.epoch;
-    uint64_t reserved_epoch = 0U;
-    uint64_t new_epoch = 0U;
-    uint32_t peer_records_before = sample_endpoint_live_peer_records();
-    dmp_sample1_owner_result result;
-    dmp_time_ms now;
-
     format_session(session);
-    if (g_state.role != ROLE_CONTROLLER || g_sample_endpoint.initialized == 0U ||
+    if (!QUAL_SAMPLE1_PRODUCER_ENABLED || g_state.role != ROLE_CONTROLLER ||
+        g_sample_endpoint.initialized == 0U ||
         g_sample_endpoint.owner.stopped) {
         printf("{\"event\":\"sample1_epoch_transition\",\"session\":\"%s\","
                "\"status\":\"not-ready\",\"owner_status\":%d}\n",
@@ -2258,8 +2284,12 @@ static void rotate_sample1_epoch(uint32_t sample_value)
         return;
     }
 
-    now = (dmp_time_ms)(esp_timer_get_time() / 1000LL);
-    result = dmp_sample1_endpoint_begin_epoch(&g_sample_endpoint, now);
+    uint64_t previous_epoch = g_sample_endpoint.owner.epoch;
+    uint64_t reserved_epoch = 0U;
+    uint64_t new_epoch = 0U;
+    uint32_t peer_records_before = sample_endpoint_live_peer_records();
+    dmp_time_ms now = (dmp_time_ms)(esp_timer_get_time() / 1000LL);
+    dmp_sample1_owner_result result = dmp_sample1_endpoint_begin_epoch(&g_sample_endpoint, now);
     if (result == DMP_SAMPLE1_OWNER_OK) {
         new_epoch = g_sample_endpoint.owner.epoch;
         reserved_epoch = new_epoch;
@@ -2392,7 +2422,7 @@ static void handle_command(const char *line)
             printf("{\"event\":\"command_rejected\",\"reason\":\"unknown-profile\"}\n");
             return;
         }
-#ifdef DMP_QUAL_FIXED_RETRY2_CONTROLLER
+#ifdef DMP_QUAL_FIXED_RETRY2
         if (!fixed_configuration_matches(profile, role, requested_node_id, requested_scratch_slots)) {
             printf("{\"event\":\"command_rejected\",\"reason\":\"unsupported-fixed-configuration\"}\n");
             return;
@@ -2412,9 +2442,11 @@ static void handle_command(const char *line)
         if (!init_dmp_stack(profile, role, requested_node_id, requested_scratch_slots)) {
             /* A late failure can leave a SAMPLE-1 owner bound to the endpoint.
              * Drop unpublished state before a retry can select a peer role. */
-            memset(&g_sample_endpoint, 0, sizeof(g_sample_endpoint));
-            g_sample1_active = false;
-            g_state.sample_flush_pending = false;
+            if (QUAL_SAMPLE1_PRODUCER_ENABLED) {
+                memset(&g_sample_endpoint, 0, sizeof(g_sample_endpoint));
+                g_sample1_active = false;
+                g_state.sample_flush_pending = false;
+            }
             printf("{\"event\":\"role_failed\",\"session\":\"%s\",\"role\":\"%s\",\"reason\":\"stack-init-failed\"}\n",
                    session, arg1);
             return;
@@ -2497,7 +2529,13 @@ static void handle_command(const char *line)
         esp_peer.ifidx = WIFI_IF_STA;
         esp_peer.encrypt = false;
         if (!esp_now_is_peer_exist(mac)) {
-            ESP_ERROR_CHECK(esp_now_add_peer(&esp_peer));
+            esp_err_t add_status = esp_now_add_peer(&esp_peer);
+            if (add_status != ESP_OK) {
+                rollback_peer_setup(peer, peer_idx, false, false);
+                printf("{\"event\":\"command_rejected\",\"reason\":\"esp-now-add-peer-failed\","
+                       "\"status\":%d}\n", (int)add_status);
+                return;
+            }
             esp_peer_added = true;
         }
         log_peer_setup_stage("esp_now_peer_ready", peer_setup_started_us);
@@ -2864,7 +2902,8 @@ void app_main(void)
         if (g_state.stack_initialized) {
             (void)dmp_endpoint_poll(&g_endpoint, now);
         }
-        if (g_state.sample_flush_pending && g_sample_endpoint.initialized != 0U) {
+        if (QUAL_SAMPLE1_PRODUCER_ENABLED && g_state.sample_flush_pending &&
+            g_sample_endpoint.initialized != 0U) {
             g_state.sample_flush_pending = false;
             if (dmp_sample1_endpoint_flush(&g_sample_endpoint, hw_hs_now_ms(NULL)) == DMP_SAMPLE1_OWNER_BUSY) {
                 g_state.sample_flush_pending = true;

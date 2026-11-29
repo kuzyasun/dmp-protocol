@@ -23,30 +23,39 @@ configuring new and existing build directories.
 > this qualification target are fixed and public. They are strictly for automated test
 > validation and MUST NOT be used in production firmware.
 
-### Fixed retry-2 controller
+### Fixed retry-2 images
 
-The default build accepts both profiles and both roles. To build a fixed retry-2
-controller from the repository root, run:
+The default build accepts both profiles and both roles. Build either fixed role
+from the repository root with its own build directory.
 
 ```text
 eim run "idf.py -C tests/embedded/espnow_dmp -B build/espnow-fixed-retry2-s3 -DIDF_TARGET=esp32s3 -DDMP_QUAL_FIXED_RETRY2_CONTROLLER=ON build" v6.1
+eim run "idf.py -C tests/embedded/espnow_dmp -B build/espnow-fixed-retry2-c3 -DIDF_TARGET=esp32c3 -DDMP_QUAL_FIXED_RETRY2_PEER=ON build" v6.1
 ```
 
-Use `-DIDF_TARGET=esp32c3` and a separate build directory to build the C3 image.
-The fixed build accepts `PROFILE retry-2` and `ROLE controller retry-2 10 1`. It
-reports a peer capacity of one and uses the same session, peer registration,
-SEC-1 handshake and SAMPLE-1 setup commands. For the S3/C3 pair, restart and
-live epoch transition scripts, use the fixed S3 controller image and the
-default C3 peer image.
+Either role can be built for either chip by selecting `IDF_TARGET`. The two fixed
+build options are mutually exclusive. Both images accept `PROFILE retry-2` and
+report `peer_capacity: 1` and `fixed_role` in `ready` events. The controller
+accepts `ROLE controller retry-2 10 1` and enrolls node 20. The peer accepts
+`ROLE peer retry-2 20 1` and enrolls node 10. The pair, restart and live epoch
+transition runners accept the fixed controller on the S3 and the fixed peer on
+the C3, independently or together with the corresponding default images.
+Pair evidence records each board's role, peer capacity, target and MAC address.
+The restart and live epoch runners require that identity to survive the reset.
 
 `generate_profiles.py` validates the pinned manifest bytes and emits the fixed
-role's typed endpoint backing and initializer. The caller defines the backing
-object and supplies the admitted profile, transport, grant table, application
-hooks and SEC-1 admission arena. The backing has separate spans for four
+roles' typed endpoint backing and initializers from the same layout. Both use the
+manifest's producer-consumer order for profile authority and set the SEC-1 local
+and remote identities according to the role. The backing has separate spans for four
 1,024-byte outgoing messages, four 1,024-byte cached results and one 1,024-byte
-partial receive. It also includes the admitted descriptor and metadata pools,
-Stream R buffers and SAMPLE-1 DATA staging. The qualifier uses its existing
-shared admission allocation and provider setup. Regenerate with
+partial receive. Both roles retain the acknowledged service-2 pools and SAMPLE-1
+DATA staging required by the manifest. The peer can issue SAMPLE-1 READ and
+validate the result and telemetry. The controller owns the SAMPLE-1 publisher
+and durable epoch storage, so `NVS_CHECK` reports `fail_not_producer` on the peer.
+Both images initialize platform NVS as part of ESP-IDF startup. SAMPLE-1 epoch
+storage opens only on the controller.
+Both roles use the existing shared SEC-1 admission allocation and provider setup.
+Regenerate with
 `python tests/embedded/espnow_dmp/generate_profiles.py` and verify the checked-in
 inputs with the same command plus `--check`. The fixed ESP-IDF build runs that
 check automatically, including on incremental builds.
@@ -230,7 +239,11 @@ eim run "idf.py -C tests/embedded/espnow_dmp -B build/espnow-startup-test qemu m
 
 The guest checks serial command events, provider failure and reuse, rollback after an
 injected initial SAMPLE-1 publish failure, successful peer retry, and balanced and constant
-entropy statistics with complete workspace clearing. A successful run prints
+entropy statistics with complete workspace clearing. For a fixed-role guest add its build
+option above and use a separate build directory. Each fixed guest also checks its own
+identity and remote enrollment, manifest authority and exact pool capacities, and retries
+after injected registration failures. The fixed peer checks that its startup and producer
+diagnostics leave SAMPLE-1 NVS unopened. A successful run prints
 `DMP_QUAL_STARTUP_TEST PASS`. A failed assertion prints `DMP_QUAL_STARTUP_TEST FAIL` followed
 by the failing check. Exit the monitor after the result. The hardware runner provides RF evidence.
 

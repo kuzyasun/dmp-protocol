@@ -116,7 +116,7 @@ static const qual_profile QUAL_PROFILES[] = {
            { 20U, 2U, DMP_ENDPOINT_PERMIT_DATA | DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT },
        },
     },
-#ifndef DMP_QUAL_FIXED_RETRY2_CONTROLLER
+#ifndef DMP_QUAL_FIXED_RETRY2
     { .name = "multi-peer",
        .producer = 20U,
        .consumers = { 10U, 35U, 34U, 36U },

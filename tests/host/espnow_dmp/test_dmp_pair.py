@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -20,7 +22,7 @@ from serial_dmp_common import (
     validate_ready_event,
     validate_resources_event,
 )
-from serial_dmp_pair import run_dmp_pair, validate_dmp_pair_events
+from serial_dmp_pair import load_pair_ready_identities, run_dmp_pair, validate_dmp_pair_events
 
 S3_MAC = "28:37:2f:75:5d:64"
 C3_MAC = "20:6e:f1:b0:f0:2c"
@@ -230,6 +232,108 @@ class TestDmpPair(unittest.TestCase):
         self.assertEqual(result["result"], "PASS")
         with self.assertRaisesRegex(DmpTestError, "Peer capacity is 1, expected 4"):
             validate_dmp_pair_events(events_for("c3"), 1024, SESSION)
+
+    def test_pair_accepts_fixed_roles_individually_and_together(self):
+        for fixed_roles in ({"s3": "controller"}, {"c3": "peer"}, {"s3": "controller", "c3": "peer"}):
+            with self.subTest(fixed_roles=fixed_roles):
+                events = [
+                    (side, {**event, "peer_capacity": 1, "fixed_role": fixed_roles[side]}
+                     if side in fixed_roles and event["event"] == "ready" else event)
+                    for side, event in make_passing_pair_events(1024)
+                ]
+                self.assertEqual(validate_dmp_pair_events(events, 1024, SESSION)["result"], "PASS")
+
+    def test_ready_role_sanity_is_required_when_reported(self):
+        for invalid_side, role in (("s3", "peer"), ("c3", "controller"), ("c3", None)):
+            with self.subTest(side=invalid_side, role=role):
+                events = [
+                    (side, {**event, "peer_capacity": 1, "fixed_role": role}
+                     if side == invalid_side and event["event"] == "ready" else event)
+                    for side, event in make_passing_pair_events(1024)
+                ]
+                with self.assertRaisesRegex(DmpTestError, "Unexpected fixed role"):
+                    validate_dmp_pair_events(events, 1024, SESSION)
+        universal_capacity = {**make_ready("esp32s3", S3_MAC), "fixed_role": "controller"}
+        with self.assertRaisesRegex(DmpTestError, "Unexpected fixed role"):
+            validate_ready_event(universal_capacity, "esp32s3")
+        events = [(side, universal_capacity if side == "s3" and event["event"] == "ready" else event)
+                  for side, event in make_passing_pair_events(1024)]
+        with self.assertRaisesRegex(DmpTestError, "Fixed role must report a peer capacity of one"):
+            validate_dmp_pair_events(events, 1024, SESSION)
+
+    def test_pair_accepts_duplicate_ready_from_the_same_boot(self):
+        s3_ready = {**make_ready("esp32s3", S3_MAC), "peer_capacity": 1, "fixed_role": "controller"}
+        events = make_passing_pair_events(1024)
+        events[0] = ("s3", s3_ready)
+        events.append(("s3", {**s3_ready, "mac": S3_MAC.upper()}))
+        events.append(events[1])
+        evidence = validate_dmp_pair_events(events, 1024, SESSION)
+        self.assertEqual(evidence["ready_identity"], {
+            "s3": {"target": "esp32s3", "mac": S3_MAC, "peer_capacity": 1, "fixed_role": "controller"},
+            "c3": {"target": "esp32c3", "mac": C3_MAC, "peer_capacity": 4, "fixed_role": None},
+        })
+
+    def test_pair_validates_first_ready_even_when_followed_by_a_valid_ready(self):
+        for changes, error in (({"peer_capacity": 1, "fixed_role": "peer"}, "Unexpected fixed role"),
+                               ({"target": "esp32c3"}, "Target mismatch")):
+            with self.subTest(changes=changes):
+                events = make_passing_pair_events(1024)
+                events.insert(0, ("s3", {**events[0][1], **changes}))
+                with self.assertRaisesRegex(DmpTestError, error):
+                    validate_dmp_pair_events(events, 1024, SESSION)
+
+    def test_pair_rejects_identity_or_capability_changes_between_valid_ready_events(self):
+        cases = (
+            ({}, {"boot_id": "c" * 16}, "boot_id"),
+            ({}, {"reset_reason": "software"}, "reset_reason"),
+            ({}, {"mac": "02:00:00:00:00:01"}, "mac"),
+            ({}, {"espnow_version": 3}, "espnow_version"),
+            ({"peer_capacity": 1}, {"fixed_role": "controller"}, "fixed_role"),
+            ({"peer_capacity": 1, "fixed_role": "controller"},
+             {"peer_capacity": 4, "fixed_role": None}, "peer_capacity"),
+        )
+        for initial, changes, field in cases:
+            with self.subTest(field=field):
+                events = make_passing_pair_events(1024)
+                first = {**events[0][1], **initial}
+                second = {**first, **changes}
+                if second.get("fixed_role") is None:
+                    second.pop("fixed_role", None)
+                events[0] = ("s3", first)
+                events.append(("s3", second))
+                with self.assertRaisesRegex(DmpTestError, f"S3 ready changed {field}"):
+                    validate_dmp_pair_events(events, 1024, SESSION)
+
+    def test_historical_pair_identity_is_recovered_from_ready_logs(self):
+        result = {"s3_boot_id": "a" * 16, "s3_mac": S3_MAC, "c3_mac": C3_MAC}
+        s3_ready = {**make_ready("esp32s3", S3_MAC), "peer_capacity": 1}
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            (directory / "events_s3.jsonl").write_text(
+                json.dumps({"side": "s3", "event": s3_ready}) + "\n", encoding="utf-8"
+            )
+            self.assertEqual(load_pair_ready_identities(result, directory), {
+                "s3": {"target": "esp32s3", "mac": S3_MAC, "peer_capacity": 1, "fixed_role": None},
+                "c3": {"target": "esp32c3", "mac": C3_MAC},
+            })
+            with self.assertRaisesRegex(DmpTestError, "summary boot identity disagrees"):
+                load_pair_ready_identities({**result, "s3_boot_id": "b" * 16}, directory)
+
+    def test_pair_summary_is_checked_against_retained_ready(self):
+        events = make_passing_pair_events(1024)
+        evidence = validate_dmp_pair_events(events, 1024, SESSION)
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            self.assertEqual(load_pair_ready_identities(evidence, directory), evidence["ready_identity"])
+            s3_log = directory / "events_s3.jsonl"
+            s3_log.write_text(json.dumps({"event": events[0][1]}) + "\n", encoding="utf-8")
+            self.assertEqual(load_pair_ready_identities(evidence, directory), evidence["ready_identity"])
+            with self.assertRaisesRegex(DmpTestError, "summary reset reason disagrees"):
+                load_pair_ready_identities({**evidence, "s3_reset_reason": "software"}, directory)
+            changed_ready = {**events[0][1], "peer_capacity": 1, "fixed_role": "controller"}
+            s3_log.write_text(json.dumps({"event": changed_ready}) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(DmpTestError, "summary identity disagrees.*peer_capacity"):
+                load_pair_ready_identities(evidence, directory)
 
     def test_epoch_transition_pair_skips_nvs_check_and_preserves_owner_epoch(self):
         events = [

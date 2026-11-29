@@ -22,10 +22,13 @@ from serial_dmp_common import (
     create_evidence_dir,
     default_serial_factory,
     matches_sample_read_outcome,
+    pair_ready_identity,
+    require_same_pair_ready_identity,
     require_sample_read_identity,
     validate_nvs_check,
     validate_retry2_pair_ready_event,
 )
+from serial_dmp_pair import load_pair_ready_identities
 from serial_dmp_restart import _open_serial_without_reset
 
 DEFAULT_S3_PORT = "COM37"
@@ -212,7 +215,7 @@ def _ready_without_reset(
     device.send_command("INFO")
     ready = validate_retry2_pair_ready_event(
         device.wait_for_event(
-            lambda event: event.get("event") == "ready" and event.get("target") == target,
+            lambda event: event.get("event") == "ready",
             timeout=timeout,
             desc=f"INFO ready on {target}",
             start_index=start,
@@ -231,6 +234,8 @@ def _reboot_and_observe(
     target: str,
     previous_boot_id: str,
     timeout: float,
+    *,
+    expected_identity: dict[str, Any],
 ) -> dict[str, Any]:
     reboot_start = device.event_count
     device.send_command("REBOOT")
@@ -248,26 +253,29 @@ def _reboot_and_observe(
         start = device.event_count
         device.send_command("INFO")
         try:
-            ready = validate_retry2_pair_ready_event(
-                device.wait_for_event(
-                    lambda event: event.get("event") == "ready" and event.get("target") == target,
-                    timeout=min(1.0, max(0.1, deadline - time.monotonic())),
-                    desc=f"post-reboot INFO ready on {target}",
-                    start_index=start,
-                ),
-                target,
+            event = device.wait_for_event(
+                lambda event: event.get("event") == "ready",
+                timeout=min(1.0, max(0.1, deadline - time.monotonic())),
+                desc=f"post-reboot INFO ready on {target}",
+                start_index=start,
             )
-            if ready["boot_id"] == previous_boot_id or ready["reset_reason"] != "software":
-                raise DmpTestError(f"{target} did not report a new software-reset boot")
-            return {
-                "target": target,
-                "boot_id_before": previous_boot_id,
-                "boot_id_after": ready["boot_id"],
-                "reset_reason": ready["reset_reason"],
-                "reboot_requested_event": requested,
-            }
         except DmpTestError as error:
             last_error = error
+            continue
+        ready = validate_retry2_pair_ready_event(event, target)
+        identity = pair_ready_identity(ready)
+        require_same_pair_ready_identity(expected_identity, identity, target)
+        if ready["boot_id"] == previous_boot_id or ready["reset_reason"] != "software":
+            last_error = DmpTestError(f"{target} did not report a new software-reset boot")
+            continue
+        return {
+            "target": target,
+            "ready_identity": identity,
+            "boot_id_before": previous_boot_id,
+            "boot_id_after": ready["boot_id"],
+            "reset_reason": ready["reset_reason"],
+            "reboot_requested_event": requested,
+        }
     raise DmpTestError(f"Could not observe {target} after software reboot: {last_error}")
 
 
@@ -288,6 +296,7 @@ def run_live_epoch_transition(
         raise DmpTestError("SAMPLE-1 rotation value must fit uint32")
 
     pair, active_epoch = load_live_pair_context(previous_pair_dir)
+    previous_identities = load_pair_ready_identities(pair, Path(previous_pair_dir))
     timing = load_retry2_initialization_deadline(repo_root)
     root = repo_root or Path(__file__).resolve().parents[3]
     observer_window_ms = timing["init_deadline_ms"] + 250
@@ -306,8 +315,10 @@ def run_live_epoch_transition(
             "c3", c3_port, _open_serial_without_reset(c3_port, factory), ev_dir,
             cmd_log=command_log, expected_session=pair["session"],
         )
-        _ready_without_reset(s3, "esp32s3", pair["s3_boot_id"], timeout)
-        _ready_without_reset(c3, "esp32c3", pair["c3_boot_id"], timeout)
+        s3_identity = pair_ready_identity(_ready_without_reset(s3, "esp32s3", pair["s3_boot_id"], timeout))
+        c3_identity = pair_ready_identity(_ready_without_reset(c3, "esp32c3", pair["c3_boot_id"], timeout))
+        require_same_pair_ready_identity(previous_identities["s3"], s3_identity, "s3")
+        require_same_pair_ready_identity(previous_identities["c3"], c3_identity, "c3")
 
         transition_attempts: list[dict[str, Any]] = []
         transition_started = time.monotonic()
@@ -386,8 +397,12 @@ def run_live_epoch_transition(
         # Reboot and reinitialize only S3 to prove the transition's NVS state
         # survived. The C3 remains unconfigured after its reboot, leaving a clean
         # pair-ready state after a final reset below.
-        s3_reset = _reboot_and_observe(s3, "esp32s3", pair["s3_boot_id"], timeout)
-        c3_reset = _reboot_and_observe(c3, "esp32c3", pair["c3_boot_id"], timeout)
+        s3_reset = _reboot_and_observe(
+            s3, "esp32s3", pair["s3_boot_id"], timeout, expected_identity=s3_identity
+        )
+        c3_reset = _reboot_and_observe(
+            c3, "esp32c3", pair["c3_boot_id"], timeout, expected_identity=c3_identity
+        )
         s3.send_command(f"SESSION {pair['session']}")
         s3.wait_for_event(
             lambda event: event.get("event") == "session_set"
@@ -415,10 +430,10 @@ def run_live_epoch_transition(
 
         # Leave both boards unconfigured for the next pair runner.
         s3_clean_reset = _reboot_and_observe(
-            s3, "esp32s3", s3_reset["boot_id_after"], timeout
+            s3, "esp32s3", s3_reset["boot_id_after"], timeout, expected_identity=s3_identity
         )
         c3_clean_reset = _reboot_and_observe(
-            c3, "esp32c3", c3_reset["boot_id_after"], timeout
+            c3, "esp32c3", c3_reset["boot_id_after"], timeout, expected_identity=c3_identity
         )
         result = {
             "result": "PASS",

@@ -12,7 +12,7 @@ from unittest.mock import Mock, call
 EMBEDDED_DIR = Path(__file__).resolve().parents[2] / "embedded" / "espnow_dmp"
 sys.path.insert(0, str(EMBEDDED_DIR))
 
-from serial_dmp_common import DmpTestError
+from serial_dmp_common import DmpTestError, pair_ready_identity
 from serial_dmp_epoch_transition import (
     _ready_without_reset,
     _reboot_and_observe,
@@ -57,9 +57,9 @@ def rotation_event(**overrides):
 
 
 class TestDmpEpochTransition(unittest.TestCase):
-    def test_fixed_controller_is_ready_before_and_after_live_epoch_restart(self):
+    def test_fixed_roles_are_ready_before_and_after_live_epoch_restart(self):
         ready = {
-            "event": "ready", "target": "esp32s3", "idf": "ESP-IDF v6.1",
+            "event": "ready", "idf": "ESP-IDF v6.1",
             "firmware": "dmp-espnow-dmp/0.1", "mac": "28:37:2f:75:5d:64",
             "channel": 1, "boot_id": "a" * 16, "reset_reason": "power_on",
             "decoded_core_mtu_bytes": 256, "stream_r_encoded_mtu_bytes": 263,
@@ -67,15 +67,24 @@ class TestDmpEpochTransition(unittest.TestCase):
             "espnow_version": 2, "peer_capacity": 1,
             "test_mode": "authenticated-dmp-endpoint",
         }
-        requested = {"event": "reboot_requested", "target": "esp32s3", "boot_id": "a" * 16}
-        device = Mock(event_count=0)
-        device.wait_for_event.side_effect = [
-            ready, requested, {**ready, "boot_id": "b" * 16, "reset_reason": "software"},
-        ]
-        self.assertEqual(_ready_without_reset(device, "esp32s3", "a" * 16, 1.0), ready)
-        reboot = _reboot_and_observe(device, "esp32s3", "a" * 16, 1.0)
-        self.assertEqual(reboot["boot_id_after"], "b" * 16)
-        self.assertEqual(device.send_command.call_args_list, [call("INFO"), call("REBOOT"), call("INFO")])
+        for target, role in (("esp32s3", "controller"), ("esp32c3", "peer")):
+            with self.subTest(target=target, role=role):
+                before = {**ready, "target": target, "fixed_role": role}
+                requested = {"event": "reboot_requested", "target": target, "boot_id": "a" * 16}
+                after = {**before, "boot_id": "b" * 16, "reset_reason": "software"}
+                device = Mock(event_count=0)
+                device.wait_for_event.side_effect = [before, requested, after]
+                self.assertEqual(_ready_without_reset(device, target, "a" * 16, 1.0), before)
+                identity = pair_ready_identity(before)
+                reboot = _reboot_and_observe(device, target, "a" * 16, 1.0, expected_identity=identity)
+                self.assertEqual(reboot["boot_id_after"], "b" * 16)
+                self.assertEqual(reboot["ready_identity"], identity)
+                self.assertEqual(device.send_command.call_args_list, [call("INFO"), call("REBOOT"), call("INFO")])
+                universal = {**after, "peer_capacity": 4}
+                del universal["fixed_role"]
+                device.wait_for_event.side_effect = [requested, universal]
+                with self.assertRaisesRegex(DmpTestError, "ready changed peer_capacity"):
+                    _reboot_and_observe(device, target, "a" * 16, 1.0, expected_identity=identity)
 
     def test_manifest_deadline_is_loaded_as_two_attempt_retry_window(self):
         timing = load_retry2_initialization_deadline()

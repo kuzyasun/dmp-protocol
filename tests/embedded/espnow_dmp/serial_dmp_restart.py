@@ -20,10 +20,12 @@ from serial_dmp_common import (
     SerialDeviceSession,
     create_evidence_dir,
     default_serial_factory,
+    pair_ready_identity,
+    require_same_pair_ready_identity,
     validate_nvs_check,
     validate_retry2_pair_ready_event,
 )
-from serial_dmp_pair import run_dmp_pair
+from serial_dmp_pair import load_pair_ready_identities, run_dmp_pair
 
 
 def load_pair_nvs_event(run_path: Path | str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -120,6 +122,7 @@ def observe_external_power_reset(
     timeout: float = 15.0,
     *,
     serial_factory: Callable[..., Any] | None = None,
+    expected_identity: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Read INFO and require a fresh power-on boot before pair setup mutates state."""
     side_dir = evidence_dir / f"power_preflight_{side}"
@@ -133,14 +136,15 @@ def observe_external_power_reset(
         device.send_command("INFO")
         ready = validate_retry2_pair_ready_event(
             device.wait_for_event(
-                lambda event: event.get("event") == "ready"
-                and event.get("target") == expected_target,
+                lambda event: event.get("event") == "ready",
                 timeout=timeout,
                 desc=f"external-power preflight INFO ready on {side.upper()}",
                 start_index=info_start,
             ),
             expected_target,
         )
+        identity = pair_ready_identity(ready)
+        require_same_pair_ready_identity(expected_identity or {}, identity, side)
         if ready["boot_id"] == previous_boot_id:
             raise DmpTestError(
                 f"{side.upper()} boot identity did not change after the attested power cycle; "
@@ -154,6 +158,7 @@ def observe_external_power_reset(
         return {
             "port": port,
             "target": expected_target,
+            "ready_identity": identity,
             "boot_id_before": previous_boot_id,
             "boot_id_after": ready["boot_id"],
             "reset_reason_after_power_cycle": ready["reset_reason"],
@@ -198,6 +203,7 @@ def request_serial_restart(
     timeout: float = 15.0,
     *,
     serial_factory: Callable[..., Any] | None = None,
+    expected_identity: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Request esp_restart, then reopen USB Serial/JTAG and require the new identity."""
     side_dir = evidence_dir / f"serial_reset_{side}"
@@ -211,14 +217,15 @@ def request_serial_restart(
         device.send_command("INFO")
         prior_ready = validate_retry2_pair_ready_event(
             device.wait_for_event(
-                lambda event: event.get("event") == "ready"
-                and event.get("target") == expected_target,
+                lambda event: event.get("event") == "ready",
                 timeout=timeout,
                 desc=f"pre-reset INFO ready on {side.upper()}",
                 start_index=info_start,
             ),
             expected_target,
         )
+        prior_identity = pair_ready_identity(prior_ready)
+        require_same_pair_ready_identity(expected_identity or {}, prior_identity, side)
         reset_start = device.event_count
         device.send_command("REBOOT")
         request_event = device.wait_for_event(
@@ -258,12 +265,12 @@ def request_serial_restart(
             try:
                 reconnect_device.send_command("INFO")
                 candidate = reconnect_device.wait_for_event(
-                    lambda event: event.get("event") == "ready"
-                    and event.get("target") == expected_target,
+                    lambda event: event.get("event") == "ready",
                     timeout=min(1.0, max(0.01, reconnect_deadline - time.monotonic())),
                     desc=f"new boot-ready identity after serial reset on {side.upper()}",
                 )
                 candidate = validate_retry2_pair_ready_event(candidate, expected_target)
+                require_same_pair_ready_identity(prior_identity, pair_ready_identity(candidate), side)
                 if candidate["boot_id"] == prior_ready["boot_id"]:
                     last_reconnect_error = "target returned its pre-reset boot identity"
                 else:
@@ -300,6 +307,7 @@ def request_serial_restart(
         "port": port,
         "reset": "serial REBOOT command followed by esp_restart",
         "target": expected_target,
+        "ready_identity": prior_identity,
         "pair_boot_id_before": expected_boot_id,
         "boot_id_before": prior_ready["boot_id"],
         "boot_id_after": new_ready["boot_id"],
@@ -331,16 +339,22 @@ def run_persistent_transition(
     if reset_mode == "external-power" and not operator_confirms_power_cycle:
         raise DmpTestError("external-power requires operator confirmation of a full power cycle")
     previous_result, previous_nvs = load_pair_nvs_event(previous_run)
+    previous_path = Path(previous_run)
+    previous_identities = load_pair_ready_identities(
+        previous_result, previous_path.parent if previous_path.is_file() else previous_path
+    )
     root = create_evidence_dir(evidence_dir, prefix="epoch_transition")
     if reset_mode == "serial-reboot":
         reset_records = [
             request_serial_restart(
                 s3_port, "s3", "esp32s3", _pair_boot_id(previous_result, "s3"),
                 root, timeout=timeout, serial_factory=serial_factory,
+                expected_identity=previous_identities["s3"],
             ),
             request_serial_restart(
                 c3_port, "c3", "esp32c3", _pair_boot_id(previous_result, "c3"),
                 root, timeout=timeout, serial_factory=serial_factory,
+                expected_identity=previous_identities["c3"],
             ),
         ]
     elif reset_mode == "external-power":
@@ -348,15 +362,21 @@ def run_persistent_transition(
             observe_external_power_reset(
                 s3_port, "s3", "esp32s3", _pair_boot_id(previous_result, "s3"),
                 root, timeout=timeout, serial_factory=serial_factory,
+                expected_identity=previous_identities["s3"],
             ),
             observe_external_power_reset(
                 c3_port, "c3", "esp32c3", _pair_boot_id(previous_result, "c3"),
                 root, timeout=timeout, serial_factory=serial_factory,
+                expected_identity=previous_identities["c3"],
             ),
         ]
     else:
         reset_records = []
 
+    expected_ready = {
+        side: {**record["ready_identity"], "boot_id": record["boot_id_after"]}
+        for side, record in zip(("s3", "c3"), reset_records)
+    }
     current_result = pair_runner(
         s3_port=s3_port,
         c3_port=c3_port,
@@ -365,20 +385,24 @@ def run_persistent_transition(
         evidence_dir=root,
         timeout=timeout,
         serial_factory=serial_factory,
+        **({"expected_ready": expected_ready} if expected_ready else {}),
     )
     current_result_doc, current_nvs = load_pair_nvs_event(current_result["evidence_dir"])
+    current_identities = load_pair_ready_identities(current_result_doc, Path(current_result["evidence_dir"]))
     progression = validate_persistent_epoch_transition(previous_nvs, current_nvs)
     boot_progression = None
     if reset_mode != "none":
         boot_progression = validate_boot_identity_transition(previous_result, current_result_doc)
+        for side, record in zip(("s3", "c3"), reset_records, strict=True):
+            if record["boot_id_after"] != _pair_boot_id(current_result_doc, side):
+                raise DmpTestError(
+                    f"{side.upper()} pair run boot identity does not match {reset_mode} evidence"
+                )
+            require_same_pair_ready_identity(record["ready_identity"], current_identities[side], side)
     if reset_mode == "serial-reboot":
         for side, record in zip(("s3", "c3"), reset_records, strict=True):
             if not record["reboot_request_observed"] or not record["boot_transition_observed"]:
                 raise DmpTestError(f"{side.upper()} serial reset lacks positive boot transition evidence")
-            if record["boot_id_after"] != _pair_boot_id(current_result_doc, side):
-                raise DmpTestError(
-                    f"{side.upper()} pair run boot identity does not match serial reset evidence"
-                )
             if current_result_doc.get(f"{side}_reset_reason") != "software":
                 raise DmpTestError(
                     f"{side.upper()} pair reported reset reason "
@@ -399,6 +423,7 @@ def run_persistent_transition(
             "session": previous_result.get("session"),
             "s3_boot_id": previous_result.get("s3_boot_id"),
             "c3_boot_id": previous_result.get("c3_boot_id"),
+            "ready_identity": previous_identities,
             "nvs_epoch_check": previous_nvs,
         },
         "current_pair": {
@@ -408,6 +433,7 @@ def run_persistent_transition(
             "c3_boot_id": current_result_doc.get("c3_boot_id"),
             "s3_reset_reason": current_result_doc.get("s3_reset_reason"),
             "c3_reset_reason": current_result_doc.get("c3_reset_reason"),
+            "ready_identity": current_identities,
             "nvs_epoch_check": current_nvs,
         },
         "epoch_progression": progression,

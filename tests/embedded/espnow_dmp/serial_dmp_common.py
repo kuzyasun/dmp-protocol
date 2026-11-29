@@ -133,6 +133,7 @@ def validate_ready_event(
     expected_target: str,
     *,
     allowed_peer_capacities: tuple[int, ...] = (4,),
+    expected_fixed_role: str | None = None,
 ) -> dict[str, Any]:
     """Validate a firmware 'ready' event against target and protocol MTU invariants."""
     if event.get("event") != "ready":
@@ -172,6 +173,12 @@ def validate_ready_event(
     if type(peer_capacity) is not int or peer_capacity not in allowed_peer_capacities:
         expected = " or ".join(map(str, allowed_peer_capacities))
         raise DmpTestError(f"Peer capacity is {peer_capacity}, expected {expected}")
+    if "fixed_role" in event:
+        fixed_role = event["fixed_role"]
+        if expected_fixed_role is None or fixed_role != expected_fixed_role:
+            raise DmpTestError(f"Unexpected fixed role on {target}: {fixed_role!r}")
+        if peer_capacity != 1:
+            raise DmpTestError("Fixed role must report a peer capacity of one")
 
     mac = event.get("mac")
     if not isinstance(mac, str) or not MAC_PATTERN.match(mac):
@@ -181,9 +188,31 @@ def validate_ready_event(
 
 
 def validate_retry2_pair_ready_event(event: dict[str, Any], expected_target: str) -> dict[str, Any]:
-    """Accept the fixed S3 controller or the universal retry-2 pair images."""
-    capacities = (4, 1) if expected_target == "esp32s3" else (4,)
-    return validate_ready_event(event, expected_target, allowed_peer_capacities=capacities)
+    """Accept fixed roles on their assigned sides, including the legacy S3 controller."""
+    fixed_role = "controller" if expected_target == "esp32s3" else "peer"
+    capacities = (4, 1) if fixed_role == "controller" or "fixed_role" in event else (4,)
+    return validate_ready_event(
+        event, expected_target, allowed_peer_capacities=capacities, expected_fixed_role=fixed_role
+    )
+
+
+def pair_ready_identity(ready: dict[str, Any]) -> dict[str, Any]:
+    """Extract the board and firmware identity from a validated ready event."""
+    return {
+        "target": ready["target"],
+        "mac": ready["mac"].lower(),
+        "peer_capacity": ready["peer_capacity"],
+        "fixed_role": ready.get("fixed_role"),
+    }
+
+
+def require_same_pair_ready_identity(
+    before: dict[str, Any], after: dict[str, Any], side: str
+) -> None:
+    """Compare identity fields observed in both records, including historical evidence."""
+    for field in ("target", "mac", "peer_capacity", "fixed_role"):
+        if field in before and field in after and before[field] != after[field]:
+            raise DmpTestError(f"{side.upper()} ready changed {field}: {before[field]!r} to {after[field]!r}")
 
 
 def validate_nvs_check(

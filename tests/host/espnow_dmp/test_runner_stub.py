@@ -1071,6 +1071,50 @@ class TestRunnerStub(unittest.TestCase):
                     serial_factory=net.make_factory(),
                 )
 
+    def test_pair_runner_rejects_a_changed_boot_before_starting_handshake(self):
+        class ChangedBootAfterSync(EspNowDmpStub):
+            def _emit(self, side, event, event_queue=None):
+                if event.get("event") == "ready" and self.hs_sync_handles:
+                    event = {**event, "boot_id": "c" * 16, "reset_reason": "software"}
+                super()._emit(side, event, event_queue)
+
+        net = SimulatedEspNowNetwork()
+        net.register("COM37", "s3", ChangedBootAfterSync("esp32s3", S3_MAC))
+        net.register("COM40", "c3", EspNowDmpStub("esp32c3", C3_MAC))
+        with tempfile.TemporaryDirectory() as temp:
+            with self.assertRaisesRegex(DmpTestError, "S3 ready changed boot_id"):
+                run_dmp_pair(s3_port="COM37", c3_port="COM40", evidence_dir=temp,
+                             timeout=1.0, serial_factory=net.make_factory())
+            cmd_log = next(Path(temp).glob("pair_*/commands.log"))
+            sent = [json.loads(line)["command"] for line in cmd_log.read_text().splitlines()]
+            self.assertIn("HS_SYNC 0", sent)
+            self.assertNotIn("HANDSHAKE 0", sent)
+
+    def test_post_reset_pair_rejects_a_changed_ready_before_session_setup(self):
+        expected_ready = {
+            "s3": {"target": "esp32s3", "mac": S3_MAC, "peer_capacity": 4, "fixed_role": None,
+                   "boot_id": "a" * 16},
+            "c3": {"target": "esp32c3", "mac": C3_MAC, "peer_capacity": 4, "fixed_role": None,
+                   "boot_id": "b" * 16},
+        }
+        cases = (
+            ({"boot_id": "c" * 16}, "C3 pair run boot identity does not match restart preflight"),
+            ({"peer_capacity": 1, "fixed_role": "peer"}, "C3 ready changed peer_capacity"),
+        )
+        for changes, error in cases:
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as temp:
+                net = SimulatedEspNowNetwork()
+                net.register("COM37", "s3", EspNowDmpStub("esp32s3", S3_MAC))
+                net.register("COM40", "c3", EspNowDmpStub("esp32c3", C3_MAC))
+                expected = {**expected_ready, "c3": {**expected_ready["c3"], **changes}}
+                with self.assertRaisesRegex(DmpTestError, error):
+                    run_dmp_pair(s3_port="COM37", c3_port="COM40", evidence_dir=temp,
+                                 timeout=1.0, serial_factory=net.make_factory(), expected_ready=expected)
+                cmd_log = next(Path(temp).glob("pair_*/commands.log"))
+                commands = [json.loads(line) for line in cmd_log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual([entry["command"] for entry in commands if entry["status"] == "sent"],
+                                 ["INFO", "INFO"])
+
     def test_pair_runner_surfaces_handshake_schedule_failure_before_timeout(self):
         net = SimulatedEspNowNetwork()
         net.register(
@@ -1196,6 +1240,12 @@ class TestRunnerStub(unittest.TestCase):
                 evidence_dir=tmpdir,
                 timeout=5.0,
                 serial_factory=net.make_factory(),
+                expected_ready={
+                    "s3": {"target": "esp32s3", "mac": S3_MAC, "peer_capacity": 4, "fixed_role": None,
+                           "boot_id": "a" * 16},
+                    "c3": {"target": "esp32c3", "mac": C3_MAC, "peer_capacity": 4, "fixed_role": None,
+                           "boot_id": "b" * 16},
+                },
             )
             self.assertEqual(res["result"], "PASS")
             self.assertEqual(res["peer_count"], 1)

@@ -35,6 +35,8 @@ from serial_dmp_common import (
     create_evidence_dir,
     default_serial_factory,
     matches_sample_read_outcome,
+    pair_ready_identity,
+    require_same_pair_ready_identity,
     require_sample_read_identity,
     require_sample_read_response,
     service2_frame_count,
@@ -51,6 +53,74 @@ DEFAULT_C3_PORT = "COM36"
 PAIR_PROFILE_MAX_TRANSFER_BYTES = 1024
 DEFAULT_TRANSFER_BYTES = PAIR_PROFILE_MAX_TRANSFER_BYTES
 CHUNK_BYTES = 64
+
+
+def _validate_pair_ready_events(
+    events: Iterable[dict[str, Any]], side: str, target: str
+) -> dict[str, Any]:
+    readies = [validate_retry2_pair_ready_event(event, target)
+               for event in events if event.get("event") == "ready"]
+    if not readies:
+        raise DmpTestError(f"{side.upper()} did not report ready")
+    first = readies[0]
+    identity = pair_ready_identity(first)
+    for ready in readies[1:]:
+        require_same_pair_ready_identity(identity, pair_ready_identity(ready), side)
+        for field in ("boot_id", "reset_reason", "espnow_version", "entropy_ready"):
+            if first.get(field) != ready.get(field):
+                raise DmpTestError(f"{side.upper()} ready changed {field}: "
+                                   f"{first.get(field)!r} to {ready.get(field)!r}")
+    return first
+
+
+def load_pair_ready_identities(result: dict[str, Any], run_dir: Path) -> dict[str, dict[str, Any]]:
+    """Recover board and firmware identity from the summary or historical ready logs."""
+    identities = result.get("ready_identity", {})
+    if not isinstance(identities, dict):
+        raise DmpTestError("Pair evidence has invalid ready_identity")
+    recovered = {}
+    for side, target in (("s3", "esp32s3"), ("c3", "esp32c3")):
+        known = {"target": target}
+        mac = result.get(f"{side}_mac")
+        if isinstance(mac, str):
+            known["mac"] = mac.lower()
+        if side in identities:
+            identity = identities[side]
+            if not isinstance(identity, dict) or not {"target", "mac", "peer_capacity", "fixed_role"} <= identity.keys():
+                raise DmpTestError(f"Pair evidence has invalid {side.upper()} ready identity")
+            require_same_pair_ready_identity(known, identity, side)
+            known.update(identity)
+
+        path = run_dir / f"events_{side}.jsonl"
+        try:
+            events = []
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                record = json.loads(line)
+                if not isinstance(record, dict):
+                    raise DmpTestError(f"{path} contains a non-object JSON record")
+                event = record.get("event")
+                events.append(event if isinstance(event, dict) else record)
+        except FileNotFoundError:
+            events = []
+        except (OSError, json.JSONDecodeError) as error:
+            raise DmpTestError(f"Cannot read ready evidence from {path}: {error}") from error
+        if any(event.get("event") == "ready" for event in events):
+            ready = _validate_pair_ready_events(events, side, target)
+            if ready["boot_id"] != result.get(f"{side}_boot_id"):
+                raise DmpTestError(f"{side.upper()} summary boot identity disagrees with ready evidence")
+            reset_reason_key = f"{side}_reset_reason"
+            if reset_reason_key in result and ready["reset_reason"] != result[reset_reason_key]:
+                raise DmpTestError(f"{side.upper()} summary reset reason disagrees with ready evidence")
+            identity = pair_ready_identity(ready)
+            try:
+                require_same_pair_ready_identity(known, identity, side)
+            except DmpTestError as error:
+                raise DmpTestError(f"Pair summary identity disagrees with ready evidence: {error}") from error
+            known.update(identity)
+        recovered[side] = known
+    return recovered
 
 
 def validate_dmp_pair_events(
@@ -84,14 +154,8 @@ def validate_dmp_pair_events(
         if failures:
             raise DmpTestError(f"{side.upper()} handshake failed: {failures[-1].get('reason', 'unspecified')}")
 
-    def get_first_ready(side: str, target: str) -> dict[str, Any]:
-        matches = [e for e in by_side[side] if e.get("event") == "ready"]
-        if not matches:
-            raise DmpTestError(f"{side.upper()} did not report ready")
-        return validate_retry2_pair_ready_event(matches[-1], target)
-
-    s3_ready = get_first_ready("s3", "esp32s3")
-    c3_ready = get_first_ready("c3", "esp32c3")
+    s3_ready = _validate_pair_ready_events(by_side["s3"], "s3", "esp32s3")
+    c3_ready = _validate_pair_ready_events(by_side["c3"], "c3", "esp32c3")
 
     s3_mac = str(s3_ready["mac"]).lower()
     c3_mac = str(c3_ready["mac"]).lower()
@@ -382,6 +446,7 @@ def validate_dmp_pair_events(
         "c3_boot_id": c3_ready["boot_id"],
         "s3_reset_reason": s3_ready["reset_reason"],
         "c3_reset_reason": c3_ready["reset_reason"],
+        "ready_identity": {"s3": pair_ready_identity(s3_ready), "c3": pair_ready_identity(c3_ready)},
         "s3_node_id": 10,
         "c3_node_id": 20,
         "peer_count": 1,
@@ -445,8 +510,10 @@ def run_dmp_pair(
     timeout: float = 25.0,
     serial_factory: Callable[..., Any] | None = None,
     run_nvs_check: bool = True,
+    *,
+    expected_ready: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Execute authenticated pair qualification between S3 and C3 devices."""
+    """Run the pair, optionally binding setup to both observed post-reset boots."""
     if not s3_port or not isinstance(s3_port, str) or not s3_port.strip():
         raise DmpTestError("Explicit S3 serial port is required")
     if not c3_port or not isinstance(c3_port, str) or not c3_port.strip():
@@ -477,18 +544,30 @@ def run_dmp_pair(
         )
 
         # 1. INFO: Verify target readiness and extract MAC addresses
+        s3_info_start = s3_dev.event_count if expected_ready else 0
+        c3_info_start = c3_dev.event_count if expected_ready else 0
         s3_dev.send_command("INFO")
         c3_dev.send_command("INFO")
-        s3_ready = s3_dev.wait_for_event(
-            lambda e: e.get("event") == "ready" and e.get("target") == "esp32s3",
+        s3_dev.wait_for_event(
+            lambda e: e.get("event") == "ready",
             timeout=timeout,
             desc="ready on S3",
+            start_index=s3_info_start,
         )
-        c3_ready = c3_dev.wait_for_event(
-            lambda e: e.get("event") == "ready" and e.get("target") == "esp32c3",
+        c3_dev.wait_for_event(
+            lambda e: e.get("event") == "ready",
             timeout=timeout,
             desc="ready on C3",
+            start_index=c3_info_start,
         )
+        s3_ready = _validate_pair_ready_events(s3_dev.get_events(), "s3", "esp32s3")
+        c3_ready = _validate_pair_ready_events(c3_dev.get_events(), "c3", "esp32c3")
+        if expected_ready:
+            for side, ready in (("s3", s3_ready), ("c3", c3_ready)):
+                expected = expected_ready[side]
+                require_same_pair_ready_identity(expected, pair_ready_identity(ready), side)
+                if ready["boot_id"] != expected["boot_id"]:
+                    raise DmpTestError(f"{side.upper()} pair run boot identity does not match restart preflight")
         s3_mac = str(s3_ready["mac"]).lower()
         c3_mac = str(c3_ready["mac"]).lower()
         if s3_mac == c3_mac:
@@ -561,13 +640,13 @@ def run_dmp_pair(
         s3_info_start = s3_dev.event_count
         s3_dev.send_command("INFO")
         s3_dev.wait_for_event(
-            lambda e: e.get("event") == "ready"
-            and e.get("target") == "esp32s3"
-            and e.get("mac", "").lower() == s3_mac,
+            lambda e: e.get("event") == "ready",
             timeout=timeout,
             desc="S3 command-channel INFO response after Stream R sync",
             start_index=s3_info_start,
         )
+        _validate_pair_ready_events(s3_dev.get_events(), "s3", "esp32s3")
+        _validate_pair_ready_events(c3_dev.get_events(), "c3", "esp32c3")
 
         # 6. Handshake triggered at S3
         s3_dev.send_command("HANDSHAKE 0")
