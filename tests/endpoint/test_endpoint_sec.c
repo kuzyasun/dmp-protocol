@@ -1054,11 +1054,11 @@ static int install_manifest_grants(node *self) {
 #endif
 }
 
-static int boot_node_slots(node *self, int producer, uint32_t chunk,
-                           uint32_t fragments, dmp_time_ms now, size_t slots) {
+static int configure_node_storage(node *self, int producer, uint32_t chunk,
+                                  uint32_t fragments, dmp_time_ms now, size_t slots,
+                                  dmp_admitted_profile *admitted,
+                                  dmp_endpoint_storage *storage) {
   dmp_config input;
-  dmp_admitted_profile admitted;
-  dmp_endpoint_storage storage;
   dmp_identity_context_config identity;
   memset(self, 0, sizeof *self);
 #if defined(DMP_P23_TARGET)
@@ -1108,9 +1108,9 @@ static int boot_node_slots(node *self, int producer, uint32_t chunk,
     input.assembly_slots = g_endpoint_test_assembly_quota_override * input.peers;
   }
 #endif
-  CHECK(dmp_config_admit(&input, &admitted) == DMP_OK);
+  CHECK(dmp_config_admit(&input, admitted) == DMP_OK);
   if (g_p23_profile_id != P23_PROFILE_NONE) {
-    p23_effective_config = admitted;
+    p23_effective_config = *admitted;
   }
   memset(&identity, 0, sizeof identity);
   identity.local.namespace_id = LOCAL_NS;
@@ -1130,122 +1130,132 @@ static int boot_node_slots(node *self, int producer, uint32_t chunk,
   self->transport.submit = wire_submit;
   self->transport.cancel = wire_cancel;
   self->transport.caps.max_frame_bytes = NODE_FRAME;
-  self->wire.synchronous_completion = admitted.synchronous_completion;
+  self->wire.synchronous_completion = admitted->synchronous_completion;
   self->transport.caps.ownership =
-      admitted.tx_borrow ? DMP_TX_BORROW : DMP_TX_COPY;
-  self->transport.caps.synchronous_completion = admitted.synchronous_completion;
-  memset(&storage, 0, sizeof storage);
-  storage.profile = &admitted;
+      admitted->tx_borrow ? DMP_TX_BORROW : DMP_TX_COPY;
+  self->transport.caps.synchronous_completion = admitted->synchronous_completion;
+  memset(storage, 0, sizeof *storage);
+  storage->profile = admitted;
 #if defined(DMP_P23_TARGET)
-  storage.profile_authority = &p23_target_config;
+  storage->profile_authority = &p23_target_config;
 #endif
-  storage.framing_mode = p23_uses_packet_endpoint()
+  storage->framing_mode = p23_uses_packet_endpoint()
                              ? DMP_ENDPOINT_FRAMING_PACKET
                              : DMP_ENDPOINT_FRAMING_STREAM_R;
-  storage.peer_states = self->peer_states;
-  storage.peer_state_capacity = sizeof self->peer_states / sizeof self->peer_states[0];
-  storage.identity_slots = self->ids;
-  storage.identity_capacity = slots;
-  storage.context = identity;
-  storage.transport = &self->transport;
-  storage.notice = on_notice;
-  storage.notice_user = self;
-  storage.validate_data = dmp_sample1_validate_data;
-  storage.read_time = endpoint_test_now;
-  storage.read_time_user = self;
+  storage->peer_states = self->peer_states;
+  storage->peer_state_capacity = sizeof self->peer_states / sizeof self->peer_states[0];
+  storage->identity_slots = self->ids;
+  storage->identity_capacity = slots;
+  storage->context = identity;
+  storage->transport = &self->transport;
+  storage->notice = on_notice;
+  storage->notice_user = self;
+  storage->validate_data = dmp_sample1_validate_data;
+  storage->read_time = endpoint_test_now;
+  storage->read_time_user = self;
 #if defined(DMP_P23_TARGET)
-  storage.maximum_grants = p23_target_grants;
-  storage.maximum_grant_count = sizeof p23_target_grants / sizeof p23_target_grants[0];
+  storage->maximum_grants = p23_target_grants;
+  storage->maximum_grant_count = sizeof p23_target_grants / sizeof p23_target_grants[0];
 #else
-  storage.maximum_grants = fixture_maximum_grants;
-  storage.maximum_grant_count = sizeof fixture_maximum_grants / sizeof fixture_maximum_grants[0];
-  storage.data_completions = self->data_completions;
-  storage.data_completion_capacity = sizeof self->data_completions / sizeof self->data_completions[0];
+  storage->maximum_grants = fixture_maximum_grants;
+  storage->maximum_grant_count = sizeof fixture_maximum_grants / sizeof fixture_maximum_grants[0];
+  storage->data_completions = self->data_completions;
+  storage->data_completion_capacity = sizeof self->data_completions / sizeof self->data_completions[0];
 #endif
-  storage.validate_request_user = self;
+  storage->validate_request_user = self;
   if (g_validate_sample1_requests) {
-    storage.validate_request = validate_sample1_request;
+    storage->validate_request = validate_sample1_request;
   }
   if (g_validate_sample1_results) {
-    storage.validate_result = validate_test_result;
+    storage->validate_result = validate_test_result;
   }
-  storage.senders = self->senders;
-  storage.sender_capacity = NODE_SENDERS;
-  storage.sender_payload = self->sender_payload;
-  storage.sender_payload_capacity = sizeof self->sender_payload;
-  storage.results = self->results;
-  storage.result_capacity = NODE_RESULTS;
-  storage.result_payload = self->result_payload;
-  storage.result_payload_capacity = sizeof self->result_payload;
-  storage.history = self->history;
-  storage.history_capacity = NODE_HISTORY;
-  storage.correlations = self->correlations;
-  storage.correlation_capacity = NODE_CORRELATIONS;
-  storage.history_metadata = self->history_metadata;
-  storage.history_metadata_capacity = sizeof self->history_metadata;
-  storage.correlation_metadata = self->correlation_metadata;
-  storage.correlation_metadata_capacity = sizeof self->correlation_metadata;
-  storage.adapters = self->adapters;
-  storage.adapter_capacity = NODE_ADAPTERS;
-  storage.frames = self->frames;
-  storage.frame_capacity = sizeof self->frames;
-  storage.assemblies = self->assemblies;
-  storage.assembly_capacity = NODE_ASSEMBLIES;
-  storage.tombstones = self->tombstones;
-  storage.tombstone_capacity = NODE_TOMBSTONES;
+  storage->senders = self->senders;
+  storage->sender_capacity = NODE_SENDERS;
+  storage->sender_payload = self->sender_payload;
+  storage->sender_payload_capacity = sizeof self->sender_payload;
+  storage->results = self->results;
+  storage->result_capacity = NODE_RESULTS;
+  storage->result_payload = self->result_payload;
+  storage->result_payload_capacity = sizeof self->result_payload;
+  storage->history = self->history;
+  storage->history_capacity = NODE_HISTORY;
+  storage->correlations = self->correlations;
+  storage->correlation_capacity = NODE_CORRELATIONS;
+  storage->history_metadata = self->history_metadata;
+  storage->history_metadata_capacity = sizeof self->history_metadata;
+  storage->correlation_metadata = self->correlation_metadata;
+  storage->correlation_metadata_capacity = sizeof self->correlation_metadata;
+  storage->adapters = self->adapters;
+  storage->adapter_capacity = NODE_ADAPTERS;
+  storage->frames = self->frames;
+  storage->frame_capacity = sizeof self->frames;
+  storage->assemblies = self->assemblies;
+  storage->assembly_capacity = NODE_ASSEMBLIES;
+  storage->tombstones = self->tombstones;
+  storage->tombstone_capacity = NODE_TOMBSTONES;
 #if defined(DMP_P23_TARGET)
-  storage.freshness_slots = P23_TARGET_FRESHNESS_SLOTS ? self->freshness : NULL;
-  storage.freshness_capacity = P23_TARGET_FRESHNESS_SLOTS;
+  storage->freshness_slots = P23_TARGET_FRESHNESS_SLOTS ? self->freshness : NULL;
+  storage->freshness_capacity = P23_TARGET_FRESHNESS_SLOTS;
 #else
-  storage.freshness_slots = self->freshness;
-  storage.freshness_capacity = sizeof self->freshness / sizeof self->freshness[0];
+  storage->freshness_slots = self->freshness;
+  storage->freshness_capacity = sizeof self->freshness / sizeof self->freshness[0];
   if (g_endpoint_test_enable_freshness) {
     const size_t admitted_freshness = 2U;
     dmp_endpoint rejected = {0};
     self->freshness[admitted_freshness].state = DMP_ENDPOINT_FRESHNESS_ISSUED;
-    storage.freshness_capacity = admitted_freshness - 1U;
-    CHECK(dmp_endpoint_init(&rejected, &storage, now) == DMP_INVALID_ARGUMENT);
-    storage.freshness_capacity = admitted_freshness;
+    storage->freshness_capacity = admitted_freshness - 1U;
+    CHECK(dmp_endpoint_init(&rejected, storage, now) == DMP_INVALID_ARGUMENT);
+    storage->freshness_capacity = admitted_freshness;
     if (g_endpoint_test_surplus_freshness) {
-      storage.freshness_capacity++;
+      storage->freshness_capacity++;
     } else {
-      storage.history_capacity = admitted.history_slots;
-      storage.result_capacity = admitted.result_slots;
+      storage->history_capacity = admitted->history_slots;
+      storage->result_capacity = admitted->result_slots;
     }
   }
 #endif
-  storage.assembly_payload = self->assembly_payload;
-  storage.assembly_payload_capacity = sizeof self->assembly_payload;
-  storage.assembly_metadata = self->assembly_metadata;
-  storage.assembly_metadata_capacity = sizeof self->assembly_metadata;
-  storage.fragment_message = self->fragment_message;
-  storage.fragment_message_capacity = sizeof self->fragment_message;
-  storage.fragment_frame = self->fragment_frame;
-  storage.fragment_frame_capacity = sizeof self->fragment_frame;
+  storage->assembly_payload = self->assembly_payload;
+  storage->assembly_payload_capacity = sizeof self->assembly_payload;
+  storage->assembly_metadata = self->assembly_metadata;
+  storage->assembly_metadata_capacity = sizeof self->assembly_metadata;
+  storage->fragment_message = self->fragment_message;
+  storage->fragment_message_capacity = sizeof self->fragment_message;
+  storage->fragment_frame = self->fragment_frame;
+  storage->fragment_frame_capacity = sizeof self->fragment_frame;
 
-  storage.stream_tx = self->stream_tx;
-  storage.stream_tx_capacity = sizeof self->stream_tx;
-  storage.stream_rx = self->stream_rx;
-  storage.stream_rx_capacity = sizeof self->stream_rx;
+  storage->stream_tx = self->stream_tx;
+  storage->stream_tx_capacity = sizeof self->stream_tx;
+  storage->stream_rx = self->stream_rx;
+  storage->stream_rx_capacity = sizeof self->stream_rx;
+
+  return 0;
+}
+
+static void configure_node_admission(dmp_endpoint_storage *storage,
+                                     struct dmp_hs_admission *admission) {
+  storage->handshake_admission = admission;
+  storage->handshake_admission_capacity = dmp_hs_admission_size();
+  storage->handshake_max_pending = g_endpoint_test_handshake_pending != 0U
+                                       ? g_endpoint_test_handshake_pending
+                                       : 4U;
+  storage->handshake_max_scratch = g_endpoint_test_scratch_slots != 0U
+                                       ? g_endpoint_test_scratch_slots
+                                       : 2U;
+  storage->handshake_global_work = 100000U;
+  storage->handshake_ingress_work = 10000U;
+}
+
+static int boot_node_slots(node *self, int producer, uint32_t chunk,
+                           uint32_t fragments, dmp_time_ms now, size_t slots) {
+  dmp_admitted_profile admitted;
+  dmp_endpoint_storage storage;
+  if (configure_node_storage(self, producer, chunk, fragments, now, slots,
+                             &admitted, &storage) != 0) {
+    return 1;
+  }
   if (admitted.peers > 1U) {
-    dmp_hs_admission_limits hs_limits;
     CHECK(g_endpoint_test_admission_storage != NULL);
-    memset(&hs_limits, 0, sizeof hs_limits);
-    hs_limits.max_pending = g_endpoint_test_handshake_pending != 0U
-                                ? g_endpoint_test_handshake_pending
-                                : 4U;
-        hs_limits.max_scratch = g_endpoint_test_scratch_slots != 0U
-                                    ? g_endpoint_test_scratch_slots
-                                    : 2U;
-    hs_limits.global_work = 100000U;
-    hs_limits.ingress_work = 10000U;
-    storage.handshake_admission =
-        (struct dmp_hs_admission *)g_endpoint_test_admission_storage;
-    storage.handshake_admission_capacity = dmp_hs_admission_size();
-    storage.handshake_max_pending = hs_limits.max_pending;
-    storage.handshake_max_scratch = hs_limits.max_scratch;
-    storage.handshake_global_work = hs_limits.global_work;
-    storage.handshake_ingress_work = hs_limits.ingress_work;
+    configure_node_admission(&storage, g_endpoint_test_admission_storage);
   }
   {
     dmp_status init_status = dmp_endpoint_init(&self->endpoint, &storage, now);
@@ -1264,6 +1274,75 @@ static int boot_node_slots(node *self, int producer, uint32_t chunk,
 }
 
 #if !defined(DMP_P23_TARGET)
+static int has_admission_storage_marker(const void *data, size_t count)
+{
+    const unsigned char *bytes = data;
+    for (size_t i = 0U; i < count; i++) {
+        if (bytes[i] != 0xa5U) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int test_admission_storage(void)
+{
+    static node self;
+    union {
+        void *pointer;
+        uint64_t integer;
+        long double extended;
+        unsigned char bytes[16384];
+    } arena;
+    const size_t required = dmp_hs_admission_size();
+    const size_t capacities[] = {0U, required - 1U, required, sizeof arena.bytes};
+    const dmp_time_ms now = 20000U;
+
+    CHECK(required > 1U && required < sizeof arena.bytes);
+    for (uint32_t peers = 1U; peers <= 2U; peers++) {
+        dmp_admitted_profile admitted;
+        dmp_endpoint_storage storage;
+        dmp_status small_status = peers == 1U ? DMP_INVALID_ARGUMENT : DMP_UNSUPPORTED;
+
+        g_endpoint_test_peer_count = peers;
+        int configured = configure_node_storage(&self, 0, 64U, 16U, now, 4U,
+                                                &admitted, &storage);
+        g_endpoint_test_peer_count = 0U;
+        CHECK(configured == 0);
+        CHECK(admitted.peers == peers);
+        storage.framing_mode = DMP_ENDPOINT_FRAMING_PACKET;
+        configure_node_admission(&storage, NULL);
+        memset(&self.endpoint, 0xa5, sizeof self.endpoint);
+        if (peers == 1U) {
+            CHECK(dmp_endpoint_init(&self.endpoint, &storage, now) == DMP_OK);
+            CHECK(dmp_endpoint_handshake_admission(&self.endpoint) == NULL);
+            memset(&self.endpoint, 0xa5, sizeof self.endpoint);
+        } else {
+            CHECK(dmp_endpoint_init(&self.endpoint, &storage, now) == DMP_UNSUPPORTED);
+            CHECK(has_admission_storage_marker(&self.endpoint, sizeof self.endpoint));
+        }
+
+        storage.handshake_admission = (struct dmp_hs_admission *)(void *)arena.bytes;
+        for (size_t i = 0U; i < sizeof capacities / sizeof capacities[0]; i++) {
+            memset(arena.bytes, 0xa5, sizeof arena.bytes);
+            storage.handshake_admission_capacity = capacities[i];
+            if (capacities[i] < required) {
+                CHECK(dmp_endpoint_init(&self.endpoint, &storage, now) == small_status);
+                CHECK(has_admission_storage_marker(&self.endpoint, sizeof self.endpoint));
+                CHECK(has_admission_storage_marker(arena.bytes, sizeof arena.bytes));
+            } else {
+                CHECK(dmp_endpoint_init(&self.endpoint, &storage, now) == DMP_OK);
+                CHECK(dmp_endpoint_handshake_admission(&self.endpoint) ==
+                      storage.handshake_admission);
+                CHECK(!has_admission_storage_marker(arena.bytes, required));
+                CHECK(has_admission_storage_marker(arena.bytes + required,
+                                                   sizeof arena.bytes - required));
+            }
+        }
+    }
+    return 0;
+}
+
 static int boot_node(node *self, int producer, uint32_t chunk, uint32_t fragments, dmp_time_ms now)
 {
     return boot_node_slots(self, producer, chunk, fragments, now, 2U);
@@ -10169,6 +10248,12 @@ int main(int argc, char **argv) {
 #endif
   if (strcmp(name, "p23-driver") == 0) {
     return p23_driver_main();
+  }
+  if (strcmp(name, "admission_storage") == 0) {
+    return test_admission_storage();
+  }
+  if (strcmp(name, "all") == 0) {
+    failed |= test_admission_storage();
   }
   if (strcmp(name, "activation") == 0 || strcmp(name, "all") == 0) {
     failed |= test_activation();

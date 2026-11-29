@@ -156,9 +156,11 @@ typedef struct {
      * the table directly for its configured peers. */
     const struct dmp_endpoint_grant *maximum_grants;
     size_t maximum_grant_count;
-    /* Required for secured multi-peer endpoints. The endpoint initializes
-     * this caller-owned admission arena and every peer handshake must use the
-     * returned shared owner. Limits are shared across all peer handshakes. */
+    /* Required for secured multi-peer endpoints and optional for a single
+     * secured peer. When supplied, handshake_admission_capacity must cover
+     * at least dmp_hs_admission_size() bytes. The endpoint checks this before
+     * writing to the arena. On a secured multi-peer endpoint, every peer
+     * handshake must use the initialized shared owner and its limits. */
     struct dmp_hs_admission *handshake_admission;
     size_t handshake_admission_capacity;
     uint32_t handshake_max_pending;

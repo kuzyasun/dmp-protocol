@@ -1377,13 +1377,17 @@ dmp_status dmp_endpoint_init(dmp_endpoint *endpoint, const dmp_endpoint_storage 
         return DMP_UNSUPPORTED;
     }
 #else
-    if (profile->peers > 1U &&
-        profile->security_mode == DMP_PROFILE_SECURITY_SEC1 &&
-        (storage->context.security != 1U || storage->handshake_admission == NULL ||
-         storage->handshake_admission_capacity < dmp_hs_admission_size() ||
+    const bool admission_required = profile->peers > 1U &&
+                                    profile->security_mode == DMP_PROFILE_SECURITY_SEC1;
+    if (admission_required &&
+        (storage->handshake_admission == NULL ||
          storage->handshake_max_pending == 0U || storage->handshake_max_scratch == 0U ||
          storage->handshake_global_work == 0U || storage->handshake_ingress_work == 0U)) {
         return DMP_UNSUPPORTED;
+    }
+    if (storage->handshake_admission != NULL &&
+        storage->handshake_admission_capacity < dmp_hs_admission_size()) {
+        return admission_required ? DMP_UNSUPPORTED : DMP_INVALID_ARGUMENT;
     }
 #endif
     if (storage->framing_mode == DMP_ENDPOINT_FRAMING_STREAM_R) {

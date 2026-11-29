@@ -299,6 +299,9 @@ function(dmp_add_p23_gate case_name)
             "DMP_P23_ENDPOINT_SEC_EXE=$<TARGET_FILE:dmp_test_endpoint_sec>;PYTHONPATH=${PROJECT_SOURCE_DIR}/tests/peer")
 endfunction()
 
+add_test(NAME endpoint.security.admission_storage COMMAND dmp_test_endpoint_sec admission_storage)
+set_tests_properties(endpoint.security.admission_storage PROPERTIES LABELS "endpoint;security;capacity")
+
 if(NOT DMP_ENABLE_ENDPOINT_STREAM_R)
     dmp_add_p23_gate(radio_endpoint_interop)
     return()
