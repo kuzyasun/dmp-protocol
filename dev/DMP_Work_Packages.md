@@ -291,6 +291,23 @@ Windows GNU with Noise passed 251/251 CTests, including seven Cortex-M4 layout c
 
 ESP-IDF 6.1 built the ESP-NOW qualifier on both chips. On each target, P23 passed two DIRECT-1 NNpsk0 and three RADIO-1 XX cases in QEMU. The S3 portability archive passed its allocator check, and the C3 ESP-NOW startup guest reached its PASS marker (RBO S3 `job_01M8KSEHYYKM3ATX2GEDZFA9YS`, C3 `job_01M8KSEP83X9W700DJJWEW1RV8`). The target runs used emulated devices.
 
+**FR05d accepted on `26402e4`.** The handshake manager embeds a registry header and an array of 48 admission entries. An external registry has the same header and 256 entries. The public size and alignment queries derive from the external type. The internal selection uses the capacity recorded at initialization. A compile-time check keeps the capacities distinct, and the inline registry retains the manager's alignment requirements.
+
+The new handshake regression holds a real NNpsk0 first flight, fills the local and shared registries through slots 47 and 255, checks refusal at capacity, and checks the generation after releasing and reusing the final slot. Two independent Sol 6.2 high reviewers examined the frozen implementation and tests, including alignment, ownership, cleanup and shared-only builds. The tested source overlay SHA-256 is `01de95f35ea2541c7dfdd629353668e4bb79e57575d19cfe8029af6301d713e5`.
+
+Windows GNU with Noise passed all 251 CTests, including the seven Cortex-M4 layout checks. The independent Python peer passed 467 tests (RBO `job_01M8KTXGYJHQGRHP6R0ESRJS44`). MSVC passed 106/106 (RBO `job_01M8KV1PWTMCV09YADREVJ73HQ`). The Cortex-M4 archive and Linux wrapped-allocator probe passed, and Windows LLVM completed 1,000 seeded runs for each fuzz target (RBO `job_01M8KV1W1BYK99R3X643J29R8X`).
+
+The coordinator compared FR05c and FR05d in ESP-IDF 6.1.0 QEMU images. Each P23 guest initialized its C responder through `dmp_hs_init()` and reported the linked `dmp_hs_size()` over the emulated UART. In each revision, both chips passed the two DIRECT-1 NNpsk0 cases and the three RADIO-1 XX cases against the independent Python peer. The protected workloads include a 1,024-byte DIRECT request/result and routed RADIO traffic. The figures below describe one manager with plaintext capture disabled. The external registry reported 10,288 bytes and 8-byte alignment in every run.
+
+| P23 target | FR05c manager (bytes) | FR05d manager (bytes) | Change (bytes) | RBO job |
+| --- | ---: | ---: | ---: | --- |
+| ESP32-S3 | 8,280 | 8,280 | 0 | `job_01M8KV6WYC6552NGGTBZJSKYJQ` |
+| ESP32-C3 | 8,288 | 8,288 | 0 | `job_01M8KV6MGWRZ5V77B4RBA4BWYM` |
+
+Both target jobs built the ESP-NOW qualifier. The S3 portability archive passed its allocator check, and the C3 startup guest emitted `DMP_QUAL_STARTUP_TEST PASS`. Target execution used QEMU on the macOS RBO worker. A fallback Windows EIM invocation selected ESP-IDF 6.1.1 but did not produce a completed target run.
+
+macOS passed 208/208 host CTests and 467/467 independent Python peer tests (RBO `job_01M8KV7E5AWBF4QTVNB0RSMWCA`). Additional configurations passed 243 Noise, three shared-only, three unoptimized NONE, four Packet size and 108 sanitizer CTests (RBO `job_01M8KV78ZE5G895D7PN0N21580`). The protected Packet-only suite passed 13/13 on Windows and macOS (RBO `job_01M8KV9WX6TX17093BBV22EMNF` and `job_01M8KV21G1TS3YK05MGJXB85WP`). Targeted ASan/UBSan passed seven handshake and admission cases in the ordinary build and three in the shared-only build on both macOS and Linux under WSL (RBO `job_01M8KVGXCFJY9KHQ99J31W3KB2` and `job_01M8KVHHMA79GR190GKJPB5EGK`). Windows LLVM supplied the libFuzzer runtime for the two seeded runs.
+
 ### P02-P03 post-consolidation revalidation 2026-10-16
 
 At `12735ba03573636a355add0eac50a05244f219e2`, the primary profile suite passed

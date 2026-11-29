@@ -3594,6 +3594,58 @@ static int test_cleanup_erases_owner(void)
     return 1;
 }
 
+static int test_admission_capacity(int shared)
+{
+    const noise_fixture_probe_fixture_t *fixture = find_fixture("nnpsk0");
+    const uint32_t entry_capacity = shared ? 256U : 48U;
+    /* The scheduled first flight holds a pending root and a CID root. Each
+     * transport reservation retains one row for each of those two roots. */
+    const uint32_t reservation_count = (entry_capacity - 2U) / 2U;
+    dmp_hs_tx_reservation *reservations = calloc(reservation_count + 1U, sizeof(*reservations));
+    dmp_hs_tx_reservation *last;
+    dmp_hs_admission *admission = NULL;
+    session env;
+    port_ctx port;
+    uint32_t attempt_index = 0U;
+    uint32_t index;
+    uint64_t generation;
+    int passed = 0;
+
+    if (reservations == NULL || fixture == NULL ||
+        (shared && !setup_admission(&admission, 4U, 2U, 100U, 100U)) ||
+        !make_pair_common(&env, &port, fixture, NULL, 0, NULL, 0, 0, NULL, admission)) {
+        free(admission);
+        free(reservations);
+        return 0;
+    }
+    if (dmp_hs_schedule(env.initiator, &attempt_index) != DMP_HS_OK) goto done;
+    for (index = 0U; index < reservation_count; ++index) {
+        if (dmp_hs_retain_tx_reservation(env.initiator, attempt_index, &reservations[index]) != DMP_HS_OK ||
+            reservations[index].count != 2U) goto done;
+    }
+    last = &reservations[reservation_count - 1U];
+    generation = last->tokens[1].generation;
+    if (last->tokens[1].slot != entry_capacity - 1U ||
+        dmp_hs_retain_tx_reservation(env.initiator, attempt_index, &reservations[reservation_count]) != DMP_HS_REFUSED ||
+        dmp_hs_release_tx_reservation(env.initiator, last) != DMP_HS_OK ||
+        dmp_hs_retain_tx_reservation(env.initiator, attempt_index, last) != DMP_HS_OK ||
+        last->count != 2U || last->tokens[1].slot != entry_capacity - 1U ||
+        last->tokens[1].generation == generation) goto done;
+    passed = 1;
+
+done:
+    for (index = 0U; index <= reservation_count; ++index) {
+        if (reservations[index].count != 0U &&
+            dmp_hs_release_tx_reservation(env.initiator, &reservations[index]) != DMP_HS_OK) {
+            passed = 0;
+        }
+    }
+    close_session(&env);
+    free(admission);
+    free(reservations);
+    return passed && !port.nonzero_release;
+}
+
 static int test_shared_pending_recovery(void)
 {
     const noise_fixture_probe_fixture_t *fixture = find_fixture("nnpsk0");
@@ -4153,6 +4205,7 @@ static int test_shared_composition(void)
     expect_case("replay-bitmap-ring", test_replay_bitmap_ring());
     free(resp_owner);
     free(init_owner);
+    expect_case("shared-admission-capacity", test_admission_capacity(1));
     expect_case("shared-pending-recovery", test_shared_pending_recovery());
     expect_case("shared-work-limit", test_shared_work_limit());
     expect_case("shared-scratch-recovery-cids", test_shared_scratch_recovery_and_cids());
@@ -4242,6 +4295,7 @@ int main(int argc, char **argv)
     expect_case("enroll-not-active", test_enroll_not_active());
     expect_case("failed-aead-limit", test_failed_aead_limit());
     expect_case("cleanup-erases-owner", test_cleanup_erases_owner());
+    expect_case("local-admission-capacity", test_admission_capacity(0));
     expect_case("shared-pending-recovery", test_shared_pending_recovery());
     expect_case("shared-work-limit", test_shared_work_limit());
     expect_case("shared-scratch-recovery-cids", test_shared_scratch_recovery_and_cids());

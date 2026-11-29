@@ -46,17 +46,6 @@ typedef enum admission_kind {
     ADMISSION_KEY = 4
 } admission_kind;
 
-#if !DMP_HS_SHARED_ADMISSION_ONLY
-/* The shared admission header contains pointers and uint64_t values. Keep the
- * private inline backing aligned on both C11 libraries with max_align_t and
- * MSVC's C11 library, which does not expose that typedef in C mode. */
-typedef union dmp_hs_storage_alignment {
-    void *pointer;
-    uint64_t integer;
-    long double extended;
-} dmp_hs_storage_alignment;
-#endif
-
 struct admission_entry {
     uint64_t generation;
     /* A root owns the CID or epoch key. A retained row names its root
@@ -91,26 +80,30 @@ struct dmp_hs_admission {
     uint64_t generation_clock;
 };
 
-/* Model the first entry's offset and the alignment of both stored types. */
-struct admission_layout {
+struct shared_admission {
     dmp_hs_admission header;
-    struct admission_entry first_entry;
+    struct admission_entry entries[DMP_HS_ADMISSION_TOKEN_MAX];
 };
 
-#define DMP_HS_ADMISSION_BYTES(count) \
-    (offsetof(struct admission_layout, first_entry) + (count) * sizeof(struct admission_entry))
+#if !DMP_HS_SHARED_ADMISSION_ONLY
+struct local_admission {
+    dmp_hs_admission header;
+    struct admission_entry entries[DMP_HS_LOCAL_ADMISSION_TOKEN_MAX];
+};
+_Static_assert(DMP_HS_LOCAL_ADMISSION_TOKEN_MAX < DMP_HS_ADMISSION_TOKEN_MAX,
+               "admission capacities must distinguish the registry types");
+#endif
 
 static struct admission_entry *admission_entries(dmp_hs_admission *admission)
 {
-    return (struct admission_entry *)((uint8_t *)admission +
-                                      offsetof(struct admission_layout, first_entry));
-}
-
-static const struct admission_entry *admission_entries_const(
-    const dmp_hs_admission *admission)
-{
-    return (const struct admission_entry *)((const uint8_t *)admission +
-                                            offsetof(struct admission_layout, first_entry));
+    /* Initialization records the array capacity in the registry's first member.
+     * Convert that member pointer back to its enclosing registry type. */
+#if !DMP_HS_SHARED_ADMISSION_ONLY
+    if (admission->entry_capacity == DMP_HS_LOCAL_ADMISSION_TOKEN_MAX) {
+        return ((struct local_admission *)admission)->entries;
+    }
+#endif
+    return ((struct shared_admission *)admission)->entries;
 }
 
 struct hs_attempt {
@@ -202,11 +195,9 @@ struct dmp_hs {
     dmp_provider *provider;
     dmp_hs_admission *admission;
 #if !DMP_HS_SHARED_ADMISSION_ONLY
-    union {
-        dmp_hs_storage_alignment align;
-        _Alignas(struct admission_layout)
-            uint8_t bytes[DMP_HS_ADMISSION_BYTES(DMP_HS_LOCAL_ADMISSION_TOKEN_MAX)];
-    } local_admission_storage;
+    /* Preserve the handshake manager's inline registry alignment. */
+    _Alignas(struct local_admission) _Alignas(void *) _Alignas(long double)
+        struct local_admission local_admission;
 #endif
     NoiseHashState *epoch_hash;
     dmp_hs_config config;
@@ -275,25 +266,26 @@ static void admission_fail_closed(dmp_hs *hs)
 
 size_t dmp_hs_admission_size(void)
 {
-    return DMP_HS_ADMISSION_BYTES(DMP_HS_ADMISSION_TOKEN_MAX);
+    return sizeof(struct shared_admission);
 }
 
 size_t dmp_hs_admission_alignment(void)
 {
-    return _Alignof(struct admission_layout);
+    return _Alignof(struct shared_admission);
 }
 
 static dmp_hs_status admission_init_capacity(dmp_hs_admission *admission,
+                                             struct admission_entry *entries,
                                              const dmp_hs_admission_limits *limits,
                                              uint32_t entry_capacity)
 {
-    if (admission == NULL || limits == NULL || limits->max_pending == 0U ||
+    if (limits == NULL || limits->max_pending == 0U ||
         limits->max_scratch == 0U || limits->global_work == 0U || limits->ingress_work == 0U ||
-        limits->max_pending > DMP_HS_ATTEMPT_MAX || limits->max_scratch > DMP_HS_ATTEMPT_MAX ||
-        entry_capacity == 0U || entry_capacity > DMP_HS_ADMISSION_TOKEN_MAX) {
+        limits->max_pending > DMP_HS_ATTEMPT_MAX || limits->max_scratch > DMP_HS_ATTEMPT_MAX) {
         return DMP_HS_INVALID;
     }
-    memset(admission, 0, DMP_HS_ADMISSION_BYTES(entry_capacity));
+    memset(admission, 0, sizeof(*admission));
+    memset(entries, 0, entry_capacity * sizeof(*entries));
     admission->pending_limit = limits->max_pending;
     admission->scratch_limit = limits->max_scratch;
     admission->global_limit = limits->global_work;
@@ -306,7 +298,11 @@ static dmp_hs_status admission_init_capacity(dmp_hs_admission *admission,
 dmp_hs_status dmp_hs_admission_init(dmp_hs_admission *admission,
                                     const dmp_hs_admission_limits *limits)
 {
-    return admission_init_capacity(admission, limits, DMP_HS_ADMISSION_TOKEN_MAX);
+    struct shared_admission *registry = (struct shared_admission *)admission;
+
+    if (registry == NULL) return DMP_HS_INVALID;
+    return admission_init_capacity(&registry->header, registry->entries, limits,
+                                   DMP_HS_ADMISSION_TOKEN_MAX);
 }
 
 static int admission_token_entry(dmp_hs_admission *admission, dmp_hs_admission_token token,
@@ -332,6 +328,7 @@ static int admission_next_generation(dmp_hs_admission *admission, uint64_t *gene
 static int admission_reserve(dmp_hs_admission *admission, admission_kind kind,
                              dmp_hs_admission_token *token)
 {
+    struct admission_entry *entries;
     uint32_t index;
     uint32_t *used = NULL;
     uint32_t limit = 0U;
@@ -340,8 +337,9 @@ static int admission_reserve(dmp_hs_admission *admission, admission_kind kind,
     if (kind == ADMISSION_PENDING) { used = &admission->pending_used; limit = admission->pending_limit; }
     if (kind == ADMISSION_SCRATCH) { used = &admission->scratch_used; limit = admission->scratch_limit; }
     if (used != NULL && *used >= limit) return 0;
+    entries = admission_entries(admission);
     for (index = 0U; index < admission->entry_capacity; ++index) {
-        struct admission_entry *entry = &admission_entries(admission)[index];
+        struct admission_entry *entry = &entries[index];
         if (entry->used) continue;
         memset(entry, 0, sizeof(*entry));
         entry->used = 1;
@@ -364,11 +362,13 @@ static int admission_reserve(dmp_hs_admission *admission, admission_kind kind,
 static int admission_reserve_cid(dmp_hs_admission *admission, uint32_t cid,
                                  dmp_hs_admission_token *token)
 {
+    struct admission_entry *entries;
     uint32_t index;
     uint32_t count = 0U;
     if (!admission_live(admission) || cid == 0U || token == NULL) return 0;
+    entries = admission_entries(admission);
     for (index = 0U; index < admission->entry_capacity; ++index) {
-        const struct admission_entry *entry = &admission_entries_const(admission)[index];
+        const struct admission_entry *entry = &entries[index];
         if (entry->used && entry->resource_slot == index && entry->kind == ADMISSION_CID) {
             count++;
             if (entry->value.cid == cid) return 0;
@@ -376,7 +376,7 @@ static int admission_reserve_cid(dmp_hs_admission *admission, uint32_t cid,
     }
     if (count >= DMP_HS_ADMISSION_CID_MAX) return 0;
     if (!admission_reserve(admission, ADMISSION_CID, token)) return 0;
-    admission_entries(admission)[token->slot].value.cid = cid;
+    entries[token->slot].value.cid = cid;
     return 1;
 }
 
@@ -384,11 +384,13 @@ static int admission_reserve_key(dmp_hs_admission *admission, uint32_t namespace
                                  uint32_t origin_id, uint64_t epoch,
                                  dmp_hs_admission_token *token)
 {
+    struct admission_entry *entries;
     uint32_t index;
     uint32_t count = 0U;
     if (!admission_live(admission) || token == NULL) return 0;
+    entries = admission_entries(admission);
     for (index = 0U; index < admission->entry_capacity; ++index) {
-        const struct admission_entry *entry = &admission_entries_const(admission)[index];
+        const struct admission_entry *entry = &entries[index];
         if (entry->used && entry->resource_slot == index && entry->kind == ADMISSION_KEY) {
             count++;
             if (entry->value.key.namespace_id == namespace_id &&
@@ -398,9 +400,9 @@ static int admission_reserve_key(dmp_hs_admission *admission, uint32_t namespace
     }
     if (count >= DMP_HS_ADMISSION_KEY_MAX) return 0;
     if (!admission_reserve(admission, ADMISSION_KEY, token)) return 0;
-    admission_entries(admission)[token->slot].value.key.namespace_id = namespace_id;
-    admission_entries(admission)[token->slot].value.key.origin_id = origin_id;
-    admission_entries(admission)[token->slot].value.key.epoch = epoch;
+    entries[token->slot].value.key.namespace_id = namespace_id;
+    entries[token->slot].value.key.origin_id = origin_id;
+    entries[token->slot].value.key.epoch = epoch;
     return 1;
 }
 
@@ -431,6 +433,7 @@ dmp_hs_status dmp_hs_admission_retain(dmp_hs_admission *admission,
                                       dmp_hs_admission_token *retained_token)
 {
     struct admission_entry *entry;
+    struct admission_entry *entries;
     struct admission_entry *resource;
     uint32_t resource_slot;
     uint32_t index;
@@ -439,12 +442,13 @@ dmp_hs_status dmp_hs_admission_retain(dmp_hs_admission *admission,
     }
     resource_slot = entry->resource_slot;
     if (resource_slot >= admission->entry_capacity) return DMP_HS_STALE;
-    resource = &admission_entries(admission)[resource_slot];
+    entries = admission_entries(admission);
+    resource = &entries[resource_slot];
     if (!resource->used || (resource_slot != token.slot &&
         resource->generation != entry->value.resource_generation) || resource->references == UINT32_MAX)
         return DMP_HS_STALE;
     for (index = 0U; index < admission->entry_capacity; ++index) {
-        struct admission_entry *copy = &admission_entries(admission)[index];
+        struct admission_entry *copy = &entries[index];
         if (copy->used) continue;
         memset(copy, 0, sizeof(*copy));
         copy->used = 1;
@@ -1585,8 +1589,8 @@ static dmp_hs_status hs_init_with_owner(dmp_hs *hs, dmp_provider *provider,
         limits.max_scratch = config->budget.max_scratch == 0U ? 1U : config->budget.max_scratch;
         limits.global_work = config->budget.global_work == 0U ? 1U : config->budget.global_work;
         limits.ingress_work = config->budget.ingress_work == 0U ? 1U : config->budget.ingress_work;
-        hs->admission = (dmp_hs_admission *)hs->local_admission_storage.bytes;
-        if (admission_init_capacity(hs->admission, &limits,
+        hs->admission = &hs->local_admission.header;
+        if (admission_init_capacity(hs->admission, hs->local_admission.entries, &limits,
                                     DMP_HS_LOCAL_ADMISSION_TOKEN_MAX) != DMP_HS_OK) {
             wipe(hs, sizeof(*hs));
             return DMP_HS_INVALID;
