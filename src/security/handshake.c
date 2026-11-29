@@ -91,16 +91,26 @@ struct dmp_hs_admission {
     uint64_t generation_clock;
 };
 
+/* Model the first entry's offset and the alignment of both stored types. */
+struct admission_layout {
+    dmp_hs_admission header;
+    struct admission_entry first_entry;
+};
+
+#define DMP_HS_ADMISSION_BYTES(count) \
+    (offsetof(struct admission_layout, first_entry) + (count) * sizeof(struct admission_entry))
+
 static struct admission_entry *admission_entries(dmp_hs_admission *admission)
 {
-    return (struct admission_entry *)((uint8_t *)admission + sizeof(*admission));
+    return (struct admission_entry *)((uint8_t *)admission +
+                                      offsetof(struct admission_layout, first_entry));
 }
 
 static const struct admission_entry *admission_entries_const(
     const dmp_hs_admission *admission)
 {
     return (const struct admission_entry *)((const uint8_t *)admission +
-                                            sizeof(*admission));
+                                            offsetof(struct admission_layout, first_entry));
 }
 
 struct hs_attempt {
@@ -194,8 +204,8 @@ struct dmp_hs {
 #if !DMP_HS_SHARED_ADMISSION_ONLY
     union {
         dmp_hs_storage_alignment align;
-        uint8_t bytes[sizeof(dmp_hs_admission) +
-                      DMP_HS_LOCAL_ADMISSION_TOKEN_MAX * sizeof(struct admission_entry)];
+        _Alignas(struct admission_layout)
+            uint8_t bytes[DMP_HS_ADMISSION_BYTES(DMP_HS_LOCAL_ADMISSION_TOKEN_MAX)];
     } local_admission_storage;
 #endif
     NoiseHashState *epoch_hash;
@@ -265,8 +275,12 @@ static void admission_fail_closed(dmp_hs *hs)
 
 size_t dmp_hs_admission_size(void)
 {
-    return sizeof(dmp_hs_admission) +
-           DMP_HS_ADMISSION_TOKEN_MAX * sizeof(struct admission_entry);
+    return DMP_HS_ADMISSION_BYTES(DMP_HS_ADMISSION_TOKEN_MAX);
+}
+
+size_t dmp_hs_admission_alignment(void)
+{
+    return _Alignof(struct admission_layout);
 }
 
 static dmp_hs_status admission_init_capacity(dmp_hs_admission *admission,
@@ -279,8 +293,7 @@ static dmp_hs_status admission_init_capacity(dmp_hs_admission *admission,
         entry_capacity == 0U || entry_capacity > DMP_HS_ADMISSION_TOKEN_MAX) {
         return DMP_HS_INVALID;
     }
-    memset(admission, 0, sizeof(*admission) +
-                             entry_capacity * sizeof(struct admission_entry));
+    memset(admission, 0, DMP_HS_ADMISSION_BYTES(entry_capacity));
     admission->pending_limit = limits->max_pending;
     admission->scratch_limit = limits->max_scratch;
     admission->global_limit = limits->global_work;

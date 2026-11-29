@@ -28,6 +28,8 @@ int main(void)
     endpoint_init_reference = dmp_endpoint_init;
     sample_init_reference = dmp_sample1_endpoint_init_with_peer_storage;
     if (endpoint_init_reference == NULL || sample_init_reference == NULL ||
+        dmp_endpoint_handshake_admission_size() != 0U ||
+        dmp_endpoint_handshake_admission_alignment() != 0U ||
         dmp_none_boot_epoch_generate(fixed_random, &seed, &epoch) != DMP_OK || epoch == 0U) {
         return 1;
     }

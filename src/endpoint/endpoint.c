@@ -1307,6 +1307,24 @@ static dmp_status require_span(size_t need, const void *data, size_t have)
     return DMP_OK;
 }
 
+size_t dmp_endpoint_handshake_admission_size(void)
+{
+#if defined(DMP_ENDPOINT_NONE_ONLY)
+    return 0U;
+#else
+    return dmp_hs_admission_size();
+#endif
+}
+
+size_t dmp_endpoint_handshake_admission_alignment(void)
+{
+#if defined(DMP_ENDPOINT_NONE_ONLY)
+    return 0U;
+#else
+    return dmp_hs_admission_alignment();
+#endif
+}
+
 dmp_status dmp_endpoint_init(dmp_endpoint *endpoint, const dmp_endpoint_storage *storage,
                              dmp_time_ms now)
 {
@@ -1386,7 +1404,9 @@ dmp_status dmp_endpoint_init(dmp_endpoint *endpoint, const dmp_endpoint_storage 
         return DMP_UNSUPPORTED;
     }
     if (storage->handshake_admission != NULL &&
-        storage->handshake_admission_capacity < dmp_hs_admission_size()) {
+        (storage->handshake_admission_capacity < dmp_endpoint_handshake_admission_size() ||
+         (uintptr_t)storage->handshake_admission %
+                 dmp_endpoint_handshake_admission_alignment() != 0U)) {
         return admission_required ? DMP_UNSUPPORTED : DMP_INVALID_ARGUMENT;
     }
 #endif

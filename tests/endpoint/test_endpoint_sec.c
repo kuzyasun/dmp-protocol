@@ -1231,10 +1231,9 @@ static int configure_node_storage(node *self, int producer, uint32_t chunk,
   return 0;
 }
 
-static void configure_node_admission(dmp_endpoint_storage *storage,
-                                     struct dmp_hs_admission *admission) {
+static void configure_node_admission(dmp_endpoint_storage *storage, void *admission) {
   storage->handshake_admission = admission;
-  storage->handshake_admission_capacity = dmp_hs_admission_size();
+  storage->handshake_admission_capacity = dmp_endpoint_handshake_admission_size();
   storage->handshake_max_pending = g_endpoint_test_handshake_pending != 0U
                                        ? g_endpoint_test_handshake_pending
                                        : 4U;
@@ -1285,20 +1284,14 @@ static int has_admission_storage_marker(const void *data, size_t count)
     return 1;
 }
 
-static int test_admission_storage(void)
+static int check_admission_storage(unsigned char *arena, size_t arena_size)
 {
     static node self;
-    union {
-        void *pointer;
-        uint64_t integer;
-        long double extended;
-        unsigned char bytes[16384];
-    } arena;
-    const size_t required = dmp_hs_admission_size();
-    const size_t capacities[] = {0U, required - 1U, required, sizeof arena.bytes};
+    const size_t required = dmp_endpoint_handshake_admission_size();
+    const size_t capacities[] = {0U, required - 1U, required, arena_size};
     const dmp_time_ms now = 20000U;
 
-    CHECK(required > 1U && required < sizeof arena.bytes);
+    CHECK(required > 1U && required < arena_size);
     for (uint32_t peers = 1U; peers <= 2U; peers++) {
         dmp_admitted_profile admitted;
         dmp_endpoint_storage storage;
@@ -1322,25 +1315,34 @@ static int test_admission_storage(void)
             CHECK(has_admission_storage_marker(&self.endpoint, sizeof self.endpoint));
         }
 
-        storage.handshake_admission = (struct dmp_hs_admission *)(void *)arena.bytes;
+        storage.handshake_admission = arena;
         for (size_t i = 0U; i < sizeof capacities / sizeof capacities[0]; i++) {
-            memset(arena.bytes, 0xa5, sizeof arena.bytes);
+            memset(arena, 0xa5, arena_size);
             storage.handshake_admission_capacity = capacities[i];
             if (capacities[i] < required) {
                 CHECK(dmp_endpoint_init(&self.endpoint, &storage, now) == small_status);
                 CHECK(has_admission_storage_marker(&self.endpoint, sizeof self.endpoint));
-                CHECK(has_admission_storage_marker(arena.bytes, sizeof arena.bytes));
+                CHECK(has_admission_storage_marker(arena, arena_size));
             } else {
                 CHECK(dmp_endpoint_init(&self.endpoint, &storage, now) == DMP_OK);
                 CHECK(dmp_endpoint_handshake_admission(&self.endpoint) ==
                       storage.handshake_admission);
-                CHECK(!has_admission_storage_marker(arena.bytes, required));
-                CHECK(has_admission_storage_marker(arena.bytes + required,
-                                                   sizeof arena.bytes - required));
+                CHECK(!has_admission_storage_marker(arena, required));
+                CHECK(has_admission_storage_marker(arena + required, arena_size - required));
             }
         }
     }
     return 0;
+}
+
+static int test_admission_storage(void)
+{
+    const size_t arena_size = 16384U;
+    unsigned char *arena = malloc(arena_size);
+    CHECK(arena != NULL);
+    const int result = check_admission_storage(arena, arena_size);
+    free(arena);
+    return result;
 }
 
 static int boot_node(node *self, int producer, uint32_t chunk, uint32_t fragments, dmp_time_ms now)
@@ -4445,12 +4447,55 @@ static int test_protected_different_sender_not_dispatched(void)
     return test_protected_sample_result_other_peer();
 }
 
-static int test_protected_sample_result_other_peer(void)
+typedef int (*admission_fixture_fn)(
+    void *admission_storage, session *peers, port_ctx *peer_ports, uint32_t scratch_slots);
+
+static int run_admission_fixture(admission_fixture_fn exercise, size_t peer_count,
+                                 uint32_t scratch_slots)
+{
+    session peers[5] = {0};
+    port_ctx peer_ports[5] = {0};
+    const size_t size = dmp_endpoint_handshake_admission_size();
+    const size_t alignment = dmp_endpoint_handshake_admission_alignment();
+
+    CHECK(size != 0U && alignment != 0U);
+    void *admission_storage = malloc(size);
+    CHECK(admission_storage != NULL);
+    if ((uintptr_t)admission_storage % alignment != 0U) {
+        free(admission_storage);
+        (void)fprintf(stderr, "allocator returned misaligned SEC-1 admission storage\n");
+        return 1;
+    }
+
+    const int result = exercise(admission_storage, peers, peer_ports, scratch_slots);
+
+    /* Sessions share the first peer's provider and may borrow the arena. */
+    for (size_t i = peer_count; i > 0U; --i) {
+        close_session(&peers[i - 1U]);
+    }
+    memset(&left, 0, sizeof left);
+    memset(&right, 0, sizeof right);
+    g_endpoint_test_unique_entropy = 0;
+    g_endpoint_test_sender_id = 0U;
+    g_endpoint_test_peer_count = 0U;
+    g_endpoint_test_scratch_slots = 0U;
+    g_endpoint_test_result_slots = 0U;
+    g_endpoint_test_handshake_pending = 0U;
+    g_endpoint_test_message_bytes = 0U;
+    g_endpoint_test_responder_admission_only = 0;
+    g_endpoint_test_initiator_admission_only = 0;
+    g_endpoint_test_async_borrow = 0;
+    g_endpoint_test_admission = NULL;
+    g_endpoint_test_admission_storage = NULL;
+    free(admission_storage);
+    return result;
+}
+
+static int exercise_protected_sample_result_other_peer(
+    void *admission_storage, session *peers,
+    port_ctx *peer_ports, uint32_t scratch_slots)
 {
     const noise_fixture_probe_fixture_t *fixture = find_fixture("nnpsk0");
-    session peers[2];
-    port_ctx peer_ports[2];
-    uint64_t admission_storage[2048];
     dmp_peer_handle handles[2] = {{0U, 1U}, {0U, 0U}};
     dmp_identity_context_config context;
     dmp_identity_handle associations[2];
@@ -4469,16 +4514,14 @@ static int test_protected_sample_result_other_peer(void)
     uint32_t pump_round;
     int frame_i;
 
-    memset(peers, 0, sizeof peers);
-    memset(peer_ports, 0, sizeof peer_ports);
-    memset(admission_storage, 0, sizeof admission_storage);
+    (void)scratch_slots;
     g_endpoint_test_peer_count = 2U;
     g_endpoint_test_scratch_slots = 2U;
     g_endpoint_test_result_slots = 4U;
     g_endpoint_test_responder_admission_only = 1;
     g_endpoint_test_admission = NULL;
     g_endpoint_test_admission_storage = admission_storage;
-    if (fixture == NULL || dmp_hs_admission_size() > sizeof admission_storage ||
+    if (fixture == NULL ||
         boot_node_slots(&right, 0, 64U, 16U, now, 8U) != 0) {
         goto fail;
     }
@@ -4641,39 +4684,28 @@ static int test_protected_sample_result_other_peer(void)
           state.value == 500U && state.discarded == 0 && state.rollbacks == 0 &&
           state.violations == 0);
 
-    close_session(&peers[1]);
-    close_session(&peers[0]);
-    g_endpoint_test_responder_admission_only = 0;
     return 0;
 
 fail:
-    g_endpoint_test_unique_entropy = 0;
-    g_endpoint_test_sender_id = 0U;
-    g_endpoint_test_peer_count = 0U;
-    g_endpoint_test_scratch_slots = 0U;
-    g_endpoint_test_result_slots = 0U;
-    g_endpoint_test_responder_admission_only = 0;
-    g_endpoint_test_admission_storage = NULL;
-    g_endpoint_test_admission = NULL;
-    memset(&left, 0, sizeof left);
-    memset(&right, 0, sizeof right);
-    close_session(&peers[1]);
-    close_session(&peers[0]);
     return 1;
 }
 
-static int test_protected_sample1_epoch_endpoint(void)
+static int test_protected_sample_result_other_peer(void)
+{
+    return run_admission_fixture(exercise_protected_sample_result_other_peer, 2U, 0U);
+}
+
+static int exercise_protected_sample1_epoch_endpoint(
+    void *admission_storage, session *peers,
+    port_ctx *peer_ports, uint32_t scratch_slots)
 {
     const noise_fixture_probe_fixture_t *fixture = find_fixture("nnpsk0");
-    session initial;
-    session replacement;
-    port_ctx initial_port;
-    port_ctx replacement_port;
+    session *initial = &peers[0];
+    session *replacement = &peers[1];
     dmp_sample1_endpoint sample;
     dmp_sample1_endpoint_hooks hooks;
     sample1_store store;
     dmp_sample1_principal principal = {LOCAL_NS, ID_RESP};
-    uint64_t admission_storage[2048];
     dmp_peer_handle first_peer = {0U, 1U};
     dmp_peer_handle next_peer;
     dmp_endpoint_grant left_grants[4];
@@ -4708,7 +4740,7 @@ static int test_protected_sample1_epoch_endpoint(void)
     dmp_time_ms now = 20000U;
     dmp_time_ms replacement_now;
 
-    memset(admission_storage, 0, sizeof admission_storage);
+    (void)scratch_slots;
     g_endpoint_test_peer_count = 2U;
     g_endpoint_test_async_borrow = 1;
     g_endpoint_test_admission_storage = admission_storage;
@@ -4717,18 +4749,16 @@ static int test_protected_sample1_epoch_endpoint(void)
     g_endpoint_test_async_borrow = 0;
     g_endpoint_test_peer_count = 0U;
     g_endpoint_test_admission_storage = NULL;
-    if (fixture == NULL || !make_pair(&initial, &initial_port, fixture,
+    if (fixture == NULL || !make_pair(initial, &peer_ports[0], fixture,
                                       NULL, NULL, 0) ||
-        !drive_nn(&initial, &initial_index) || !activate(&initial, initial_index)) {
-        close_session(&initial);
-        g_endpoint_test_admission = NULL;
+        !drive_nn(initial, &initial_index) || !activate(initial, initial_index)) {
         return 1;
     }
     CHECK(boot_node_slots(&left, 1, 64U, 16U, now, 2U) == 0);
-    CHECK(dmp_endpoint_bind(&left.endpoint, initial.initiator,
+    CHECK(dmp_endpoint_bind(&left.endpoint, initial->initiator,
                             initial_index) == DMP_OK);
     CHECK(dmp_endpoint_bind_peer(&right.endpoint, first_peer,
-                                 initial.responder, 0U) == DMP_OK);
+                                 initial->responder, 0U) == DMP_OK);
     memset(left_grants, 0, sizeof left_grants);
     left_grants[0].principal = ID_INIT;
     left_grants[0].service_id = 1U;
@@ -4826,7 +4856,7 @@ static int test_protected_sample1_epoch_endpoint(void)
     left.wire.now = now + 2U;
     CHECK(dmp_endpoint_poll(&left.endpoint, now + 2U) == DMP_OK);
     CHECK(left.wire.n == 1);
-    old_cid = dmp_hs_rx_cid(initial.responder, initial_index);
+    old_cid = dmp_hs_rx_cid(initial->responder, initial_index);
     if (!stream_protection(left.wire.q[0].frame, left.wire.q[0].len,
                            now + 2U, &observed_cid, NULL, NULL)) {
         (void)fprintf(stderr, "queued delayed READ is not a protected Core frame (len=%zu)\n",
@@ -4835,9 +4865,9 @@ static int test_protected_sample1_epoch_endpoint(void)
         (void)fprintf(stderr, "queued delayed READ CID %u differs from old CID %u\n",
                       observed_cid, old_cid);
     }
-    CHECK(drive_rotation(&initial, fixture, &rotation_init, &rotation_resp, 0xA6U));
-    CHECK(activate_at(&initial, rotation_init, rotation_resp));
-    new_cid = dmp_hs_rx_cid(initial.responder, rotation_resp);
+    CHECK(drive_rotation(initial, fixture, &rotation_init, &rotation_resp, 0xA6U));
+    CHECK(activate_at(initial, rotation_init, rotation_resp));
+    new_cid = dmp_hs_rx_cid(initial->responder, rotation_resp);
     if (new_cid == old_cid) {
         (void)fprintf(stderr, "same-epoch rotation reused receive CID %u\n", old_cid);
     }
@@ -5029,17 +5059,17 @@ static int test_protected_sample1_epoch_endpoint(void)
     CHECK(status == DMP_OK);
     CHECK(next_peer.slot == first_peer.slot &&
           next_peer.generation != first_peer.generation);
-    CHECK(make_pair(&replacement, &replacement_port, fixture, NULL,
-                    initial.provider, 0));
-    CHECK(drive_nn(&replacement, &replacement_index));
-    CHECK(activate(&replacement, replacement_index));
+    CHECK(make_pair(replacement, &peer_ports[1], fixture, NULL,
+                    initial->provider, 0));
+    CHECK(drive_nn(replacement, &replacement_index));
+    CHECK(activate(replacement, replacement_index));
     CHECK(dmp_endpoint_bind_peer(&right.endpoint, next_peer,
-                                 replacement.responder, 0U) == DMP_OK);
+                                 replacement->responder, 0U) == DMP_OK);
     CHECK(dmp_endpoint_set_peer_grants(&right.endpoint, next_peer, grants,
                                        2U) == DMP_OK);
     CHECK(dmp_sample1_endpoint_activate_peer(&sample, next_peer) ==
           DMP_SAMPLE1_OWNER_OK);
-    CHECK(dmp_hs_rx_cid(replacement.responder, replacement_index) != observed_cid);
+    CHECK(dmp_hs_rx_cid(replacement->responder, replacement_index) != observed_cid);
     CHECK(dmp_endpoint_rx_from(&right.endpoint, next_peer,
                                span(&stream_sync, sizeof stream_sync),
                                replacement_now + 2U) == DMP_OK);
@@ -5076,7 +5106,7 @@ static int test_protected_sample1_epoch_endpoint(void)
     CHECK(right.wire.pending_count == 1);
     CHECK(complete_pending_completions(&right.wire, replacement_now + 3U) == 0);
     CHECK(dmp_endpoint_poll(&right.endpoint, replacement_now + 3U) == DMP_OK);
-    CHECK(wire_opens_type(&right.wire, replacement.initiator,
+    CHECK(wire_opens_type(&right.wire, replacement->initiator,
                           replacement_index, DMP_TYPE_DATA, opened,
                           sizeof opened, &opened_size, replacement_now + 3U));
     CHECK(opened_size == DMP_SAMPLE1_TELEM_BYTES &&
@@ -5091,7 +5121,7 @@ static int test_protected_sample1_epoch_endpoint(void)
     spec.fields.options = DMP_OPT_SEQ | DMP_OPT_ACK_REQ;
     spec.fields.seq = 1U;
     spec.payload = span(&read, 1U);
-    CHECK(dmp_hs_seal_logical(replacement.initiator, replacement_index,
+    CHECK(dmp_hs_seal_logical(replacement->initiator, replacement_index,
                               &spec, sealed, sizeof sealed, &sealed_size) ==
           DMP_HS_OK);
     CHECK(wrap_core(sealed, sealed_size, framed, sizeof framed, &framed_size));
@@ -5102,7 +5132,7 @@ static int test_protected_sample1_epoch_endpoint(void)
     CHECK(right.app.sample_owner_result == DMP_SAMPLE1_OWNER_OK);
     CHECK(dmp_sample1_endpoint_flush(&sample, replacement_now + 4U) == DMP_SAMPLE1_OWNER_OK);
     CHECK(dmp_endpoint_poll(&right.endpoint, replacement_now + 4U) == DMP_OK);
-    CHECK(wire_opens_type(&right.wire, replacement.initiator,
+    CHECK(wire_opens_type(&right.wire, replacement->initiator,
                           replacement_index, DMP_TYPE_RSP, opened,
                           sizeof opened, &opened_size, replacement_now + 4U));
     CHECK(opened_size == DMP_SAMPLE1_READ_BYTES && opened[0] == DMP_SAMPLE1_READ_OPCODE &&
@@ -5110,18 +5140,19 @@ static int test_protected_sample1_epoch_endpoint(void)
           sample1_load_u32(opened + 9U) == 1U &&
           sample1_load_u32(opened + 13U) == UINT32_C(0x55667788));
     CHECK(store.locked == 0U);
-    close_session(&replacement);
-    close_session(&initial);
-    g_endpoint_test_admission = NULL;
     return 0;
 }
 
-static int test_endpoint_shared_admission_four_pending(void)
+static int test_protected_sample1_epoch_endpoint(void)
+{
+    return run_admission_fixture(exercise_protected_sample1_epoch_endpoint, 2U, 0U);
+}
+
+static int exercise_endpoint_shared_admission_four_pending(
+    void *admission_storage, session *peers,
+    port_ctx *peer_ports, uint32_t scratch_slots)
 {
     const noise_fixture_probe_fixture_t *fixture = find_fixture("nnpsk0");
-    session peers[5];
-    port_ctx peer_ports[5];
-    uint64_t admission_storage[2048];
     dmp_peer_handle handles[4];
     dmp_identity_context_config context;
     dmp_hs_completion held_completions[2];
@@ -5143,9 +5174,7 @@ static int test_endpoint_shared_admission_four_pending(void)
     dmp_hs_status hs_status;
     dmp_time_ms now = 19000U;
 
-    memset(peers, 0, sizeof peers);
-    memset(peer_ports, 0, sizeof peer_ports);
-    memset(admission_storage, 0, sizeof admission_storage);
+    (void)scratch_slots;
     memset(handles, 0, sizeof handles);
     memset(held_completions, 0, sizeof held_completions);
     memset(&refused_completion, 0, sizeof refused_completion);
@@ -5160,7 +5189,7 @@ static int test_endpoint_shared_admission_four_pending(void)
     g_endpoint_test_initiator_admission_only = 0;
     g_endpoint_test_admission = NULL;
     g_endpoint_test_admission_storage = admission_storage;
-    if (fixture == NULL || dmp_hs_admission_size() > sizeof admission_storage ||
+    if (fixture == NULL ||
         boot_node_slots(&right, 0, DMP_MULTI_PEER_CHUNK_BYTES,
                         DMP_MULTI_PEER_FRAGMENTS, now, 8U) != 0 ||
         dmp_endpoint_handshake_admission(&right.endpoint) !=
@@ -5505,51 +5534,25 @@ static int test_endpoint_shared_admission_four_pending(void)
         }
     }
 
-    for (i = 5U; i > 0U; i--) {
-        close_session(&peers[i - 1U]);
-    }
-    g_endpoint_test_unique_entropy = 0;
-    g_endpoint_test_sender_id = 0U;
-    g_endpoint_test_peer_count = 0U;
-    g_endpoint_test_scratch_slots = 0U;
-    g_endpoint_test_result_slots = 0U;
-    g_endpoint_test_handshake_pending = 0U;
-    g_endpoint_test_message_bytes = 0U;
-    g_endpoint_test_responder_admission_only = 0;
-    g_endpoint_test_initiator_admission_only = 0;
-    g_endpoint_test_admission = NULL;
-    g_endpoint_test_admission_storage = NULL;
-    memset(&right, 0, sizeof right);
     return 0;
 
 fail:
-    g_endpoint_test_unique_entropy = 0;
-    g_endpoint_test_sender_id = 0U;
-    for (i = 5U; i > 0U; i--) {
-        close_session(&peers[i - 1U]);
-    }
-    g_endpoint_test_peer_count = 0U;
-    g_endpoint_test_scratch_slots = 0U;
-    g_endpoint_test_result_slots = 0U;
-    g_endpoint_test_handshake_pending = 0U;
-    g_endpoint_test_message_bytes = 0U;
-    g_endpoint_test_responder_admission_only = 0;
-    g_endpoint_test_initiator_admission_only = 0;
-    g_endpoint_test_admission = NULL;
-    g_endpoint_test_admission_storage = NULL;
-    memset(&right, 0, sizeof right);
     return 1;
 }
 
-static int test_protected_multi_peer_routing_profile(uint32_t scratch_slots)
+static int test_endpoint_shared_admission_four_pending(void)
+{
+    return run_admission_fixture(exercise_endpoint_shared_admission_four_pending, 5U, 0U);
+}
+
+static int exercise_protected_multi_peer_routing_profile(
+    void *admission_storage, session *peers,
+    port_ctx *peer_ports, uint32_t scratch_slots)
 {
     const noise_fixture_probe_fixture_t *fixture = find_fixture("nnpsk0");
-    session peers[5];
-    port_ctx peer_ports[5];
     dmp_peer_handle handles[4];
     dmp_identity_context_config context;
     dmp_endpoint_grant grants[4];
-    uint64_t admission_storage[2048];
     dmp_identity_handle active_assoc;
     dmp_identity_handle active_assocs[4];
     dmp_identity_handle drain_assocs[4];
@@ -5590,8 +5593,6 @@ static int test_protected_multi_peer_routing_profile(uint32_t scratch_slots)
         0x91U, 0x42U, 0x27U, 0x18U, 0x55U, 0x36U, 0x73U, 0x04U,
         0xa5U, 0x66U, 0x83U, 0x14U, 0xc5U, 0x86U, 0xa3U, 0x34U};
 
-    memset(peers, 0, sizeof peers);
-    memset(peer_ports, 0, sizeof peer_ports);
     memset(handles, 0, sizeof handles);
     g_endpoint_test_peer_count = DMP_MULTI_PEER_COUNT;
     g_endpoint_test_scratch_slots = scratch_slots;
@@ -5601,18 +5602,11 @@ static int test_protected_multi_peer_routing_profile(uint32_t scratch_slots)
     g_endpoint_test_responder_admission_only = 1;
     g_endpoint_test_admission = NULL;
     g_endpoint_test_admission_storage = admission_storage;
-    memset(admission_storage, 0, sizeof admission_storage);
     if (fixture == NULL ||
-        dmp_hs_admission_size() > sizeof admission_storage ||
         boot_node_slots(&right, 0, DMP_MULTI_PEER_CHUNK_BYTES,
                         DMP_MULTI_PEER_FRAGMENTS, now, 8U) != 0) {
         (void)fprintf(stderr, "multi-peer endpoint setup failed\n");
-        g_endpoint_test_peer_count = 0U;
-        g_endpoint_test_handshake_pending = 0U;
-        g_endpoint_test_message_bytes = 0U;
-        g_endpoint_test_admission = NULL;
-        g_endpoint_test_admission_storage = NULL;
-        return 1;
+        goto fail;
     }
     CHECK(right.endpoint.profile.peers == DMP_MULTI_PEER_COUNT);
     CHECK(right.endpoint.profile.operations_per_service ==
@@ -5629,14 +5623,12 @@ static int test_protected_multi_peer_routing_profile(uint32_t scratch_slots)
         !drive_nn(&peers[0], &indices[0]) ||
         !activate(&peers[0], indices[0])) {
         (void)fprintf(stderr, "multi-peer setup failed for peer 0\n");
-        close_session(&peers[0]);
         goto fail;
     }
     handles[0].slot = 0U;
     handles[0].generation = 1U;
     if (dmp_endpoint_bind_peer(&right.endpoint, handles[0],
                                peers[0].responder, 0U) != DMP_OK) {
-        close_session(&peers[0]);
         goto fail;
     }
     CHECK(right.endpoint.peers[handles[0].slot].association_reservation_live != 0U);
@@ -6395,34 +6387,15 @@ static int test_protected_multi_peer_routing_profile(uint32_t scratch_slots)
         }
     }
 
-    for (i = 5U; i > 0U; i--) {
-        close_session(&peers[i - 1U]);
-    }
-    g_endpoint_test_peer_count = 0U;
-    g_endpoint_test_scratch_slots = 0U;
-    g_endpoint_test_result_slots = 0U;
-    g_endpoint_test_handshake_pending = 0U;
-    g_endpoint_test_message_bytes = 0U;
-    g_endpoint_test_responder_admission_only = 0;
-    g_endpoint_test_admission = NULL;
-    g_endpoint_test_admission_storage = NULL;
     return 0;
 
 fail:
-    g_endpoint_test_sender_id = 0U;
-    g_endpoint_test_unique_entropy = 0;
-    for (i = 5U; i > 0U; i--) {
-        close_session(&peers[i - 1U]);
-    }
-    g_endpoint_test_peer_count = 0U;
-    g_endpoint_test_scratch_slots = 0U;
-    g_endpoint_test_result_slots = 0U;
-    g_endpoint_test_handshake_pending = 0U;
-    g_endpoint_test_message_bytes = 0U;
-    g_endpoint_test_responder_admission_only = 0;
-    g_endpoint_test_admission = NULL;
-    g_endpoint_test_admission_storage = NULL;
     return 1;
+}
+
+static int test_protected_multi_peer_routing_profile(uint32_t scratch_slots)
+{
+    return run_admission_fixture(exercise_protected_multi_peer_routing_profile, 5U, scratch_slots);
 }
 
 static int test_protected_multi_peer_routing(void)

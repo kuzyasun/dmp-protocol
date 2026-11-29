@@ -115,6 +115,20 @@ target_compile_definitions(dmp_p01b_noise PRIVATE
     NOISE_REQUIRE_SODIUM_FAST_PATH)
 target_link_libraries(dmp_p01b_noise PUBLIC dmp_p01b_sodium)
 
+# Compile the consumer with only the library's public include path. The
+# executable separately links the libraries required by the SEC-1 archive.
+add_library(dmp_public_admission_consumer OBJECT
+    "${PROJECT_SOURCE_DIR}/tests/endpoint/test_public_admission_storage.c")
+target_link_libraries(dmp_public_admission_consumer PRIVATE dmp::dmp)
+set_target_properties(dmp_public_admission_consumer PROPERTIES
+    C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+dmp_strict_target(dmp_public_admission_consumer)
+add_executable(dmp_test_public_admission_storage $<TARGET_OBJECTS:dmp_public_admission_consumer>)
+dmp_link_rescan(dmp_test_public_admission_storage libdmp dmp_p01b_noise dmp_p01b_sodium)
+add_test(NAME endpoint.security.public_admission_storage COMMAND dmp_test_public_admission_storage)
+set_tests_properties(endpoint.security.public_admission_storage PROPERTIES
+    TIMEOUT 30 LABELS "endpoint;security;capacity")
+
 set(_fixture_header "${CMAKE_CURRENT_BINARY_DIR}/noise_fixture_probe.h")
 add_custom_command(OUTPUT "${_fixture_header}"
     COMMAND "${Python3_EXECUTABLE}"

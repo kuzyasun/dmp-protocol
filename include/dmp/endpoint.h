@@ -156,12 +156,17 @@ typedef struct {
      * the table directly for its configured peers. */
     const struct dmp_endpoint_grant *maximum_grants;
     size_t maximum_grant_count;
-    /* Required for secured multi-peer endpoints and optional for a single
-     * secured peer. When supplied, handshake_admission_capacity must cover
-     * at least dmp_hs_admission_size() bytes. The endpoint checks this before
-     * writing to the arena. On a secured multi-peer endpoint, every peer
-     * handshake must use the initialized shared owner and its limits. */
-    struct dmp_hs_admission *handshake_admission;
+    /* Caller-owned, writable storage from malloc or an equivalent allocator.
+     * Dedicate it to one endpoint and keep it alive while the endpoint or
+     * any borrowing handshake manager uses it. Required for SEC-1 multi-peer
+     * endpoints and optional for a single SEC-1 peer. Use
+     * dmp_endpoint_handshake_admission_size() for the minimum capacity in
+     * bytes and dmp_endpoint_handshake_admission_alignment() for the required
+     * alignment. Before writing to the arena, init rejects insufficient
+     * capacity or misalignment with DMP_UNSUPPORTED when required and
+     * DMP_INVALID_ARGUMENT when optional. On a secured multi-peer endpoint,
+     * all handshakes must use the shared owner. */
+    void *handshake_admission;
     size_t handshake_admission_capacity;
     uint32_t handshake_max_pending;
     uint32_t handshake_max_scratch;
@@ -359,6 +364,11 @@ typedef struct {
     uint8_t initialized;
     uint8_t ext_scratch[DMP_MAX_HEADER_BYTES];
 } dmp_endpoint;
+
+/* Byte size and alignment required for caller-owned SEC-1 handshake admission
+ * storage in this build. Both return zero in a NONE-only build. */
+size_t dmp_endpoint_handshake_admission_size(void);
+size_t dmp_endpoint_handshake_admission_alignment(void);
 
 /* In Stream R mode, profile.frame_tx_ms and profile.record_margin_ms must be
  * nonzero. The endpoint derives each decoder's fixed partial-candidate timeout

@@ -248,7 +248,7 @@ static dmp_provider *g_provider = NULL;
 /* Endpoint storage buffers */
 static dmp_endpoint_peer_state g_peer_states[QUAL_MAX_PEERS];
 static dmp_identity_slot g_identity_slots[QUAL_MAX_PEERS * 3U];
-static uint8_t *g_admission_storage = NULL;
+static void *g_admission_storage = NULL;
 
 static dmp_reliability_sender_slot g_senders[4];
 static uint8_t g_sender_payload[4 * QUAL_MAX_PAYLOAD_BYTES];
@@ -533,7 +533,7 @@ static size_t qualification_dynamic_object_bytes(void)
         bytes += dmp_provider_size();
     }
     if (g_admission_storage != NULL) {
-        bytes += dmp_hs_admission_size();
+        bytes += dmp_endpoint_handshake_admission_size();
     }
     for (size_t i = 0U; i < QUAL_MAX_PEERS; ++i) {
         if (g_state.peers[i].hs != NULL) {
@@ -1162,16 +1162,18 @@ static bool init_dmp_stack(const qual_profile *profile, qual_role role, uint32_t
     storage.maximum_grant_count = g_state.maximum_grant_count;
 
     /* Shared admission arena for multi-peer endpoints */
+    const size_t admission_size = dmp_endpoint_handshake_admission_size();
     if (g_admission_storage == NULL) {
-        size_t admission_size = dmp_hs_admission_size();
-        g_admission_storage = (uint8_t *)calloc(1U, admission_size);
+        const size_t alignment = dmp_endpoint_handshake_admission_alignment();
+        g_admission_storage = heap_caps_aligned_alloc(alignment, admission_size,
+                                                      MALLOC_CAP_DEFAULT);
         if (g_admission_storage == NULL) {
             ESP_LOGE(TAG, "admission storage allocation failed");
             return false;
         }
     }
-    storage.handshake_admission = (struct dmp_hs_admission *)g_admission_storage;
-    storage.handshake_admission_capacity = dmp_hs_admission_size();
+    storage.handshake_admission = g_admission_storage;
+    storage.handshake_admission_capacity = admission_size;
     storage.handshake_max_pending = admitted->peers * profile->handshake_budget.max_pending;
     storage.handshake_max_scratch = handshake_scratch_slots;
     storage.handshake_global_work = profile->handshake_budget.global_work;

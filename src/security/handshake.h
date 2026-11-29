@@ -250,9 +250,9 @@ typedef struct dmp_hs_bootstrap_context {
     uint8_t route_ttl;
 } dmp_hs_bootstrap_context;
 
-/* The returned size includes fixed metadata and bounded token storage. The
- * caller supplies that many bytes aligned to alignof(max_align_t). */
+/* The caller supplies the specified byte size and alignment. */
 size_t dmp_hs_admission_size(void);
+size_t dmp_hs_admission_alignment(void);
 dmp_hs_status dmp_hs_admission_init(dmp_hs_admission *admission,
                                     const dmp_hs_admission_limits *limits);
 /* Retain creates a distinct releasable token for endpoint-owned records.

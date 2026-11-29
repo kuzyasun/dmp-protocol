@@ -10,6 +10,8 @@ FORBIDDEN_PREFIXES = (
 )
 REQUIRED_LINK_SYMBOLS = {
     "dmp_endpoint_init",
+    "dmp_endpoint_handshake_admission_size",
+    "dmp_endpoint_handshake_admission_alignment",
     "dmp_none_boot_epoch_generate",
     "dmp_sample1_endpoint_init_with_peer_storage",
 }

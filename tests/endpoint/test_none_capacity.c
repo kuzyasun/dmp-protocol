@@ -576,7 +576,7 @@ static int test_unsupported_security(void)
     CHECK(memcmp(fixture_before, &f, sizeof fixture_before) == 0);
 
     make_profile(&input, 1U);
-    storage.handshake_admission = (struct dmp_hs_admission *)(void *)&opaque;
+    storage.handshake_admission = &opaque;
     CHECK(dmp_endpoint_init(&f.endpoint, &storage, 101U) == DMP_UNSUPPORTED);
     CHECK(memcmp(fixture_before, &f, sizeof fixture_before) == 0);
     CHECK(dmp_endpoint_bind(&f.endpoint, handshake, 0U) == DMP_UNSUPPORTED);
