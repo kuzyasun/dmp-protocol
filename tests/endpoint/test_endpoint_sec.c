@@ -333,6 +333,8 @@ static int g_validate_sample1_results;
 static unsigned g_sample1_result_validator_calls;
 #if !defined(DMP_P23_TARGET)
 static uint32_t g_endpoint_test_assembly_quota_override;
+static bool g_endpoint_test_enable_freshness;
+static bool g_endpoint_test_surplus_freshness;
 #endif
 static uint32_t g_sample1_validator_calls;
 static uint32_t g_sample1_forced_status;
@@ -1071,6 +1073,18 @@ static int boot_node_slots(node *self, int producer, uint32_t chunk,
                                    .modes = DMP_DATA_BEST_EFFORT, .validate = true};
   input.data[1] = (dmp_data_policy){.max_bytes = input.message_bytes, .processing_ms = 10U,
                                    .modes = DMP_DATA_ACKNOWLEDGED};
+  if (g_endpoint_test_enable_freshness) {
+    input.data[0] = (dmp_data_policy){0};
+    input.freshness_required_mask = 1U;
+    input.freshness_lease_ms = 12000U;
+    input.freshness_tokens_per_association = 1U;
+    input.freshness_tokens_per_principal = 1U;
+    input.freshness_grant_requests_per_pair = 1U;
+    input.freshness_token_record_ms = 18000U;
+    input.freshness_grant_result_ms = 1000U;
+    input.history_slots--;
+    input.result_slots--;
+  }
   if (g_p23_profile_id == P23_PROFILE_NONE && input.fragments >= 2U &&
       input.freshness_required_mask == 0U) {
     input.data[1].modes |= DMP_DATA_BEST_EFFORT;
@@ -1185,6 +1199,20 @@ static int boot_node_slots(node *self, int producer, uint32_t chunk,
 #else
   storage.freshness_slots = self->freshness;
   storage.freshness_capacity = sizeof self->freshness / sizeof self->freshness[0];
+  if (g_endpoint_test_enable_freshness) {
+    const size_t admitted_freshness = 2U;
+    dmp_endpoint rejected = {0};
+    self->freshness[admitted_freshness].state = DMP_ENDPOINT_FRESHNESS_ISSUED;
+    storage.freshness_capacity = admitted_freshness - 1U;
+    CHECK(dmp_endpoint_init(&rejected, &storage, now) == DMP_INVALID_ARGUMENT);
+    storage.freshness_capacity = admitted_freshness;
+    if (g_endpoint_test_surplus_freshness) {
+      storage.freshness_capacity++;
+    } else {
+      storage.history_capacity = admitted.history_slots;
+      storage.result_capacity = admitted.result_slots;
+    }
+  }
 #endif
   storage.assembly_payload = self->assembly_payload;
   storage.assembly_payload_capacity = sizeof self->assembly_payload;
@@ -7649,12 +7677,16 @@ static int test_retained_rejection_reassembly(void)
     return 0;
 }
 
-static int test_freshness_terminal_rejection(void)
+static int test_freshness_terminal_rejection(bool surplus, bool result_guard)
 {
     const noise_fixture_probe_fixture_t *fixture = find_fixture("nnpsk0");
     session env;
     port_ctx port;
     uint32_t index = 0U;
+    const dmp_identity_slot *identity;
+    dmp_message_key first_request;
+    dmp_endpoint_freshness_slot *freshness_guard = &left.freshness[2];
+    int boot_failed;
     uint8_t token[16];
     uint8_t extension[18];
     uint8_t invalid_opcode = 3U;
@@ -7678,22 +7710,33 @@ static int test_freshness_terminal_rejection(void)
     g_sample1_validator_calls = 0U;
     g_sample1_forced_status = 0U;
     g_validate_sample1_requests = 1;
-    if (boot_node(&left, 1, 16U, 16U, now) != 0 ||
-        boot_node(&right, 0, 16U, 16U, now) != 0) {
-        g_validate_sample1_requests = 0;
+    g_endpoint_test_enable_freshness = true;
+    g_endpoint_test_surplus_freshness = surplus;
+    boot_failed = boot_node(&left, 1, 16U, 16U, now) != 0 ||
+                  boot_node(&right, 0, 16U, 16U, now) != 0;
+    g_endpoint_test_enable_freshness = false;
+    g_endpoint_test_surplus_freshness = false;
+    g_validate_sample1_requests = 0;
+    if (boot_failed) {
         close_session(&env);
         return 1;
     }
-    g_validate_sample1_requests = 0;
     if (bind_pair(&env, index) != 0) {
         close_session(&env);
         return 1;
     }
 
-    left.endpoint.profile.freshness_required_mask = 1U;
-    left.endpoint.profile.freshness_tokens_per_association = 1U;
-    left.endpoint.profile.freshness_lease_ms = 12000U;
-    left.endpoint.profile.freshness_token_record_ms = 18000U;
+    identity = &left.ids[left.peer_states[0].context.slot];
+    first_request = (dmp_message_key){.origin = identity->peer, .seq = 120U};
+    if (surplus && result_guard) {
+        left.results[NODE_RESULTS - 1U] = (dmp_reliability_result_slot){
+            .live = 1U, .peer = left.peer_states[0].handle,
+            .request = first_request, .service_id = 1U};
+    } else if (surplus) {
+        left.history[NODE_HISTORY - 1U] = (dmp_reliability_history_slot){
+            .live = 1U, .peer = left.peer_states[0].handle,
+            .source = first_request, .service_id = 1U, .shape.type = DMP_TYPE_REQ};
+    }
     memset(token, 0x31, sizeof token);
     issue_test_freshness(&left, index, now, token);
     extension[0] = 25U;
@@ -7703,7 +7746,7 @@ static int test_freshness_terminal_rejection(void)
     memset(&spec, 0, sizeof spec);
     spec.fields.type = (uint8_t)DMP_TYPE_REQ;
     spec.fields.options = (uint8_t)(DMP_OPT_SEQ | DMP_OPT_ACK_REQ | DMP_OPT_EXT);
-    spec.fields.seq = 120U;
+    spec.fields.seq = first_request.seq;
     spec.extensions = span(extension, sizeof extension);
     spec.payload = span(&invalid_opcode, sizeof invalid_opcode);
     CHECK(dmp_hs_seal_logical(env.responder, index, &spec, sealed, sizeof sealed, &sealed_n) ==
@@ -7755,6 +7798,7 @@ static int test_freshness_terminal_rejection(void)
     CHECK(left.freshness[0].state == DMP_ENDPOINT_FRESHNESS_CONSUMED);
     CHECK(left.app.accepts == 0);
     CHECK(left.app.assembled == 0);
+    CHECK(freshness_guard->state == DMP_ENDPOINT_FRESHNESS_ISSUED);
     close_session(&env);
     return 0;
 }
@@ -10210,7 +10254,9 @@ int main(int argc, char **argv) {
     failed |= test_retained_rejection_reassembly();
   }
   if (strcmp(name, "freshness_terminal_rejection") == 0 || strcmp(name, "all") == 0) {
-    failed |= test_freshness_terminal_rejection();
+    failed |= test_freshness_terminal_rejection(false, false);
+    failed |= test_freshness_terminal_rejection(true, false);
+    failed |= test_freshness_terminal_rejection(true, true);
   }
   if (strcmp(name, "isolate") == 0 || strcmp(name, "all") == 0) {
     failed |= test_isolate();

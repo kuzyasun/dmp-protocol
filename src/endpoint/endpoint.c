@@ -1325,6 +1325,7 @@ dmp_status dmp_endpoint_init(dmp_endpoint *endpoint, const dmp_endpoint_storage 
     size_t stream_bound = 0U;
     size_t stream_rx_need = 0U;
     size_t data_stride = 0U;
+    uint64_t required_identities;
     bool needs_fragment_frame = false;
     uint64_t required_freshness = 0U;
     dmp_status status;
@@ -1357,11 +1358,16 @@ dmp_status dmp_endpoint_init(dmp_endpoint *endpoint, const dmp_endpoint_storage 
             }
         }
     }
+    /* Each peer can retain an active and a draining identity. */
+    required_identities = (uint64_t)profile->peers * 2U;
     if (profile->peers == 0U ||
         storage->peer_states == NULL ||
         storage->peer_state_capacity < profile->peers ||
-        !peer_product_fits_size(profile->peers, 2U) ||
-        storage->identity_capacity < (size_t)profile->peers * 2U ||
+        !peer_product_fits_size(profile->peers, sizeof *storage->peer_states) ||
+        required_identities - 1U > UINT32_MAX ||
+        required_identities > SIZE_MAX / sizeof *storage->identity_slots ||
+        storage->identity_slots == NULL ||
+        storage->identity_capacity < required_identities ||
         ((profile->security_mode == DMP_PROFILE_SECURITY_SEC1) !=
          (storage->context.security == 1U))) {
         return DMP_INVALID_ARGUMENT;
@@ -1420,18 +1426,17 @@ dmp_status dmp_endpoint_init(dmp_endpoint *endpoint, const dmp_endpoint_storage 
         return DMP_INVALID_ARGUMENT;
     }
     if (profile->freshness_required_mask != 0U) {
-        required_freshness = (uint64_t)profile->freshness_tokens_per_association * 2U *
-                             profile->peers;
         if (storage->context.security != 1U) {
             return DMP_UNSUPPORTED;
         }
-        if (required_freshness > (uint64_t)SIZE_MAX / sizeof(dmp_endpoint_freshness_slot) ||
+        required_freshness = required_identities * profile->freshness_tokens_per_association;
+        if (required_freshness - 1U > UINT32_MAX ||
+            required_freshness > SIZE_MAX / sizeof *storage->freshness_slots ||
             storage->freshness_capacity < required_freshness || storage->freshness_slots == NULL) {
             return DMP_INVALID_ARGUMENT;
         }
     }
-    if (require_span(1U, storage->identity_slots, storage->identity_capacity) != DMP_OK ||
-        !peer_product_fits_size(profile->peers, data_stride) ||
+    if (!peer_product_fits_size(profile->peers, data_stride) ||
         require_span((size_t)profile->peers * data_stride, storage->fragment_message,
                      storage->fragment_message_capacity) != DMP_OK ||
         (needs_fragment_frame && require_span(max_core_mtu(profile), storage->fragment_frame,
@@ -1448,6 +1453,7 @@ dmp_status dmp_endpoint_init(dmp_endpoint *endpoint, const dmp_endpoint_storage 
     memset(endpoint, 0, sizeof *endpoint);
     endpoint->profile = admitted_profile;
     endpoint->mem = *storage;
+    endpoint->mem.freshness_capacity = (size_t)required_freshness;
     endpoint->mem.profile_authority = NULL;
     endpoint->data_best_effort_stride = data_stride;
     endpoint->mem.profile = &endpoint->profile;
@@ -1475,7 +1481,7 @@ dmp_status dmp_endpoint_init(dmp_endpoint *endpoint, const dmp_endpoint_storage 
                (size_t)required_freshness * sizeof(dmp_endpoint_freshness_slot));
     }
     status = dmp_identity_table_init(&endpoint->identity, storage->identity_slots,
-                                     storage->identity_capacity);
+                                     (size_t)required_identities);
     if (status != DMP_OK) {
         return status;
     }
@@ -1584,6 +1590,12 @@ dmp_status dmp_endpoint_init(dmp_endpoint *endpoint, const dmp_endpoint_storage 
         }
     }
 #endif
+    if (!secured(endpoint) && endpoint->profile.peers == 1U) {
+        /* The initial NONE peer owns its retain just like a peer added later.
+         * Transfer reliability's single-peer retain without changing its count. */
+        endpoint->reliability.context_retained = 0U;
+        PEER(endpoint, context_owned) = 1U;
+    }
     endpoint->initialized = 1U;
     return DMP_OK;
 }
@@ -1719,6 +1731,17 @@ dmp_status dmp_endpoint_add_peer(dmp_endpoint *endpoint,
     return DMP_OK;
 }
 
+static bool identity_slot_available(const dmp_identity_table *table)
+{
+    for (size_t i = 0U; i < table->capacity; i++) {
+        const dmp_identity_slot *slot = &table->slots[i];
+        if (slot->state == DMP_IDENTITY_SLOT_UNUSED && slot->generation != UINT64_MAX) {
+            return true;
+        }
+    }
+    return false;
+}
+
 dmp_status dmp_endpoint_replace_none_peer_context(
     dmp_endpoint *endpoint, dmp_peer_handle peer,
     const dmp_identity_context_config *context, dmp_time_ms now,
@@ -1765,6 +1788,14 @@ dmp_status dmp_endpoint_replace_none_peer_context(
             return DMP_DUPLICATE;
         }
         if (PEER(endpoint, revoked) == 0U) {
+            /* An earlier generation can still hold its identity after the peer
+             * slot is reused. Keep this route active unless a spare is free or
+             * revocation can release this peer's sole retain and reuse its slot. */
+            if (!identity_slot_available(&endpoint->identity) &&
+                (PEER(endpoint, context_owned) == 0U || identity->retained != 1U ||
+                 identity->generation == UINT64_MAX)) {
+                return DMP_BUSY;
+            }
             status = dmp_endpoint_revoke_peer(endpoint, peer, now);
             if (status != DMP_OK) {
                 return status;
@@ -1879,20 +1910,11 @@ static int can_request_freshness(const dmp_endpoint *endpoint, uint32_t principa
     return 0;
 }
 
-static size_t freshness_slot_count(const dmp_endpoint *endpoint)
-{
-    uint64_t admitted = (uint64_t)endpoint->profile.freshness_tokens_per_association * 2U *
-                        endpoint->profile.peers;
-    return admitted < endpoint->mem.freshness_capacity ? (size_t)admitted
-                                                       : endpoint->mem.freshness_capacity;
-}
-
 static void freshness_clear_attempt(dmp_endpoint *endpoint, dmp_peer_handle peer,
                                     uint32_t attempt)
 {
     size_t i;
-    size_t count = freshness_slot_count(endpoint);
-    for (i = 0U; i < count; i++) {
+    for (i = 0U; i < endpoint->mem.freshness_capacity; i++) {
         dmp_endpoint_freshness_slot *slot = &endpoint->mem.freshness_slots[i];
         if (slot->state != DMP_ENDPOINT_FRESHNESS_EMPTY && dmp_peer_handle_equal(slot->peer, peer) &&
             slot->attempt == attempt) {
@@ -1904,8 +1926,7 @@ static void freshness_clear_attempt(dmp_endpoint *endpoint, dmp_peer_handle peer
 static void freshness_consume_key(dmp_endpoint *endpoint, dmp_message_key key, uint32_t service)
 {
     size_t i;
-    size_t count = freshness_slot_count(endpoint);
-    for (i = 0U; i < count; i++) {
+    for (i = 0U; i < endpoint->mem.freshness_capacity; i++) {
         dmp_endpoint_freshness_slot *slot = &endpoint->mem.freshness_slots[i];
         if (slot->state == DMP_ENDPOINT_FRESHNESS_BOUND && dmp_peer_handle_equal(slot->peer, PEER(endpoint, handle)) &&
             slot->principal == key.origin.origin_id &&
@@ -1931,8 +1952,7 @@ static void freshness_consume_frame(dmp_endpoint *endpoint, const dmp_frame_view
 static void freshness_maintenance(dmp_endpoint *endpoint, dmp_time_ms now)
 {
     size_t i;
-    size_t count = freshness_slot_count(endpoint);
-    for (i = 0U; i < count; i++) {
+    for (i = 0U; i < endpoint->mem.freshness_capacity; i++) {
         dmp_endpoint_freshness_slot *slot = &endpoint->mem.freshness_slots[i];
         if (slot->state == DMP_ENDPOINT_FRESHNESS_EMPTY ||
             slot->state == DMP_ENDPOINT_FRESHNESS_RESERVED) {
@@ -1943,10 +1963,9 @@ static void freshness_maintenance(dmp_endpoint *endpoint, dmp_time_ms now)
             slot->state = DMP_ENDPOINT_FRESHNESS_CONSUMED;
         }
         if (slot->grant_request_live != 0U &&
-            (slot->result_slot >= endpoint->mem.result_capacity ||
-             endpoint->mem.results == NULL ||
-             endpoint->mem.results[slot->result_slot].live == 0U ||
-             endpoint->mem.results[slot->result_slot].generation != slot->result_generation)) {
+            (slot->result_slot >= endpoint->reliability.storage.result_capacity ||
+             endpoint->reliability.storage.results[slot->result_slot].live == 0U ||
+             endpoint->reliability.storage.results[slot->result_slot].generation != slot->result_generation)) {
             slot->grant_request_live = 0U;
         }
         if (slot->grant_request_live == 0U && dmp_deadline_reached(now, slot->record_until)) {
@@ -1959,16 +1978,16 @@ static int freshness_identity_retained(const dmp_endpoint *endpoint, dmp_message
                                        uint32_t service, uint8_t type)
 {
     size_t i;
-    for (i = 0U; i < endpoint->mem.history_capacity; i++) {
-        const dmp_reliability_history_slot *history = &endpoint->mem.history[i];
+    for (i = 0U; i < endpoint->reliability.storage.history_capacity; i++) {
+        const dmp_reliability_history_slot *history = &endpoint->reliability.storage.history[i];
         if (history->live != 0U && dmp_peer_handle_equal(history->peer, PEER(endpoint, handle)) &&
             dmp_message_key_equal(history->source, key) &&
             history->service_id == service && history->shape.type == type) {
             return 1;
         }
     }
-    for (i = 0U; i < endpoint->mem.result_capacity; i++) {
-        const dmp_reliability_result_slot *result = &endpoint->mem.results[i];
+    for (i = 0U; i < endpoint->reliability.storage.result_capacity; i++) {
+        const dmp_reliability_result_slot *result = &endpoint->reliability.storage.results[i];
         if (result->live != 0U && dmp_peer_handle_equal(result->peer, PEER(endpoint, handle)) &&
             dmp_message_key_equal(result->request, key) &&
             result->service_id == service) {
@@ -1987,11 +2006,8 @@ static void cancel_epoch_senders(dmp_endpoint *endpoint, dmp_time_ms now, int on
 {
     size_t index;
 
-    if (endpoint->mem.senders == NULL) {
-        return;
-    }
-    for (index = 0U; index < endpoint->mem.sender_capacity; index++) {
-        dmp_reliability_sender_slot *sender = &endpoint->mem.senders[index];
+    for (index = 0U; index < endpoint->reliability.storage.sender_capacity; index++) {
+        dmp_reliability_sender_slot *sender = &endpoint->reliability.storage.senders[index];
         dmp_reliability_handle handle;
 
         if (sender->live == 0U ||
@@ -2077,7 +2093,7 @@ static void expire_drain(dmp_endpoint *endpoint, dmp_time_ms now)
 static void clear_peer_freshness(dmp_endpoint *endpoint, dmp_peer_handle peer)
 {
     size_t i;
-    for (i = 0U; i < freshness_slot_count(endpoint); i++) {
+    for (i = 0U; i < endpoint->mem.freshness_capacity; i++) {
         if (endpoint->mem.freshness_slots[i].state != DMP_ENDPOINT_FRESHNESS_EMPTY &&
             dmp_peer_handle_equal(endpoint->mem.freshness_slots[i].peer, peer)) {
             memset(&endpoint->mem.freshness_slots[i], 0,
@@ -2416,22 +2432,20 @@ dmp_status dmp_endpoint_revoke_peer(dmp_endpoint *endpoint, dmp_peer_handle peer
         cancel_receipts_after(endpoint, PEER(endpoint, drain_context), now);
     }
     stop_unack_data(endpoint, &endpoint->peers[endpoint->active_peer_slot], now);
-    if (endpoint->mem.senders != NULL) {
-        for (index = 0U; index < endpoint->mem.sender_capacity; index++) {
-            dmp_reliability_sender_slot *sender = &endpoint->mem.senders[index];
-            dmp_reliability_handle handle;
+    for (index = 0U; index < endpoint->reliability.storage.sender_capacity; index++) {
+        dmp_reliability_sender_slot *sender = &endpoint->reliability.storage.senders[index];
+        dmp_reliability_handle handle;
 
-            if (sender->live == 0U ||
-                !dmp_peer_handle_equal(sender->peer, peer) ||
-                (sender->kind != DMP_REL_SENDER_REQUEST && sender->kind != DMP_REL_SENDER_DATA) ||
-                sender->phase == DMP_REL_PHASE_TERMINAL) {
-                continue;
-            }
-            handle.slot = (uint32_t)index;
-            handle.generation = sender->generation;
-            handle.peer = sender->peer;
-            (void)dmp_reliability_cancel(&endpoint->reliability, handle, now);
+        if (sender->live == 0U ||
+            !dmp_peer_handle_equal(sender->peer, peer) ||
+            (sender->kind != DMP_REL_SENDER_REQUEST && sender->kind != DMP_REL_SENDER_DATA) ||
+            sender->phase == DMP_REL_PHASE_TERMINAL) {
+            continue;
         }
+        handle.slot = (uint32_t)index;
+        handle.generation = sender->generation;
+        handle.peer = sender->peer;
+        (void)dmp_reliability_cancel(&endpoint->reliability, handle, now);
     }
     if (PEER(endpoint, association) != NULL) {
         for (attempt = 0U; attempt < DMP_HS_ATTEMPT_MAX; attempt++) {
@@ -2986,8 +3000,8 @@ static dmp_status endpoint_complete_for_lifetime(dmp_endpoint *endpoint,
     if (PEER(endpoint, revoked) != 0U) {
         return DMP_AUTHENTICATION_FAILURE;
     }
-    if (request.slot < endpoint->mem.history_capacity && endpoint->mem.history != NULL) {
-        dmp_reliability_history_slot *history = &endpoint->mem.history[request.slot];
+    if (request.slot < endpoint->reliability.storage.history_capacity) {
+        dmp_reliability_history_slot *history = &endpoint->reliability.storage.history[request.slot];
         if (history->live != 0U && history->generation == request.generation &&
             dmp_peer_handle_equal(history->peer, request.peer)) {
             dmp_identity_slot *active = NULL;
@@ -3058,10 +3072,10 @@ dmp_status dmp_endpoint_abandon_request(dmp_endpoint *endpoint,
     if (status != DMP_OK) {
         return DMP_STALE_HANDLE;
     }
-    if (request.slot >= endpoint->mem.history_capacity || endpoint->mem.history == NULL) {
+    if (request.slot >= endpoint->reliability.storage.history_capacity) {
         return DMP_STALE_HANDLE;
     }
-    history = &endpoint->mem.history[request.slot];
+    history = &endpoint->reliability.storage.history[request.slot];
     if (history->live == 0U || history->generation != request.generation ||
         !dmp_peer_handle_equal(history->peer, request.peer) || history->decision != 0U) {
         return DMP_STALE_HANDLE;
@@ -3592,7 +3606,7 @@ static dmp_status check_freshness(dmp_endpoint *endpoint, const dmp_frame_view *
     if (identity->generation != context.generation || identity->security != 1U) {
         return DMP_AUTHENTICATION_FAILURE;
     }
-    for (i = 0U; i < freshness_slot_count(endpoint); i++) {
+    for (i = 0U; i < endpoint->mem.freshness_capacity; i++) {
         dmp_endpoint_freshness_slot *slot = &endpoint->mem.freshness_slots[i];
         if (slot->state == DMP_ENDPOINT_FRESHNESS_BOUND && dmp_peer_handle_equal(slot->peer, PEER(endpoint, handle)) &&
             slot->principal == source.origin.origin_id && slot->peer_epoch == source.origin.epoch &&
@@ -3746,7 +3760,7 @@ static int freshness_duplicate_grant(dmp_endpoint *endpoint, dmp_message_key key
                                      uint32_t attempt, uint32_t requested_lifetime)
 {
     size_t i;
-    for (i = 0U; i < freshness_slot_count(endpoint); i++) {
+    for (i = 0U; i < endpoint->mem.freshness_capacity; i++) {
         const dmp_endpoint_freshness_slot *slot = &endpoint->mem.freshness_slots[i];
         if (slot->state != DMP_ENDPOINT_FRESHNESS_EMPTY &&
             dmp_peer_handle_equal(slot->peer, PEER(endpoint, handle)) && slot->principal == key.origin.origin_id &&
@@ -3764,7 +3778,7 @@ static uint32_t freshness_live_count(const dmp_endpoint *endpoint, dmp_peer_hand
 {
     size_t i;
     uint32_t count = 0U;
-    for (i = 0U; i < freshness_slot_count(endpoint); i++) {
+    for (i = 0U; i < endpoint->mem.freshness_capacity; i++) {
         const dmp_endpoint_freshness_slot *slot = &endpoint->mem.freshness_slots[i];
         if (slot->state == DMP_ENDPOINT_FRESHNESS_EMPTY || !dmp_peer_handle_equal(slot->peer, peer) ||
             slot->principal != principal ||
@@ -3867,7 +3881,7 @@ static dmp_status prepare_freshness_grant(dmp_endpoint *endpoint, const dmp_fram
         *protocol_status = 4U;
         return DMP_QUOTA_EXHAUSTED;
     }
-    for (i = 0U; i < freshness_slot_count(endpoint); i++) {
+    for (i = 0U; i < endpoint->mem.freshness_capacity; i++) {
         if (endpoint->mem.freshness_slots[i].state == DMP_ENDPOINT_FRESHNESS_EMPTY) {
             record = &endpoint->mem.freshness_slots[i];
             break;
@@ -3907,7 +3921,7 @@ static dmp_status prepare_freshness_grant(dmp_endpoint *endpoint, const dmp_fram
         *protocol_status = 4U;
         return DMP_AUTHENTICATION_FAILURE;
     }
-    for (i = 0U; i < freshness_slot_count(endpoint); i++) {
+    for (i = 0U; i < endpoint->mem.freshness_capacity; i++) {
         const dmp_endpoint_freshness_slot *other = &endpoint->mem.freshness_slots[i];
         if (other != record && other->state != DMP_ENDPOINT_FRESHNESS_EMPTY &&
             token_equal(other->token, record->token)) {
@@ -3932,14 +3946,14 @@ static dmp_status finish_freshness_grant(dmp_endpoint *endpoint, dmp_time_ms now
     if (PEER(endpoint, pending_grant_live) == 0U) {
         return DMP_OK;
     }
-    if (PEER(endpoint, pending_grant_slot) >= freshness_slot_count(endpoint) ||
-        PEER(endpoint, pending_grant_request).slot >= endpoint->mem.history_capacity) {
+    if (PEER(endpoint, pending_grant_slot) >= endpoint->mem.freshness_capacity ||
+        PEER(endpoint, pending_grant_request).slot >= endpoint->reliability.storage.history_capacity) {
         PEER(endpoint, pending_grant_live) = 0U;
         PEER(endpoint, prepared_grant_live) = 0U;
         return DMP_STALE_HANDLE;
     }
     record = &endpoint->mem.freshness_slots[PEER(endpoint, pending_grant_slot)];
-    history = &endpoint->mem.history[PEER(endpoint, pending_grant_request).slot];
+    history = &endpoint->reliability.storage.history[PEER(endpoint, pending_grant_request).slot];
     if (record->state != DMP_ENDPOINT_FRESHNESS_RESERVED || history->live == 0U ||
         history->generation != PEER(endpoint, pending_grant_request).generation) {
         memset(record, 0, sizeof *record);
@@ -3971,7 +3985,7 @@ static dmp_status finish_freshness_grant(dmp_endpoint *endpoint, dmp_time_ms now
 static void discard_prepared_freshness_grant(dmp_endpoint *endpoint)
 {
     if (PEER(endpoint, prepared_grant_live) != 0U && PEER(endpoint, pending_grant_live) == 0U &&
-        PEER(endpoint, pending_grant_slot) < freshness_slot_count(endpoint)) {
+        PEER(endpoint, pending_grant_slot) < endpoint->mem.freshness_capacity) {
         dmp_endpoint_freshness_slot *record =
             &endpoint->mem.freshness_slots[PEER(endpoint, pending_grant_slot)];
         if (record->state == DMP_ENDPOINT_FRESHNESS_RESERVED) {
@@ -4351,7 +4365,8 @@ static dmp_status receive_data(dmp_endpoint *endpoint, dmp_reliability_input *in
             now = after;
         }
     }
-    if (fragmented && dmp_deadline_reached(now, endpoint->mem.assemblies[handle.slot].deadline)) {
+    if (fragmented && dmp_deadline_reached(
+                          now, endpoint->reassembly.storage.assemblies[handle.slot].deadline)) {
         status = DMP_DEADLINE_EXPIRED;
         goto reject;
     }

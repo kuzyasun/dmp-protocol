@@ -224,6 +224,9 @@ elseif(DMP_BUILD_TESTS)
         set_tests_properties(endpoint.none.capacity_${capacity} PROPERTIES
             TIMEOUT 30 LABELS "endpoint;none;capacity")
     endforeach()
+    add_test(NAME endpoint.none.slot_storage COMMAND dmp_test_none_capacity slot_storage)
+    set_tests_properties(endpoint.none.slot_storage PROPERTIES
+        TIMEOUT 30 LABELS "endpoint;none;capacity")
     add_test(NAME endpoint.none.unknown_traffic
         COMMAND dmp_test_none_capacity unknown)
     set_tests_properties(endpoint.none.unknown_traffic PROPERTIES

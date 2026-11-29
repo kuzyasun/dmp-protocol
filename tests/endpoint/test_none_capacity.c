@@ -29,21 +29,21 @@ enum {
 
 typedef struct {
     dmp_endpoint endpoint;
-    dmp_endpoint_peer_state peers[MAX_PEERS];
+    dmp_endpoint_peer_state peers[MAX_PEERS + 1U];
     dmp_endpoint_grant grants[2U * (MAX_PEERS + 1U)];
-    dmp_identity_slot identities[MAX_PEERS * 2];
-    dmp_reliability_sender_slot senders[SENDER_SLOTS];
+    dmp_identity_slot identities[MAX_PEERS * 2U + 1U];
+    dmp_reliability_sender_slot senders[SENDER_SLOTS + 1U];
     uint8_t sender_payload[SENDER_SLOTS * MESSAGE_BYTES];
-    dmp_reliability_result_slot results[RESULT_SLOTS];
+    dmp_reliability_result_slot results[RESULT_SLOTS + 1U];
     uint8_t result_payload[RESULT_SLOTS * MESSAGE_BYTES];
-    dmp_reliability_history_slot history[HISTORY_SLOTS];
-    dmp_reliability_correlation_slot correlations[CORRELATION_SLOTS];
+    dmp_reliability_history_slot history[HISTORY_SLOTS + 1U];
+    dmp_reliability_correlation_slot correlations[CORRELATION_SLOTS + 1U];
     uint8_t history_metadata[HISTORY_SLOTS * DMP_MAX_HEADER_BYTES];
     uint8_t correlation_metadata[CORRELATION_SLOTS * DMP_MAX_HEADER_BYTES];
-    dmp_reliability_adapter_slot adapters[ADAPTER_SLOTS];
+    dmp_reliability_adapter_slot adapters[ADAPTER_SLOTS + 1U];
     uint8_t frames[ADAPTER_SLOTS * ENCODED_MTU];
-    dmp_reassembly_slot assemblies[MAX_PEERS];
-    dmp_reassembly_tombstone tombstones[MAX_PEERS];
+    dmp_reassembly_slot assemblies[MAX_PEERS + 1U];
+    dmp_reassembly_tombstone tombstones[MAX_PEERS + 1U];
     uint8_t assembly_payload[MAX_PEERS * MESSAGE_BYTES];
     uint8_t assembly_metadata[MAX_PEERS * DMP_MAX_HEADER_BYTES];
     uint8_t fragment_message[MAX_PEERS * MESSAGE_BYTES];
@@ -147,7 +147,7 @@ static dmp_identity_context_config context_for(uint32_t peer_origin)
     return context;
 }
 
-static int boot(fixture *f, uint32_t peers)
+static int prepare_storage(fixture *f, uint32_t peers, dmp_endpoint_storage *out)
 {
     dmp_config input;
     dmp_endpoint_storage storage;
@@ -211,13 +211,95 @@ static int boot(fixture *f, uint32_t peers)
     storage.fragment_message_capacity = sizeof f->fragment_message;
     storage.fragment_frame = f->fragment_frame;
     storage.fragment_frame_capacity = sizeof f->fragment_frame;
+    *out = storage;
+    return 0;
+}
 
-
-
-
-
-
+static int boot(fixture *f, uint32_t peers)
+{
+    dmp_endpoint_storage storage;
+    CHECK(prepare_storage(f, peers, &storage) == 0);
     CHECK(dmp_endpoint_init(&f->endpoint, &storage, 100U) == DMP_OK);
+    return 0;
+}
+
+static void count_unsent(void *user, const dmp_endpoint_notice *notice)
+{
+    unsigned *unsent = user;
+    if (notice->event == DMP_ENDPOINT_LOCAL_UNSENT) {
+        (*unsent)++;
+    }
+}
+
+static int test_slot_storage(bool surplus)
+{
+    fixture f;
+    dmp_endpoint_storage storage;
+    dmp_endpoint_storage short_storage;
+    dmp_reliability_history_slot *unused_history = &f.history[HISTORY_SLOTS];
+    dmp_reliability_handle request;
+    dmp_bytes empty = {NULL, 0U};
+    unsigned unsent = 0U;
+    const uint32_t peers = 5U;
+    uint8_t peer_guard[sizeof f.peers[0]];
+    uint8_t identity_guard[sizeof f.identities[0]];
+
+    CHECK(prepare_storage(&f, peers, &storage) == 0);
+    storage.notice = count_unsent;
+    storage.notice_user = &unsent;
+    memset(peer_guard, 0xa5, sizeof peer_guard);
+    memset(identity_guard, 0xa5, sizeof identity_guard);
+    memcpy(&f.peers[peers], peer_guard, sizeof peer_guard);
+    memcpy(&f.identities[2U * peers], identity_guard, sizeof identity_guard);
+    if (surplus) {
+        storage.peer_state_capacity++;
+        storage.identity_capacity++;
+        storage.sender_capacity++;
+        storage.result_capacity++;
+        storage.history_capacity++;
+        storage.correlation_capacity++;
+        storage.adapter_capacity++;
+        storage.assembly_capacity++;
+        storage.tombstone_capacity++;
+    } else {
+#define CHECK_SHORT(field)                                                       \
+        do {                                                                     \
+            short_storage = storage;                                             \
+            short_storage.field--;                                               \
+            memset(&f.endpoint, 0, sizeof f.endpoint);                            \
+            CHECK(dmp_endpoint_init(&f.endpoint, &short_storage, 100U) ==         \
+                  DMP_INVALID_ARGUMENT);                                        \
+        } while (0)
+        CHECK_SHORT(peer_state_capacity);
+        CHECK_SHORT(identity_capacity);
+        CHECK_SHORT(sender_capacity);
+        CHECK_SHORT(result_capacity);
+        CHECK_SHORT(history_capacity);
+        CHECK_SHORT(correlation_capacity);
+        CHECK_SHORT(adapter_capacity);
+        CHECK_SHORT(assembly_capacity);
+        CHECK_SHORT(tombstone_capacity);
+#undef CHECK_SHORT
+    }
+    memset(&f.endpoint, 0, sizeof f.endpoint);
+    CHECK(dmp_endpoint_init(&f.endpoint, &storage, 100U) == DMP_OK);
+    request = (dmp_reliability_handle){.slot = HISTORY_SLOTS, .generation = 1U,
+                                       .peer = f.peers[0].handle};
+    /* The integrator can keep its own data in backing beyond the quota. */
+    unused_history->live = 1U;
+    unused_history->generation = request.generation;
+    unused_history->peer = request.peer;
+    unused_history->source.origin = storage.context.peer;
+    unused_history->service_id = 1U;
+    CHECK(dmp_endpoint_abandon_request(&f.endpoint, request, 101U) == DMP_STALE_HANDLE);
+    CHECK(dmp_endpoint_complete(&f.endpoint, request, false, 0U, empty, 101U) == DMP_STALE_HANDLE);
+    CHECK(dmp_endpoint_submit_req_to(&f.endpoint, request.peer, 1U, empty, 101U, &request) == DMP_OK);
+    CHECK(dmp_endpoint_revoke_peer(&f.endpoint, f.peers[0].handle, 102U) == DMP_OK);
+    CHECK(unsent == 1U);
+    CHECK(f.senders[request.slot].live == 0U);
+    CHECK(unused_history->live == 1U);
+    CHECK(memcmp(&f.peers[peers], peer_guard, sizeof peer_guard) == 0);
+    CHECK(memcmp(&f.identities[2U * peers], identity_guard, sizeof identity_guard) == 0);
     return 0;
 }
 
@@ -329,6 +411,123 @@ static int test_unknown_traffic(void)
     return 0;
 }
 
+static dmp_status complete_submit(void *user, const dmp_tx_submission *submission)
+{
+    const dmp_time_ms *now = user;
+    submission->complete(submission->owner, submission->token, DMP_TX_TRANSMITTED, *now);
+    return DMP_OK;
+}
+
+static void count_requests(void *user, const dmp_endpoint_notice *notice)
+{
+    unsigned *received = user;
+    if (notice->event == DMP_ENDPOINT_REQUEST) {
+        (*received)++;
+    }
+}
+
+typedef struct {
+    dmp_time_ms now;
+    uint8_t frame[ENCODED_MTU];
+    size_t size;
+} request_packet;
+
+static dmp_status capture_submit(void *user, const dmp_tx_submission *submission)
+{
+    request_packet *packet = user;
+    if (submission->frame.size > sizeof packet->frame) {
+        return DMP_LIMIT_EXHAUSTED;
+    }
+    memcpy(packet->frame, submission->frame.data, submission->frame.size);
+    packet->size = submission->frame.size;
+    return complete_submit(&packet->now, submission);
+}
+
+static int receive_peer_request(dmp_endpoint *receiver, dmp_peer_handle peer,
+                                dmp_identity_context_config receiver_context, dmp_time_ms now)
+{
+    fixture sender;
+    dmp_endpoint_storage storage;
+    dmp_reliability_handle request;
+    request_packet packet = {.now = now};
+    CHECK(prepare_storage(&sender, 1U, &storage) == 0);
+    storage.context.local = receiver_context.peer;
+    storage.context.peer = receiver_context.local;
+    sender.transport.context = &packet;
+    sender.transport.submit = capture_submit;
+    CHECK(dmp_endpoint_init(&sender.endpoint, &storage, now) == DMP_OK);
+    CHECK(dmp_endpoint_submit_req_to(&sender.endpoint, sender.peers[0].handle, 1U,
+                                      (dmp_bytes){NULL, 0U}, now, &request) == DMP_OK);
+    CHECK(dmp_endpoint_poll(&sender.endpoint, now) == DMP_OK);
+    CHECK(packet.size != 0U);
+    CHECK(dmp_endpoint_rx_packet_from(receiver, peer, (dmp_bytes){packet.frame, packet.size},
+                                      now) == DMP_OK);
+    return 0;
+}
+
+static int test_replace_under_identity_pressure(bool surplus)
+{
+    fixture f;
+    dmp_endpoint_storage storage;
+    dmp_identity_context_config next;
+    dmp_identity_handle association;
+    dmp_identity_handle before;
+    dmp_peer_handle initial;
+    dmp_peer_handle current;
+    dmp_peer_handle replacement = {0U, 0U};
+    dmp_reliability_handle outgoing;
+    dmp_time_ms now = 100U;
+    unsigned received = 0U;
+    uint8_t guard[sizeof f.identities[0]];
+
+    CHECK(prepare_storage(&f, 1U, &storage) == 0);
+    storage.notice = count_requests;
+    storage.notice_user = &received;
+    f.transport.context = &now;
+    f.transport.submit = complete_submit;
+    if (surplus) {
+        storage.identity_capacity++;
+    }
+    memset(guard, 0xa5, sizeof guard);
+    memcpy(&f.identities[2], guard, sizeof guard);
+    CHECK(dmp_endpoint_init(&f.endpoint, &storage, now) == DMP_OK);
+    initial = f.peers[0].handle;
+
+    /* Each accepted request holds the identity of its peer generation. */
+    CHECK(receive_peer_request(&f.endpoint, initial, storage.context, ++now) == 0);
+    CHECK(received == 1U);
+    next = storage.context;
+    next.peer.epoch++;
+    CHECK(dmp_endpoint_replace_none_peer_context(&f.endpoint, initial, &next, ++now,
+                                                  &current) == DMP_OK);
+    CHECK(receive_peer_request(&f.endpoint, current, next, ++now) == 0);
+    CHECK(received == 2U);
+    CHECK(dmp_endpoint_peer_association(&f.endpoint, current, &before) == DMP_OK);
+
+    next.peer.epoch++;
+    CHECK(dmp_endpoint_replace_none_peer_context(&f.endpoint, current, &next, ++now,
+                                                  &replacement) == DMP_BUSY);
+    CHECK(replacement.generation == 0U);
+    CHECK(dmp_endpoint_peer_association(&f.endpoint, current, &association) == DMP_OK);
+    CHECK(before.slot == association.slot && before.generation == association.generation);
+    CHECK(dmp_endpoint_submit_req_to(&f.endpoint, current, 2U, (dmp_bytes){NULL, 0U},
+                                      ++now, &outgoing) == DMP_OK);
+    CHECK(dmp_endpoint_poll(&f.endpoint, now) == DMP_OK);
+    CHECK(outgoing.peer.slot == current.slot && outgoing.peer.generation == current.generation);
+
+    now += f.profile.result_deadline_ms + f.profile.correlation_ms;
+    CHECK(dmp_endpoint_poll(&f.endpoint, now) == DMP_OK);
+    CHECK(dmp_endpoint_replace_none_peer_context(&f.endpoint, current, &next, ++now,
+                                                  &replacement) == DMP_OK);
+    CHECK(replacement.slot == current.slot && replacement.generation == current.generation + 1U);
+    CHECK(dmp_endpoint_peer_association(&f.endpoint, current, &association) == DMP_STALE_HANDLE);
+    CHECK(dmp_endpoint_peer_association(&f.endpoint, replacement, &association) == DMP_OK);
+    CHECK(receive_peer_request(&f.endpoint, replacement, next, ++now) == 0);
+    CHECK(received == 3U);
+    CHECK(memcmp(&f.identities[2], guard, sizeof guard) == 0);
+    return 0;
+}
+
 static int test_unsupported_security(void)
 {
     fixture f;
@@ -407,10 +606,11 @@ static int report_layout(uint32_t peers)
     CHECK(peers == 1U || peers == 5U || peers == MAX_PEERS);
     CHECK(boot(&f, peers) == 0);
     fixed_bytes = sizeof(f.endpoint) + sizeof(f.profile) + sizeof(f.transport) +
-                  sizeof(f.senders) + sizeof(f.sender_payload) + sizeof(f.results) +
-                  sizeof(f.result_payload) + sizeof(f.history) +
-                  sizeof(f.correlations) + sizeof(f.history_metadata) +
-                  sizeof(f.correlation_metadata) + sizeof(f.adapters) +
+                  SENDER_SLOTS * sizeof(f.senders[0]) + sizeof(f.sender_payload) +
+                  RESULT_SLOTS * sizeof(f.results[0]) + sizeof(f.result_payload) +
+                  HISTORY_SLOTS * sizeof(f.history[0]) +
+                  CORRELATION_SLOTS * sizeof(f.correlations[0]) + sizeof(f.history_metadata) +
+                  sizeof(f.correlation_metadata) + ADAPTER_SLOTS * sizeof(f.adapters[0]) +
                   sizeof(f.frames) +
                   sizeof(f.fragment_frame) + sizeof(f.fragment_frame);
     per_peer_bytes = sizeof(dmp_endpoint_peer_state) +
@@ -448,6 +648,10 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "16") == 0) {
         return test_capacity(MAX_PEERS);
+    }
+    if (strcmp(argv[1], "slot_storage") == 0) {
+        return test_slot_storage(false) || test_slot_storage(true) ||
+               test_replace_under_identity_pressure(false) || test_replace_under_identity_pressure(true);
     }
     if (strcmp(argv[1], "unknown") == 0) {
         return test_unknown_traffic();

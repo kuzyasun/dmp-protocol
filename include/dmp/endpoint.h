@@ -120,7 +120,9 @@ typedef enum {
 /* Every buffer and peer-state slot is caller-owned for the whole endpoint
  * lifetime. peer_state_capacity must cover profile.peers; the endpoint
  * revalidates the profile before initializing those slots. Other slot counts
- * must be at least the admitted profile. Extra bytes do not raise quotas.
+ * must cover the admitted profile. The endpoint uses two identity slots per
+ * admitted peer. It initializes and accesses only the admitted prefix of each
+ * slot array. Extra backing bytes do not raise quotas.
  * fragment_message holds one maximum admitted best-effort DATA payload per
  * peer. fragment_frame holds one decoded Core frame whenever any service
  * admits best-effort DATA or uses SELECTIVE-32. In Stream R mode, stream_tx
@@ -384,9 +386,12 @@ dmp_status dmp_endpoint_add_peer(dmp_endpoint *endpoint,
                                  dmp_time_ms now, dmp_peer_handle *out);
 /* Explicitly replace a NONE peer's configured identity. The call revokes the
  * old generation and cancels unresolved operations using the normal endpoint
- * ownership rules. If an accepted transport send still awaits its terminal
- * callback, DMP_BUSY is returned; call again with the same old handle/context
- * after the callback fence clears. On success, out receives the new handle.
+ * ownership rules. If retained work occupies every usable identity slot,
+ * DMP_BUSY leaves the current peer active. Poll until a slot can be reused,
+ * then retry with the same handle and replacement context. If an accepted
+ * transport send delays retirement after revocation starts, the call also
+ * returns DMP_BUSY. In that case retry after its terminal callback. On
+ * success, out receives the new handle.
  * This never adopts an epoch from received traffic and is unavailable to SEC-1. */
 dmp_status dmp_endpoint_replace_none_peer_context(
     dmp_endpoint *endpoint, dmp_peer_handle peer,
