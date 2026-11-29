@@ -128,7 +128,12 @@ def parse_json_event(line: bytes) -> dict[str, Any] | None:
     return value
 
 
-def validate_ready_event(event: dict[str, Any], expected_target: str) -> dict[str, Any]:
+def validate_ready_event(
+    event: dict[str, Any],
+    expected_target: str,
+    *,
+    allowed_peer_capacities: tuple[int, ...] = (4,),
+) -> dict[str, Any]:
     """Validate a firmware 'ready' event against target and protocol MTU invariants."""
     if event.get("event") != "ready":
         raise DmpTestError(f"Expected 'ready' event, got {event.get('event')!r}")
@@ -163,14 +168,22 @@ def validate_ready_event(event: dict[str, Any], expected_target: str) -> dict[st
 
     if event.get("channel") != 1:
         raise DmpTestError(f"WiFi channel is {event.get('channel')}, expected 1")
-    if event.get("peer_capacity") != 4:
-        raise DmpTestError(f"Peer capacity is {event.get('peer_capacity')}, expected 4")
+    peer_capacity = event.get("peer_capacity")
+    if type(peer_capacity) is not int or peer_capacity not in allowed_peer_capacities:
+        expected = " or ".join(map(str, allowed_peer_capacities))
+        raise DmpTestError(f"Peer capacity is {peer_capacity}, expected {expected}")
 
     mac = event.get("mac")
     if not isinstance(mac, str) or not MAC_PATTERN.match(mac):
         raise DmpTestError(f"Invalid station MAC address: {mac!r}")
 
     return event
+
+
+def validate_retry2_pair_ready_event(event: dict[str, Any], expected_target: str) -> dict[str, Any]:
+    """Accept the fixed S3 controller or the universal retry-2 pair images."""
+    capacities = (4, 1) if expected_target == "esp32s3" else (4,)
+    return validate_ready_event(event, expected_target, allowed_peer_capacities=capacities)
 
 
 def validate_nvs_check(

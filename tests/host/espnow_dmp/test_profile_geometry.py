@@ -17,6 +17,7 @@ TYPED_PROFILES = EMBEDDED_DIR / "qualification_profiles.h"
 DMP_COMPONENT_CMAKE = Path(__file__).resolve().parents[2] / "embedded" / "components" / "dmp" / "CMakeLists.txt"
 sys.path.insert(0, str(EMBEDDED_DIR))
 
+from generate_profiles import fixed_controller_rows, validate_manifest_bytes
 from serial_dmp_common import (
     MULTI_PEER_PROFILE_HASH,
     RETRY_2_PROFILE_HASH,
@@ -40,6 +41,27 @@ class TestProfileGeometry(unittest.TestCase):
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_fixed_controller_rejects_other_valid_profile_families(self):
+        document, report = validate_manifest_bytes((PROFILES_DIR / "direct-nnpsk0.json").read_bytes())
+        with self.assertRaisesRegex(ValueError, "two-attempt SAMPLE-1 retry-2 profile"):
+            fixed_controller_rows(document, report)
+
+        changed = json.loads((PROFILES_DIR / "test-direct-sample-retry-2-nnpsk0.json").read_bytes())
+        changed["sample"]["init_attempts"] = 1
+        document, report = validate_manifest_bytes(json.dumps(changed).encode())
+        with self.assertRaisesRegex(ValueError, "two-attempt SAMPLE-1 retry-2 profile"):
+            fixed_controller_rows(document, report)
+
+    def test_fixed_controller_rejects_a_valid_second_active_association(self):
+        changed = json.loads((PROFILES_DIR / "test-direct-sample-retry-2-nnpsk0.json").read_bytes())
+        changed["security"]["active_per_pair"] = 2
+        for charge in changed["resources"][0]["charges"]:
+            if charge["component"] in ("association", "provider_retained"):
+                charge["count"] += 1
+        document, report = validate_manifest_bytes(json.dumps(changed).encode())
+        with self.assertRaisesRegex(ValueError, "one pending, active and draining association"):
+            fixed_controller_rows(document, report)
 
     def test_manifest_digests_match_constants(self):
         retry2_path = PROFILES_DIR / "test-direct-sample-retry-2-nnpsk0.json"

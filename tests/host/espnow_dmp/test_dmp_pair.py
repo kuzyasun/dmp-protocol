@@ -218,6 +218,19 @@ class TestDmpPair(unittest.TestCase):
             "epoch": 1, "sample_index": 1, "sample_value": 0x11223344
         })
 
+    def test_pair_accepts_one_peer_capacity_for_the_s3_controller(self):
+        def events_for(side_with_fixed_capacity):
+            return [
+                (side, {**event, "peer_capacity": 1}
+                 if side == side_with_fixed_capacity and event["event"] == "ready" else event)
+                for side, event in make_passing_pair_events(1024)
+            ]
+
+        result = validate_dmp_pair_events(events_for("s3"), 1024, SESSION)
+        self.assertEqual(result["result"], "PASS")
+        with self.assertRaisesRegex(DmpTestError, "Peer capacity is 1, expected 4"):
+            validate_dmp_pair_events(events_for("c3"), 1024, SESSION)
+
     def test_epoch_transition_pair_skips_nvs_check_and_preserves_owner_epoch(self):
         events = [
             (side, event)

@@ -70,6 +70,7 @@ static const qual_profile QUAL_PROFILES[] = {
            .tx_borrow = true,
            .origin_route = 0U,
            .origin_ttl = 0U,
+           .node_id = { 10U, 20U },
            .service_id = { 1U, 2U },
            .recovery = { DMP_PROFILE_RECOVERY_RETRY_ALL, DMP_PROFILE_RECOVERY_RETRY_ALL },
            .data = {
@@ -115,6 +116,7 @@ static const qual_profile QUAL_PROFILES[] = {
            { 20U, 2U, DMP_ENDPOINT_PERMIT_DATA | DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT },
        },
     },
+#ifndef DMP_QUAL_FIXED_RETRY2_CONTROLLER
     { .name = "multi-peer",
        .producer = 20U,
        .consumers = { 10U, 35U, 34U, 36U },
@@ -182,6 +184,7 @@ static const qual_profile QUAL_PROFILES[] = {
            .tx_borrow = true,
            .origin_route = 0U,
            .origin_ttl = 0U,
+           .node_id = { 20U, 10U },
            .service_id = { 1U, 2U },
            .recovery = { DMP_PROFILE_RECOVERY_RETRY_ALL, DMP_PROFILE_RECOVERY_RETRY_ALL },
            .data = {
@@ -233,6 +236,7 @@ static const qual_profile QUAL_PROFILES[] = {
            { 36U, 2U, DMP_ENDPOINT_PERMIT_DATA | DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_RESULT },
        },
     },
+#endif
 };
 
 #endif

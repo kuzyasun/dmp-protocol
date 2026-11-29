@@ -54,13 +54,19 @@
 #include <string.h>
 #include <unistd.h>
 
+#ifdef DMP_QUAL_FIXED_RETRY2_CONTROLLER
+#include "../qualification_retry2_controller_storage.h"
+#define QUAL_MAX_PEERS QUAL_FIXED_RETRY2_CONTROLLER_PEERS
+#else
+#define QUAL_MAX_PEERS 4U
+#endif
+
 #define QUAL_CHANNEL 1U
 #define QUAL_DECODED_CORE_MTU_BYTES 256U
 #define QUAL_STREAM_R_ENCODED_MTU_BYTES 263U
 #define QUAL_ESPNOW_V1_PAYLOAD_MTU_BYTES 250U
 #define QUAL_ESPNOW_V2_PAYLOAD_MTU_BYTES 1470U
 #define QUAL_RAW_MTU_PROBE_HEADER_BYTES 22U
-#define QUAL_MAX_PEERS 4U
 #define QUAL_MAX_PAYLOAD_BYTES 4096U
 #define QUAL_SERVICE_SAMPLE1 1U
 #define QUAL_SERVICE_DATA 2U
@@ -80,6 +86,11 @@ _Static_assert(ESP_NOW_MAX_TOTAL_PEER_NUM >= QUAL_MAX_PEERS,
                "ESP-NOW peer table must fit qualification peers");
 _Static_assert(QUAL_RAW_MTU_PROBE_HEADER_BYTES < QUAL_ESPNOW_V2_PAYLOAD_MTU_BYTES,
                "Raw MTU probe header must fit inside an ESP-NOW v2 payload");
+#ifdef DMP_QUAL_FIXED_RETRY2_CONTROLLER
+_Static_assert(QUAL_FIXED_RETRY2_CORE_MTU == QUAL_DECODED_CORE_MTU_BYTES &&
+               QUAL_FIXED_RETRY2_ENCODED_MTU == QUAL_STREAM_R_ENCODED_MTU_BYTES,
+               "Fixed retry-2 controller must use the qualifier's transport MTUs");
+#endif
 
 /*
  * TEST-ONLY FIXED CREDENTIALS - NOT FOR PRODUCTION USE.
@@ -98,6 +109,7 @@ static const uint8_t TEST_ONLY_PSK[32] = {
 #define QUAL_MAX_TOMBSTONE_SLOTS (QUAL_MAX_PEERS * 16U)
 #define QUAL_GRANTS_PER_PAIR (2U * DMP_PROFILE_SERVICE_COUNT)
 #define QUAL_PROFILE_GRANT_CAPACITY ((QUAL_MAX_PEERS + 1U) * DMP_PROFILE_SERVICE_COUNT)
+#define QUAL_ARRAY_COUNT(array) (sizeof(array) / sizeof((array)[0]))
 
 static const uint8_t RAW_MTU_PROBE_MAGIC[8] = { 'D', 'M', 'P', 'M', 'T', 'U', '1', 0U };
 
@@ -226,9 +238,29 @@ static const char *profile_sample1_anchor_key(const char *profile_name)
     return strcmp(profile_name, "retry-2") == 0 ? "s1_anch_test" : "s1_anch_mp";
 }
 
+#ifdef DMP_QUAL_FIXED_RETRY2_CONTROLLER
+static bool fixed_configuration_matches(const qual_profile *profile, qual_role role,
+                                        uint32_t node_id, uint32_t scratch_slots)
+{
+    return profile == &QUAL_PROFILES[0] && role == ROLE_CONTROLLER &&
+           node_id == QUAL_FIXED_RETRY2_CONTROLLER_NODE &&
+           scratch_slots == QUAL_FIXED_RETRY2_CONTROLLER_SCRATCH;
+}
+#else
+static bool profile_peer_count_fits(const qual_profile *profile)
+{
+    size_t peers = profile->config.peers;
+    return peers != 0U && peers <= QUAL_ARRAY_COUNT(profile->consumers) &&
+           peers + 1U <= QUAL_ARRAY_COUNT(profile->grants) / DMP_PROFILE_SERVICE_COUNT &&
+           peers + 1U <= QUAL_ARRAY_COUNT(g_state.maximum_grants) / DMP_PROFILE_SERVICE_COUNT;
+}
+
 static bool profile_role_node_id_valid(const qual_profile *profile, qual_role role,
                                        uint32_t node_id)
 {
+    if (!profile_peer_count_fits(profile)) {
+        return false;
+    }
     if (role == ROLE_CONTROLLER) {
         return node_id == profile->producer;
     }
@@ -239,6 +271,7 @@ static bool profile_role_node_id_valid(const qual_profile *profile, qual_role ro
     }
     return false;
 }
+#endif
 
 /* DMP endpoint and memory structures */
 static dmp_endpoint g_endpoint;
@@ -246,9 +279,12 @@ static dmp_transport g_transport;
 static dmp_provider *g_provider = NULL;
 
 /* Endpoint storage buffers */
+static void *g_admission_storage = NULL;
+#ifdef DMP_QUAL_FIXED_RETRY2_CONTROLLER
+static qual_retry2_controller_buffers g_fixed_buffers;
+#else
 static dmp_endpoint_peer_state g_peer_states[QUAL_MAX_PEERS];
 static dmp_identity_slot g_identity_slots[QUAL_MAX_PEERS * 3U];
-static void *g_admission_storage = NULL;
 
 static dmp_reliability_sender_slot g_senders[4];
 static uint8_t g_sender_payload[4 * QUAL_MAX_PAYLOAD_BYTES];
@@ -268,6 +304,24 @@ static uint8_t g_assembly_payload[QUAL_MAX_ASSEMBLY_SLOTS * QUAL_MAX_PAYLOAD_BYT
 static uint8_t g_assembly_metadata[QUAL_MAX_ASSEMBLY_SLOTS * DMP_REASSEMBLY_METADATA_BYTES];
 static uint8_t g_data_staging[QUAL_MAX_PEERS * DMP_SAMPLE1_TELEM_BYTES];
 static uint8_t g_data_frame[QUAL_DECODED_CORE_MTU_BYTES];
+
+/* The universal descriptor exposes the admitted prefix of each row array.
+ * Check every prefix against its physical extent before setup. The backing
+ * byte spans supplied with sizeof are checked by dmp_endpoint_init(). */
+static bool universal_storage_fits(const dmp_config *profile)
+{
+    return profile->peers <= QUAL_ARRAY_COUNT(g_peer_states) &&
+           profile->peers <= QUAL_ARRAY_COUNT(g_identity_slots) / 3U &&
+           profile->peers <= sizeof(g_data_staging) / DMP_SAMPLE1_TELEM_BYTES &&
+           profile->sender_slots <= QUAL_ARRAY_COUNT(g_senders) &&
+           profile->result_slots <= QUAL_ARRAY_COUNT(g_results) &&
+           profile->history_slots <= QUAL_ARRAY_COUNT(g_history) &&
+           profile->correlation_slots <= QUAL_ARRAY_COUNT(g_correlations) &&
+           profile->adapter_slots <= QUAL_ARRAY_COUNT(g_adapters) &&
+           profile->assembly_slots <= QUAL_ARRAY_COUNT(g_assemblies) &&
+           profile->assembly_tombstone_slots <= QUAL_ARRAY_COUNT(g_tombstones);
+}
+#endif
 static portMUX_TYPE g_callback_diag_mux = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t g_rx_callback_count;
 static uint32_t g_rx_callback_queue_drops;
@@ -512,6 +566,9 @@ static bool g_sample1_active = false;
 static size_t qualification_static_storage_bytes(void)
 {
     return sizeof(g_state) + sizeof(g_endpoint) + sizeof(g_transport) +
+#ifdef DMP_QUAL_FIXED_RETRY2_CONTROLLER
+           sizeof(g_fixed_buffers) +
+#else
            sizeof(g_peer_states) + sizeof(g_identity_slots) +
            sizeof(g_senders) + sizeof(g_sender_payload) + sizeof(g_results) +
            sizeof(g_result_payload) + sizeof(g_history) +
@@ -521,6 +578,7 @@ static size_t qualification_static_storage_bytes(void)
            sizeof(g_assemblies) + sizeof(g_tombstones) +
            sizeof(g_assembly_payload) + sizeof(g_assembly_metadata) +
            sizeof(g_data_staging) + sizeof(g_data_frame) +
+#endif
            sizeof(g_command_scratch) +
            sizeof(g_sample_endpoint) + sizeof(g_sample_anchor) +
            sizeof(g_sample_store);
@@ -1075,8 +1133,18 @@ static void log_ready(void)
 static bool init_dmp_stack(const qual_profile *profile, qual_role role, uint32_t local_node_id,
                            uint32_t handshake_scratch_slots)
 {
-    dmp_config *proposed = &g_command_scratch.startup.proposed;
     dmp_admitted_profile *admitted = &g_command_scratch.startup.admitted;
+#ifdef DMP_QUAL_FIXED_RETRY2_CONTROLLER
+    if (!fixed_configuration_matches(profile, role, local_node_id, handshake_scratch_slots)) {
+        return false;
+    }
+    const dmp_config *proposed = &profile->config;
+#else
+    if (!profile_peer_count_fits(profile)) {
+        ESP_LOGE(TAG, "Profile exceeds universal qualifier consumer or grant capacity");
+        return false;
+    }
+    dmp_config *proposed = &g_command_scratch.startup.proposed;
     *proposed = profile->config;
     proposed->node_id[0] = profile->producer;
     proposed->node_id[1] = role == ROLE_CONTROLLER ? profile->consumers[0] : local_node_id;
@@ -1085,6 +1153,11 @@ static bool init_dmp_stack(const qual_profile *profile, qual_role role, uint32_t
         proposed->assembly_slots = proposed->assemblies_per_peer;
         proposed->assembly_tombstone_slots = proposed->assembly_tombstones_per_peer;
     }
+    if (!universal_storage_fits(proposed)) {
+        ESP_LOGE(TAG, "Profile exceeds universal qualifier endpoint storage");
+        return false;
+    }
+#endif
 
     /* The producer may pair with every declared consumer. A consumer may
      * pair only with the producer. Seal that role's maximum before init. */
@@ -1135,8 +1208,11 @@ static bool init_dmp_stack(const qual_profile *profile, qual_role role, uint32_t
 
     /* Endpoint storage */
     dmp_endpoint_storage storage;
+#ifdef DMP_QUAL_FIXED_RETRY2_CONTROLLER
+    qual_retry2_controller_storage_init(&storage, &g_fixed_buffers);
+    storage.profile_authority = &profile->config;
+#else
     memset(&storage, 0, sizeof storage);
-    storage.profile = admitted;
     storage.framing_mode = DMP_ENDPOINT_FRAMING_STREAM_R;
     storage.peer_states = g_peer_states;
     storage.peer_state_capacity = admitted->peers;
@@ -1151,6 +1227,8 @@ static bool init_dmp_stack(const qual_profile *profile, qual_role role, uint32_t
     context.peer.origin_id = role == ROLE_CONTROLLER ? profile->consumers[0] : profile->producer;
     context.security = 1U;
     storage.context = context;
+#endif
+    storage.profile = admitted;
     storage.transport = &g_transport;
     storage.notice = on_endpoint_notice;
     storage.notice_user = &g_state;
@@ -1174,6 +1252,7 @@ static bool init_dmp_stack(const qual_profile *profile, qual_role role, uint32_t
     }
     storage.handshake_admission = g_admission_storage;
     storage.handshake_admission_capacity = admission_size;
+#ifndef DMP_QUAL_FIXED_RETRY2_CONTROLLER
     storage.handshake_max_pending = admitted->peers * profile->handshake_budget.max_pending;
     storage.handshake_max_scratch = handshake_scratch_slots;
     storage.handshake_global_work = profile->handshake_budget.global_work;
@@ -1216,6 +1295,7 @@ static bool init_dmp_stack(const qual_profile *profile, qual_role role, uint32_t
     storage.fragment_message_capacity = admitted->peers * DMP_SAMPLE1_TELEM_BYTES;
     storage.fragment_frame = g_data_frame;
     storage.fragment_frame_capacity = sizeof(g_data_frame);
+#endif
 
     dmp_time_ms now = (dmp_time_ms)(esp_timer_get_time() / 1000LL);
     status = dmp_endpoint_init(&g_endpoint, &storage, now);
@@ -2312,6 +2392,12 @@ static void handle_command(const char *line)
             printf("{\"event\":\"command_rejected\",\"reason\":\"unknown-profile\"}\n");
             return;
         }
+#ifdef DMP_QUAL_FIXED_RETRY2_CONTROLLER
+        if (!fixed_configuration_matches(profile, role, requested_node_id, requested_scratch_slots)) {
+            printf("{\"event\":\"command_rejected\",\"reason\":\"unsupported-fixed-configuration\"}\n");
+            return;
+        }
+#else
         if (requested_scratch_slots == 0U ||
             requested_scratch_slots > profile->handshake_budget.max_scratch) {
             printf("{\"event\":\"command_rejected\",\"reason\":\"invalid-handshake-scratch-slots\"}\n");
@@ -2322,6 +2408,7 @@ static void handle_command(const char *line)
                    "\"node_id\":%" PRIu32 "}\n", requested_node_id);
             return;
         }
+#endif
         if (!init_dmp_stack(profile, role, requested_node_id, requested_scratch_slots)) {
             /* A late failure can leave a SAMPLE-1 owner bound to the endpoint.
              * Drop unpublished state before a retry can select a peer role. */

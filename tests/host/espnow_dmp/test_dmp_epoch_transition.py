@@ -7,12 +7,15 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, call
 
 EMBEDDED_DIR = Path(__file__).resolve().parents[2] / "embedded" / "espnow_dmp"
 sys.path.insert(0, str(EMBEDDED_DIR))
 
 from serial_dmp_common import DmpTestError
 from serial_dmp_epoch_transition import (
+    _ready_without_reset,
+    _reboot_and_observe,
     load_live_pair_context,
     load_retry2_initialization_deadline,
     stale_read_violation,
@@ -54,6 +57,26 @@ def rotation_event(**overrides):
 
 
 class TestDmpEpochTransition(unittest.TestCase):
+    def test_fixed_controller_is_ready_before_and_after_live_epoch_restart(self):
+        ready = {
+            "event": "ready", "target": "esp32s3", "idf": "ESP-IDF v6.1",
+            "firmware": "dmp-espnow-dmp/0.1", "mac": "28:37:2f:75:5d:64",
+            "channel": 1, "boot_id": "a" * 16, "reset_reason": "power_on",
+            "decoded_core_mtu_bytes": 256, "stream_r_encoded_mtu_bytes": 263,
+            "espnow_v1_payload_mtu_bytes": 250, "espnow_v2_payload_mtu_bytes": 1470,
+            "espnow_version": 2, "peer_capacity": 1,
+            "test_mode": "authenticated-dmp-endpoint",
+        }
+        requested = {"event": "reboot_requested", "target": "esp32s3", "boot_id": "a" * 16}
+        device = Mock(event_count=0)
+        device.wait_for_event.side_effect = [
+            ready, requested, {**ready, "boot_id": "b" * 16, "reset_reason": "software"},
+        ]
+        self.assertEqual(_ready_without_reset(device, "esp32s3", "a" * 16, 1.0), ready)
+        reboot = _reboot_and_observe(device, "esp32s3", "a" * 16, 1.0)
+        self.assertEqual(reboot["boot_id_after"], "b" * 16)
+        self.assertEqual(device.send_command.call_args_list, [call("INFO"), call("REBOOT"), call("INFO")])
+
     def test_manifest_deadline_is_loaded_as_two_attempt_retry_window(self):
         timing = load_retry2_initialization_deadline()
         self.assertEqual("TEST-DIRECT-SAMPLE-RETRY-2", timing["profile_id"])

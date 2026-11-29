@@ -21,7 +21,7 @@ from serial_dmp_common import (
     create_evidence_dir,
     default_serial_factory,
     validate_nvs_check,
-    validate_ready_event,
+    validate_retry2_pair_ready_event,
 )
 from serial_dmp_pair import run_dmp_pair
 
@@ -131,7 +131,7 @@ def observe_external_power_reset(
         device = SerialDeviceSession(side, port, handle, side_dir, cmd_log=command_log)
         info_start = device.event_count
         device.send_command("INFO")
-        ready = validate_ready_event(
+        ready = validate_retry2_pair_ready_event(
             device.wait_for_event(
                 lambda event: event.get("event") == "ready"
                 and event.get("target") == expected_target,
@@ -209,7 +209,7 @@ def request_serial_restart(
         device = SerialDeviceSession(side, port, handle, side_dir, cmd_log=command_log)
         info_start = device.event_count
         device.send_command("INFO")
-        prior_ready = validate_ready_event(
+        prior_ready = validate_retry2_pair_ready_event(
             device.wait_for_event(
                 lambda event: event.get("event") == "ready"
                 and event.get("target") == expected_target,
@@ -263,7 +263,7 @@ def request_serial_restart(
                     timeout=min(1.0, max(0.01, reconnect_deadline - time.monotonic())),
                     desc=f"new boot-ready identity after serial reset on {side.upper()}",
                 )
-                candidate = validate_ready_event(candidate, expected_target)
+                candidate = validate_retry2_pair_ready_event(candidate, expected_target)
                 if candidate["boot_id"] == prior_ready["boot_id"]:
                     last_reconnect_error = "target returned its pre-reset boot identity"
                 else:

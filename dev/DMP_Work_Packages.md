@@ -308,6 +308,23 @@ Both target jobs built the ESP-NOW qualifier. The S3 portability archive passed 
 
 macOS passed 208/208 host CTests and 467/467 independent Python peer tests (RBO `job_01M8KV7E5AWBF4QTVNB0RSMWCA`). Additional configurations passed 243 Noise, three shared-only, three unoptimized NONE, four Packet size and 108 sanitizer CTests (RBO `job_01M8KV78ZE5G895D7PN0N21580`). The protected Packet-only suite passed 13/13 on Windows and macOS (RBO `job_01M8KV9WX6TX17093BBV22EMNF` and `job_01M8KV21G1TS3YK05MGJXB85WP`). Targeted ASan/UBSan passed seven handshake and admission cases in the ordinary build and three in the shared-only build on both macOS and Linux under WSL (RBO `job_01M8KVGXCFJY9KHQ99J31W3KB2` and `job_01M8KVHHMA79GR190GKJPB5EGK`). Windows LLVM supplied the libFuzzer runtime for the two seeded runs.
 
+**FR05e fixed retry-2 controller, based on `6256aac`.** The ESP-NOW qualifier can build controller node 10 for its single peer, node 20, with `DMP_QUAL_FIXED_RETRY2_CONTROLLER=ON`. The generator validates the pinned deployment manifest and emits 20 typed endpoint buffers and their initializer. The three payload spans reserve 4 × 1,024 bytes for outgoing messages, 4 × 1,024 bytes for cached results and 1 × 1,024 bytes for incoming reassembly. The qualifier supplies the external SEC-1 admission registry and controller grants. The default image supports both roles and profiles. Two independent Sol 6.2 high reviewers examined the final source overlay, SHA-256 `693deb3fab6c67bd4c372b36de812f3894786f22e3f4e5c8607c1d9e2a82130f`.
+
+The coordinator built both variants through RBO with ESP-IDF 6.1.0 and startup instrumentation disabled. On each chip the pair used the same SDK configuration, component lock and raw manifest. The target size tool and ELF section reader agreed on the sum of `.dram0.data` and `.dram0.bss`. The universal figures also match independent builds of the FR05d commit.
+
+| ESP-NOW target | Universal (bytes) | Fixed controller (bytes) | Static RAM saved (bytes) | RBO comparison |
+| --- | ---: | ---: | ---: | --- |
+| ESP32-S3 | 119,360 | 68,192 | 51,168 | `job_01M8KX8TGKFV3T59M2HFTB0XJN` |
+| ESP32-C3 | 113,040 | 61,856 | 51,184 | `job_01M8KX94YF9TQ303M4G568RBZ5` |
+
+On each target, the incremental fixed build rejected a stale generated header and a modified manifest with an outdated digest, then linked successfully after restoration. Both fixed and universal images passed their QEMU startup regressions. The fixed image checked role and grant selection, setup failure and retry, exact capacities, and refusal when any single generated pool or the external SEC-1 registry was one element or byte short (S3 `job_01M8KX9F6N2KRWB573CXY7CRJZ`, C3 `job_01M8KX8ZXEXDZ3JJVWPJ784MH1`).
+
+An independent host probe checked guard bytes beyond all 20 pools and the external registry. A paired SEC-1 session held a 1,024-byte outgoing message, a 1,024-byte cached response and the first 64-byte fragment of a separate 1,024-byte incoming message concurrently on the generated controller. Both nodes then delivered their DATA payloads byte-for-byte once (RBO `job_01M8KXBEJJQVWXNMMAMJDTQNJ9`). On both chips the P23 QEMU suite passed two DIRECT-1 NNpsk0 cases and three RADIO-1 XX cases (S3 `job_01M8KXBR3VHJ4ZDN0T86PJ7JBK`, C3 `job_01M8KXBWB4H5N8YETE6YT4Q29A`). Physical ESP-NOW traffic and runtime heap use are outside these measurements.
+
+Windows GNU with Noise passed 251/251 CTests including all seven Cortex-M4 layouts. macOS passed 208/208 host CTests and both upstream Noise tests. The independent Python peer passed 467/467 on both hosts. MSVC passed 106/106. Windows LLVM ran each of the two fuzz targets 1,000 times, and allocator checks passed on Cortex-M4, S3 and Linux (RBO `job_01M8KX8NH78X5YECNQDVVKDRGQ`, `job_01M8KX9A0NXZKBAGC93XGB387Y`, `job_01M8KX9N6BJ64NDRD8P8RJB38C`, `job_01M8KXCANZ0PR50TA4YR346SVN`).
+
+The additional macOS configurations passed 243 Noise, three shared-only, three debug NONE, four Packet size and 108 sanitizer CTests (RBO `job_01M8KXBKC6AQ2H8E1HSWVPKT7D`). The Packet-only SEC-1 suite passed 13/13 on Windows and macOS (`job_01M8KXC5KPVW5PXGCQF4K5W5RB`, `job_01M8KXHNKC12XQVFECYSR0BGXW`). Both macOS and Linux under WSL passed seven ordinary and three shared-only ASan/UBSan handshake and admission tests (`job_01M8KXC0X64D338PCRGV84D872`, `job_01M8KXHGCH4JK5T0P1PB2D5VP9`).
+
 ### P02-P03 post-consolidation revalidation 2026-10-16
 
 At `12735ba03573636a355add0eac50a05244f219e2`, the primary profile suite passed

@@ -251,7 +251,7 @@ class TestPersistentEpochTransition(unittest.TestCase):
         self.assertFalse(result["reset_verified"])
         self.assertEqual(result["epoch_progression"]["current_owner_previous_epoch"], 3)
 
-    def test_serial_reboot_transition_uses_one_open_port_factory_contract(self):
+    def test_serial_reboot_transition_accepts_fixed_controller(self):
         def ready_event(target, mac, boot_id, reason):
             return {
                 "event": "ready",
@@ -267,7 +267,7 @@ class TestPersistentEpochTransition(unittest.TestCase):
                 "espnow_v1_payload_mtu_bytes": 250,
                 "espnow_v2_payload_mtu_bytes": 1470,
                 "espnow_version": 2,
-                "peer_capacity": 4,
+                "peer_capacity": 1 if target == "esp32s3" else 4,
                 "entropy_ready": True,
                 "test_mode": "authenticated-dmp-endpoint",
             }
@@ -447,7 +447,7 @@ class TestPersistentEpochTransition(unittest.TestCase):
         self.assertNotIn(("write", "SESSION 0123456789abcdef"), handle.operations)
         self.assertTrue(handle.closed)
 
-    def test_external_power_preflight_accepts_fresh_power_on_boots(self):
+    def test_external_power_preflight_accepts_fresh_boots_with_fixed_controller(self):
         def ready(target, mac, boot_id):
             return {
                 "event": "ready", "target": target, "idf": "ESP-IDF v6.1",
@@ -455,7 +455,7 @@ class TestPersistentEpochTransition(unittest.TestCase):
                 "channel": 1, "boot_id": boot_id, "reset_reason": "power_on",
                 "decoded_core_mtu_bytes": 256, "stream_r_encoded_mtu_bytes": 263,
                 "espnow_v1_payload_mtu_bytes": 250, "espnow_v2_payload_mtu_bytes": 1470,
-                "espnow_version": 2, "peer_capacity": 4,
+                "espnow_version": 2, "peer_capacity": 1 if target == "esp32s3" else 4,
                 "test_mode": "authenticated-dmp-endpoint",
             }
 

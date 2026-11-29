@@ -131,10 +131,25 @@ static void check_profile(const char *name, uint32_t consumer, uint32_t peers, q
           "effective SEC-1 identity context");
 }
 
+#ifndef DMP_QUAL_FIXED_RETRY2_CONTROLLER
+static void check_universal_backing(void)
+{
+    qual_profile oversized = *lookup_profile("retry-2");
+    oversized.config.result_slots = QUAL_ARRAY_COUNT(g_results) + 1U;
+    dmp_admitted_profile admitted;
+    check(dmp_config_admit(&oversized.config, &admitted) == DMP_OK,
+          "oversized result quota is valid in the portable endpoint profile");
+    check(!init_dmp_stack(&oversized, ROLE_CONTROLLER, oversized.producer, 1U) &&
+          !init_dmp_stack(&oversized, ROLE_PEER, oversized.consumers[0], 1U) &&
+          g_provider == NULL && g_state.maximum_grant_count == 0U && role_unset(),
+          "oversized result quota is rejected before universal setup");
+}
+
 static void check_startup(void)
 {
     static const char peer[] = "PEER 02:00:00:00:00:01";
     static const char controller_role[] = "ROLE controller multi-peer 20 2";
+    check_universal_backing();
     command("SESSION 0102030405060708", "\"event\":\"session_set\"");
     command("PROFILE retry-2", "\"event\":\"profile_set\"");
     command("ROLE peer unknown 20 1", "\"reason\":\"unknown-profile\"");
@@ -184,6 +199,154 @@ static void check_startup(void)
     check(g_state.role == ROLE_PEER && strcmp(g_state.profile_name, "multi-peer") == 0,
           "repeated ROLE leaves published settings");
 }
+#else
+static void check_fixed_storage(void)
+{
+    const qual_profile *manifest = lookup_profile("retry-2");
+    dmp_endpoint_storage exact = g_endpoint.mem;
+    exact.profile = &manifest->config;
+    exact.profile_authority = &manifest->config;
+    check(exact.peer_state_capacity == 1U && exact.identity_capacity == 2U &&
+          exact.sender_capacity == 4U && exact.sender_payload_capacity == 4096U &&
+          exact.result_capacity == 4U && exact.result_payload_capacity == 4096U &&
+          exact.assembly_capacity == 1U && exact.assembly_payload_capacity == 1024U &&
+          exact.tombstone_capacity == 16U &&
+          exact.assembly_metadata_capacity == DMP_REASSEMBLY_METADATA_BYTES &&
+          exact.history_capacity == 8U && exact.correlation_capacity == 4U &&
+          exact.adapter_capacity == 3U && exact.frame_capacity == 3U * 263U &&
+          exact.stream_tx_capacity == 263U && exact.stream_rx_capacity == 263U &&
+          exact.fragment_message_capacity == 16U && exact.fragment_frame_capacity == 256U,
+          "exact generated retry-2 capacities");
+    check(exact.freshness_slots == NULL && exact.freshness_capacity == 0U &&
+          exact.data_completions == NULL && exact.data_completion_capacity == 0U,
+          "optional backing omitted");
+    const dmp_endpoint_grant expected_grants[] = {
+        {10U, 1U, DMP_ENDPOINT_PERMIT_DATA | DMP_ENDPOINT_PERMIT_RESULT},
+        {20U, 1U, DMP_ENDPOINT_PERMIT_REQ},
+        {10U, 2U, DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_DATA | DMP_ENDPOINT_PERMIT_RESULT},
+        {20U, 2U, DMP_ENDPOINT_PERMIT_REQ | DMP_ENDPOINT_PERMIT_DATA | DMP_ENDPOINT_PERMIT_RESULT},
+    };
+    check(exact.maximum_grant_count == sizeof(expected_grants) / sizeof(expected_grants[0]),
+          "controller maximum grant count");
+    for (size_t i = 0U; i < exact.maximum_grant_count; ++i) {
+        const dmp_endpoint_grant *got = &exact.maximum_grants[i];
+        check(got->principal == expected_grants[i].principal &&
+              got->service_id == expected_grants[i].service_id &&
+              got->permit == expected_grants[i].permit, "manifest grant unchanged");
+    }
+
+    /* A failed ROLE owns no live I/O. Exercise the same backing in place
+     * and zero the endpoint before each attempt as its init contract requires. */
+    memset(&g_endpoint, 0, sizeof(g_endpoint));
+    check(dmp_endpoint_init(&g_endpoint, &exact, 0U) == DMP_OK, "exact backing is admitted");
+#define CHECK_SHORT(member) do {                                              \
+        dmp_endpoint_storage short_storage = exact;                          \
+        --short_storage.member;                                              \
+        memset(&g_endpoint, 0, sizeof(g_endpoint));                           \
+        check(dmp_endpoint_init(&g_endpoint, &short_storage, 0U) != DMP_OK,    \
+              #member " one short");                                         \
+    } while (0)
+    CHECK_SHORT(peer_state_capacity);
+    CHECK_SHORT(identity_capacity);
+    CHECK_SHORT(sender_capacity);
+    CHECK_SHORT(sender_payload_capacity);
+    CHECK_SHORT(result_capacity);
+    CHECK_SHORT(result_payload_capacity);
+    CHECK_SHORT(history_capacity);
+    CHECK_SHORT(history_metadata_capacity);
+    CHECK_SHORT(correlation_capacity);
+    CHECK_SHORT(correlation_metadata_capacity);
+    CHECK_SHORT(adapter_capacity);
+    CHECK_SHORT(frame_capacity);
+    CHECK_SHORT(stream_tx_capacity);
+    CHECK_SHORT(stream_rx_capacity);
+    CHECK_SHORT(assembly_capacity);
+    CHECK_SHORT(tombstone_capacity);
+    CHECK_SHORT(assembly_payload_capacity);
+    CHECK_SHORT(assembly_metadata_capacity);
+    CHECK_SHORT(fragment_message_capacity);
+    CHECK_SHORT(fragment_frame_capacity);
+    CHECK_SHORT(handshake_admission_capacity);
+#undef CHECK_SHORT
+
+    static dmp_reliability_sender_slot spare_senders[5];
+    static dmp_reliability_result_slot spare_results[5];
+    static dmp_reassembly_slot spare_assemblies[2];
+    static uint8_t spare_sender_payload[sizeof(g_fixed_buffers.sender_payload) + 1U];
+    static uint8_t spare_result_payload[sizeof(g_fixed_buffers.result_payload) + 1U];
+    static uint8_t spare_assembly_payload[sizeof(g_fixed_buffers.assembly_payload) + 1U];
+    dmp_endpoint_storage surplus = exact;
+    surplus.senders = spare_senders;
+    surplus.sender_capacity = 5U;
+    surplus.sender_payload = spare_sender_payload;
+    surplus.sender_payload_capacity = sizeof(spare_sender_payload);
+    surplus.results = spare_results;
+    surplus.result_capacity = 5U;
+    surplus.result_payload = spare_result_payload;
+    surplus.result_payload_capacity = sizeof(spare_result_payload);
+    surplus.assemblies = spare_assemblies;
+    surplus.assembly_capacity = 2U;
+    surplus.assembly_payload = spare_assembly_payload;
+    surplus.assembly_payload_capacity = sizeof(spare_assembly_payload);
+    spare_senders[4].live = 0xA5U;
+    spare_results[4].live = 0xA5U;
+    spare_assemblies[1].live = 0xA5U;
+    spare_sender_payload[exact.sender_payload_capacity] = 0xA5U;
+    spare_result_payload[exact.result_payload_capacity] = 0xA5U;
+    spare_assembly_payload[exact.assembly_payload_capacity] = 0xA5U;
+    memset(&g_endpoint, 0, sizeof(g_endpoint));
+    check(dmp_endpoint_init(&g_endpoint, &surplus, 0U) == DMP_OK, "surplus backing is admitted");
+    check(g_endpoint.reliability.storage.sender_capacity == exact.sender_capacity &&
+          g_endpoint.reliability.storage.result_capacity == exact.result_capacity &&
+          g_endpoint.reassembly.storage.assembly_capacity == exact.assembly_capacity &&
+          spare_senders[4].live == 0xA5U && spare_results[4].live == 0xA5U &&
+          spare_assemblies[1].live == 0xA5U &&
+          spare_sender_payload[exact.sender_payload_capacity] == 0xA5U &&
+          spare_result_payload[exact.result_payload_capacity] == 0xA5U &&
+          spare_assembly_payload[exact.assembly_payload_capacity] == 0xA5U,
+          "surplus backing leaves quotas, spare slots and trailing bytes alone");
+}
+
+static void check_startup(void)
+{
+    static const char controller_role[] = "ROLE controller retry-2 10 1";
+    command("SESSION 0102030405060708", "\"event\":\"session_set\"");
+    command("PROFILE multi-peer", "\"reason\":\"unknown-profile\"");
+    command("ROLE controller multi-peer 20 2", "\"reason\":\"unknown-profile\"");
+    command("PROFILE retry-2", "\"event\":\"profile_set\"");
+    command("ROLE peer retry-2 20 1", "\"reason\":\"unsupported-fixed-configuration\"");
+    command("ROLE controller retry-2 20 1", "\"reason\":\"unsupported-fixed-configuration\"");
+    command("ROLE controller retry-2 10 2", "\"reason\":\"unsupported-fixed-configuration\"");
+    command("PEER 02:00:00:00:00:01", "\"reason\":\"role-or-session-not-set\"");
+    check(role_unset() && g_provider == NULL && g_state.peer_count == 0U,
+          "incompatible fixed roles cannot start the endpoint");
+
+    entropy_input = USE_BALANCED_SAMPLES;
+    command("ENTROPY_DIAGNOSTIC", "\"status\":\"fail_closed\",\"entropy_ready\":false");
+    check(sample_calls == 0U, "unready diagnostic consumed entropy");
+    entropy_input = USE_SDK_ENTROPY;
+    command(controller_role, "\"event\":\"role_failed\"");
+    check(role_unset() && g_provider == NULL, "provider failure retryable");
+
+    g_entropy_ready = true;
+    check(nvs_flash_init() == ESP_OK, "initialize emulated NVS");
+    fail_initial_publish = true;
+    command(controller_role, "\"event\":\"role_failed\"");
+    fail_initial_publish = false;
+    dmp_provider *provider = g_provider;
+    check(provider != NULL && saw_active_owner && role_unset(), "late controller failure");
+    check(g_sample_endpoint.initialized == 0U && !g_sample_endpoint.owner.active &&
+          !g_sample1_active && !g_state.sample_flush_pending, "discard unpublished SAMPLE-1 owner");
+    check_fixed_storage();
+
+    command(controller_role, "\"event\":\"role_set\"");
+    check(g_state.stack_initialized && g_state.role == ROLE_CONTROLLER &&
+          g_state.active_profile == lookup_profile("retry-2") && g_state.local_node_id == 10U &&
+          g_state.handshake_scratch_slots == 1U && g_provider == provider, "publish fixed settings");
+    check_profile("retry-2", 20U, 1U, ROLE_CONTROLLER);
+    command(controller_role, "\"reason\":\"already-initialized\"");
+}
+#endif
 
 static void check_entropy(test_entropy_input input, const char *metrics)
 {
@@ -207,8 +370,14 @@ void app_main(void)
     check_entropy(USE_CONSTANT_SAMPLES,
                   "\"unique_byte_values\":1,\"minimum_bucket_count\":0,"
                   "\"maximum_bucket_count\":4096,\"chi_square_x1000\":1044480000,");
+#ifdef DMP_QUAL_FIXED_RETRY2_CONTROLLER
+    check_profile("retry-2", 20U, 1U, ROLE_CONTROLLER);
+    const uint32_t fragmented_count = 4U;
+#else
     check_profile("multi-peer", 35U, 1U, ROLE_PEER);
-    check(service2_frame_count(219U) == 1U && service2_frame_count(220U) == 2U,
+    const uint32_t fragmented_count = 2U;
+#endif
+    check(service2_frame_count(219U) == 1U && service2_frame_count(220U) == fragmented_count,
           "effective DATA geometry survives workspace clearing");
     command("PEER 02:00:00:00:00:01 99",
             "\"reason\":\"peer-node-mismatch\",\"expected_node_id\":20");

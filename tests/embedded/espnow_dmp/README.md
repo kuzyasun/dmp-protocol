@@ -23,6 +23,34 @@ configuring new and existing build directories.
 > this qualification target are fixed and public. They are strictly for automated test
 > validation and MUST NOT be used in production firmware.
 
+### Fixed retry-2 controller
+
+The default build accepts both profiles and both roles. To build a fixed retry-2
+controller from the repository root, run:
+
+```text
+eim run "idf.py -C tests/embedded/espnow_dmp -B build/espnow-fixed-retry2-s3 -DIDF_TARGET=esp32s3 -DDMP_QUAL_FIXED_RETRY2_CONTROLLER=ON build" v6.1
+```
+
+Use `-DIDF_TARGET=esp32c3` and a separate build directory to build the C3 image.
+The fixed build accepts `PROFILE retry-2` and `ROLE controller retry-2 10 1`. It
+reports a peer capacity of one and uses the same session, peer registration,
+SEC-1 handshake and SAMPLE-1 setup commands. For the S3/C3 pair, restart and
+live epoch transition scripts, use the fixed S3 controller image and the
+default C3 peer image.
+
+`generate_profiles.py` validates the pinned manifest bytes and emits the fixed
+role's typed endpoint backing and initializer. The caller defines the backing
+object and supplies the admitted profile, transport, grant table, application
+hooks and SEC-1 admission arena. The backing has separate spans for four
+1,024-byte outgoing messages, four 1,024-byte cached results and one 1,024-byte
+partial receive. It also includes the admitted descriptor and metadata pools,
+Stream R buffers and SAMPLE-1 DATA staging. The qualifier uses its existing
+shared admission allocation and provider setup. Regenerate with
+`python tests/embedded/espnow_dmp/generate_profiles.py` and verify the checked-in
+inputs with the same command plus `--check`. The fixed ESP-IDF build runs that
+check automatically, including on incremental builds.
+
 ## 2. Partition Layout (4 MiB Flash)
 
 The partition table (`partitions.csv`) is calibrated to fit both ESP32-S3 and ESP32-C3

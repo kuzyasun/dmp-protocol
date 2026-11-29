@@ -24,7 +24,7 @@ from serial_dmp_common import (
     matches_sample_read_outcome,
     require_sample_read_identity,
     validate_nvs_check,
-    validate_ready_event,
+    validate_retry2_pair_ready_event,
 )
 from serial_dmp_restart import _open_serial_without_reset
 
@@ -210,7 +210,7 @@ def _ready_without_reset(
 ) -> dict[str, Any]:
     start = device.event_count
     device.send_command("INFO")
-    ready = validate_ready_event(
+    ready = validate_retry2_pair_ready_event(
         device.wait_for_event(
             lambda event: event.get("event") == "ready" and event.get("target") == target,
             timeout=timeout,
@@ -248,7 +248,7 @@ def _reboot_and_observe(
         start = device.event_count
         device.send_command("INFO")
         try:
-            ready = validate_ready_event(
+            ready = validate_retry2_pair_ready_event(
                 device.wait_for_event(
                     lambda event: event.get("event") == "ready" and event.get("target") == target,
                     timeout=min(1.0, max(0.1, deadline - time.monotonic())),

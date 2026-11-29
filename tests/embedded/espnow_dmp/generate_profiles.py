@@ -14,6 +14,7 @@ from validate_profile import validate_manifest_bytes  # noqa: E402
 DEPLOYMENTS = ROOT / "profiles/deployments"
 OUTPUT = Path(__file__).with_name("qualification_profiles.h")
 GEOMETRY_OUTPUT = Path(__file__).with_name("qualification_profile_geometry.py")
+FIXED_OUTPUT = Path(__file__).with_name("qualification_retry2_controller_storage.h")
 PROFILES = {
     "retry-2": "test-direct-sample-retry-2-nnpsk0.json",
     "multi-peer": "test-direct-multi-peer-nnpsk0.json",
@@ -46,6 +47,11 @@ def scalar(value):
     return value
 
 
+def endpoint_charges(document):
+    return next({item["component"]: item["count"] for item in role["charges"]}
+                for role in document["resources"] if role["role"] == "endpoint")
+
+
 def profile_rows(name, document, report):
     identity, binding, limits = (document[key] for key in ("identity", "binding", "limits"))
     services = sorted(document["services"], key=lambda service: service["id"])
@@ -55,8 +61,7 @@ def profile_rows(name, document, report):
     if (binding["kind"], binding["context"], binding["ttl"], security["mode"], security["noise_mode"]) != (
             "stream-r", "association", 0, "SEC-1", "NNpsk0") or len(peers) != limits["peers"]:
         raise ValueError(f"{name}: qualification requires a direct SEC-1 NNpsk0 deployment")
-    charges = {item["component"]: item["count"] for role in document["resources"]
-               if role["role"] == "endpoint" for item in role["charges"]}
+    charges = endpoint_charges(document)
     if (document["freshness"]["grant_nodes"] or document["freshness"]["tokens_per_association"]
             or any(service["freshness"] for service in services)):
         raise ValueError(f"{name}: qualification has no service-0 lease workload or slots")
@@ -72,6 +77,7 @@ def profile_rows(name, document, report):
         "origin_route": 0,
         "origin_ttl": binding["ttl"],
     }
+    fields["node_id"] = "{ " + ", ".join(map(scalar, (producer, peers[0]))) + " }"
     rows = [f'    {{ .name = "{name}",', f"       .producer = {producer}U,",
             "       .consumers = { " + ", ".join(map(scalar, peers)) + " },",
             "       .config = {", "           .sha256 = {"]
@@ -108,6 +114,118 @@ def profile_rows(name, document, report):
     return rows
 
 
+def fixed_controller_rows(document, report):
+    identity, binding, limits, security = (
+        document[key] for key in ("identity", "binding", "limits", "security")
+    )
+    producer = identity["sample_producer"]
+    consumers = [node for node in identity["nodes"] if node != producer]
+    if document["profile"]["id"] != "TEST-DIRECT-SAMPLE-RETRY-2" or document["sample"]["init_attempts"] != 2:
+        raise ValueError("fixed controller requires the two-attempt SAMPLE-1 retry-2 profile")
+    if producer != 10 or consumers != [20] or limits["peers"] != 1 or limits["fragments"] < 2:
+        raise ValueError("fixed retry-2 controller requires nodes 10 and 20 and reassembly")
+    if any(security[field] != 1 for field in
+           ("pending_per_pair", "active_per_pair", "draining_per_pair", "crypto_slots")):
+        raise ValueError("fixed retry-2 controller requires one pending, active and draining association and one crypto slot")
+
+    charges = endpoint_charges(document)
+    services = document["services"]
+    service2 = next(service for service in services if service["id"] == 2)
+    if (limits["message_bytes"], limits["chunk_bytes"], service2["data"]["max_bytes"]) != (1024, 64, 1024):
+        raise ValueError("fixed retry-2 pair requires 64-byte fragments and 1024-byte DATA")
+    best_effort = max((service["data"]["max_bytes"] for service in services
+                       if "best-effort" in service["data"]["modes"]), default=0)
+    core_mtu = max(binding["forward_mtu"], binding["return_mtu"])
+    if limits["data_completions_per_peer"] != 0 or not best_effort:
+        raise ValueError("fixed retry-2 controller requires SAMPLE-1 staging and no DATA completion pool")
+
+    peers = limits["peers"]
+    message_bytes = limits["message_bytes"]
+    encoded_mtu = binding["encoded_mtu"]
+
+    def span(count, stride):
+        size = count * stride
+        if not 0 < size <= 0xFFFFFFFF:
+            raise ValueError("fixed retry-2 controller has an invalid storage dimension")
+        return size
+
+    # Each pointer/length pair names a separate object. Public constants
+    # keep ABI-dependent metadata and identity state typed in the target compiler.
+    pools = (
+        ("peer_states", "dmp_endpoint_peer_state", peers, "peer_state_capacity"),
+        ("identity_slots", "dmp_identity_slot", span(peers, 2), "identity_capacity"),
+        ("senders", "dmp_reliability_sender_slot", limits["sender_slots"], "sender_capacity"),
+        ("sender_payload", "uint8_t", span(limits["sender_slots"], message_bytes), "sender_payload_capacity"),
+        ("results", "dmp_reliability_result_slot", charges["result"], "result_capacity"),
+        ("result_payload", "uint8_t", span(charges["result"], message_bytes), "result_payload_capacity"),
+        ("history", "dmp_reliability_history_slot", charges["history"], "history_capacity"),
+        ("history_metadata", "uint8_t", (charges["history"], "DMP_RELIABILITY_METADATA_BYTES"), "history_metadata_capacity"),
+        ("correlations", "dmp_reliability_correlation_slot", charges["correlation"], "correlation_capacity"),
+        ("correlation_metadata", "uint8_t", (charges["correlation"], "DMP_RELIABILITY_METADATA_BYTES"), "correlation_metadata_capacity"),
+        ("adapters", "dmp_reliability_adapter_slot", limits["adapter_slots"], "adapter_capacity"),
+        ("frames", "uint8_t", span(limits["adapter_slots"], encoded_mtu), "frame_capacity"),
+        ("stream_tx", "uint8_t", encoded_mtu, "stream_tx_capacity"),
+        ("stream_rx", "uint8_t", span(peers, report["derived"]["encoded_frame_bytes"]), "stream_rx_capacity"),
+        ("assemblies", "dmp_reassembly_slot", charges["assembly"], "assembly_capacity"),
+        ("tombstones", "dmp_reassembly_tombstone", charges["assembly_tombstone"], "tombstone_capacity"),
+        ("assembly_payload", "uint8_t", span(charges["assembly"], message_bytes), "assembly_payload_capacity"),
+        ("assembly_metadata", "uint8_t", (charges["assembly"], "DMP_REASSEMBLY_METADATA_BYTES"), "assembly_metadata_capacity"),
+        ("fragment_message", "uint8_t", span(peers, best_effort), "fragment_message_capacity"),
+        ("fragment_frame", "uint8_t", core_mtu, "fragment_frame_capacity"),
+    )
+    rows = [
+        "/* Generated by generate_profiles.py from the validated retry-2 manifest. */",
+        "#ifndef DMP_QUALIFICATION_RETRY2_CONTROLLER_STORAGE_H",
+        "#define DMP_QUALIFICATION_RETRY2_CONTROLLER_STORAGE_H",
+        "",
+        '#include "dmp/endpoint.h"',
+        "",
+        f"#define QUAL_FIXED_RETRY2_CONTROLLER_NODE {producer}U",
+        f"#define QUAL_FIXED_RETRY2_CONTROLLER_PEERS {peers}U",
+        f'#define QUAL_FIXED_RETRY2_CONTROLLER_SCRATCH {security["crypto_slots"]}U',
+        f"#define QUAL_FIXED_RETRY2_CORE_MTU {core_mtu}U",
+        f"#define QUAL_FIXED_RETRY2_ENCODED_MTU {encoded_mtu}U",
+        "",
+    ]
+    declarations = []
+    for field, kind, count, _ in pools:
+        extent = scalar(count)
+        if isinstance(count, tuple):
+            slots, stride = count
+            rows.extend([f"_Static_assert({slots}U <= SIZE_MAX / {stride},",
+                         f'               "{field} storage overflows size_t");'])
+            extent = f"(size_t){slots}U * {stride}"
+        declarations.append(f"    {kind} {field}[{extent}];")
+    rows.extend(["", "typedef struct {", *declarations,
+        "} qual_retry2_controller_buffers;",
+        "",
+        "/* Bind caller-owned arrays. The caller supplies the admitted manifest,",
+        " * transport, immutable grants, application hooks and SEC-1 admission arena. */",
+        "static inline void qual_retry2_controller_storage_init(",
+        "    dmp_endpoint_storage *storage, qual_retry2_controller_buffers *backing)",
+        "{",
+        "    *storage = (dmp_endpoint_storage){",
+        "        .framing_mode = DMP_ENDPOINT_FRAMING_STREAM_R,",
+        "        .context = {",
+        f'            .local = {{ .namespace_id = {identity["namespace"]}U, .origin_id = {producer}U }},',
+        f'            .peer = {{ .namespace_id = {identity["namespace"]}U, .origin_id = {consumers[0]}U }},',
+        "            .security = 1U,",
+        "        },",
+        f'        .handshake_max_pending = {span(peers, security["pending_per_pair"])}U,',
+        "        .handshake_max_scratch = QUAL_FIXED_RETRY2_CONTROLLER_SCRATCH,",
+        f'        .handshake_global_work = {security["global_crypto_ms_per_window"]}U,',
+        f'        .handshake_ingress_work = {security["ingress_packets_per_window"]}U,',
+    ])
+    for field, kind, _, capacity in pools:
+        rows.append(f"        .{field} = backing->{field},")
+        size = f"sizeof(backing->{field})"
+        if kind != "uint8_t":
+            size += f" / sizeof(backing->{field}[0])"
+        rows.append(f"        .{capacity} = {size},")
+    rows.extend(["    };", "}", "", "#endif", ""])
+    return rows
+
+
 def outputs():
     digests = json.loads((DEPLOYMENTS / "digests.json").read_bytes())["manifests"]
     rows = ["/* Generated by generate_profiles.py from validated deployment manifests. */",
@@ -117,12 +235,19 @@ def outputs():
                 "SERVICE2_ONE_FRAME_BYTES = {"]
     for name, filename in PROFILES.items():
         document, report = validate_manifest_bytes((DEPLOYMENTS / filename).read_bytes(), digests[filename])
+        if name == "retry-2":
+            fixed = fixed_controller_rows(document, report)
+        else:
+            rows.append("#ifndef DMP_QUAL_FIXED_RETRY2_CONTROLLER")
         rows.extend(profile_rows(name, document, report))
+        if name != "retry-2":
+            rows.append("#endif")
         maximum = report["derived"]["data_geometry"]["2"]["forward_one_frame_bytes"]
         geometry.append(f'    "{name}": {maximum},')
     rows.extend(["};", "", "#endif", ""])
     geometry.extend(["}", ""])
-    return {OUTPUT: "\n".join(rows), GEOMETRY_OUTPUT: "\n".join(geometry)}
+    return {OUTPUT: "\n".join(rows), GEOMETRY_OUTPUT: "\n".join(geometry),
+            FIXED_OUTPUT: "\n".join(fixed)}
 
 
 def main():
@@ -138,6 +263,8 @@ def main():
             path.write_text(generated, encoding="utf-8", newline="\n")
     if stale:
         print("stale qualification profile inputs: " + ", ".join(stale), file=sys.stderr)
+        print("Run python tests/embedded/espnow_dmp/generate_profiles.py to regenerate.",
+              file=sys.stderr)
     return int(bool(stale))
 
 

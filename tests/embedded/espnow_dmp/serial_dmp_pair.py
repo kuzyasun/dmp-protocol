@@ -41,7 +41,7 @@ from serial_dmp_common import (
     validate_nvs_check,
     validate_resources_event,
     validate_entropy_diagnostic_event,
-    validate_ready_event,
+    validate_retry2_pair_ready_event,
     wait_for_handshake_start,
     wait_for_handshake_pair,
 )
@@ -88,7 +88,7 @@ def validate_dmp_pair_events(
         matches = [e for e in by_side[side] if e.get("event") == "ready"]
         if not matches:
             raise DmpTestError(f"{side.upper()} did not report ready")
-        return validate_ready_event(matches[-1], target)
+        return validate_retry2_pair_ready_event(matches[-1], target)
 
     s3_ready = get_first_ready("s3", "esp32s3")
     c3_ready = get_first_ready("c3", "esp32c3")
