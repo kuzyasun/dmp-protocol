@@ -35,6 +35,34 @@ jobs:
         run: ctest --test-dir build/host --output-on-failure
       - name: Check core allocator symbols
         run: python tools/check_core_allocators.py build/host/libdmp.a --nm nm
+      - name: Check default archive omits handshake plaintext capture
+        run: |
+          set -o pipefail
+          nm --defined-only --extern-only build/host/libdmp.a | awk '
+            $NF == "dmp_hs_size" { handshake = 1 }
+            $NF == "dmp_hs_copy_accepted" { capture = 1 }
+            END { exit !(handshake && !capture) }
+          '
+      - name: Check out the pinned handshake test backend
+        uses: actions/checkout@v4
+        with:
+          repository: esphome-libs/libsodium
+          ref: 40c22448d6e8f42be56c45f739b52a5c8d21c8ca
+          path: build/capture-sodium
+          submodules: true
+          persist-credentials: false
+      - name: Run handshakes with and without test capture
+        run: |
+          set -euo pipefail
+          sodium="$GITHUB_WORKSPACE/build/capture-sodium"
+          test "$(git -C "$sodium" rev-parse HEAD)" = 40c22448d6e8f42be56c45f739b52a5c8d21c8ca
+          test "$(git -C "$sodium/libsodium" rev-parse HEAD)" = d24faf56214469b354b01c8ba36257e04737101e
+          (cd "$sodium" && sh patches/apply.sh)
+          cmake -S . -B build/capture -DCMAKE_BUILD_TYPE=Release -DDMP_SODIUM_SOURCE_DIR="$sodium"
+          cmake --build build/capture --parallel --target dmp_test_handshake dmp_test_handshake_capture
+          for scenario in handshake handshake_shared handshake_capture handshake_capture_shared; do
+            ctest --test-dir build/capture --output-on-failure --no-tests=error -R "^security[.]$scenario$"
+          done
       - name: Check unoptimized NONE-only link and admission
         run: |
           cmake -S . -B build/none-debug -DCMAKE_C_COMPILER=gcc -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_FLAGS_DEBUG="-O0 -g"

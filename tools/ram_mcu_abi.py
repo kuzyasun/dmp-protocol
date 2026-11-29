@@ -138,7 +138,7 @@ def main():
     parser.add_argument("--output", required=True)
     parser.add_argument("--work", required=True)
     parser.add_argument("--cc", default="")
-    parser.add_argument("--test-apis", choices=("0", "1"), default="1")
+    parser.add_argument("--test-apis", choices=("0", "1"), default="0")
     parser.add_argument("--shared-admission-only", choices=("0", "1"), default="0")
     args = parser.parse_args()
     flags = MCU_FLAGS + [

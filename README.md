@@ -57,6 +57,13 @@ Compactness, low memory use and reduced airtime are design goals. Whether this c
 
 ## Existing fixture checks
 
+Host and ESP-IDF DMP libraries omit private handshake plaintext capture.
+With the [pinned backend prepared](tests/provider/README.md#reproduce-on-a-host),
+configure with `-DDMP_SODIUM_SOURCE_DIR=<absolute-path>` to include the real
+handshake tests. The `security.handshake_capture` and
+`security.handshake_capture_shared` cases enable capture in their dedicated
+test executable.
+
 Run from this repository root with Node.js:
 
 ```text

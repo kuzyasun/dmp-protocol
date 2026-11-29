@@ -28,9 +28,9 @@
  * borrows into the owner, valid until that attempt's corresponding output is
  * replaced/invalidated or the owner is cleaned up. After AEAD the window is
  * rechecked and marked in that same call; this module does not take a lock.
- * The last sealed frame and the last accepted plaintext are attempt-owned and are
- * replaced by the next seal or accept. Protected receive uses those buffers
- * and does not allocate.
+ * The attempt retains the last sealed frame until the next seal. Protected
+ * receive uses bounded storage without allocating. The dedicated capture test
+ * also retains the last accepted plaintext until the next accept.
  * SEC-1 requires a nonzero locally unique receive CID and does not define
  * the allocator; this module uses a caller-configured counter that skips
  * 0 and values already retained. A work unit is one charged ingress or
@@ -46,9 +46,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Direct compiler builds use the same default as the CMake owners. */
+/* The dedicated handshake capture test opts in explicitly. */
 #ifndef DMP_ENABLE_TEST_APIS
-#define DMP_ENABLE_TEST_APIS 1
+#define DMP_ENABLE_TEST_APIS 0
 #endif
 #ifndef DMP_HS_SHARED_ADMISSION_ONLY
 #define DMP_HS_SHARED_ADMISSION_ONLY 0

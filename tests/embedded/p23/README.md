@@ -25,9 +25,9 @@ eim run "python -B tests/embedded/p23/run_qemu.py build/p23-s3-direct esp32s3 di
 ```
 
 Use a separate build directory for each `esp32s3` or `esp32c3` and
-`direct-nnpsk0` or `radio-xx` combination. For an A/B pair use a separate
-directory and set `-DDMP_ENABLE_TEST_APIS=OFF` for DIRECT-1 capture removal or
-`-DDMP_ENABLE_ENDPOINT_STREAM_R=OFF` for RADIO-1 Packet-only. Pass the same
+`direct-nnpsk0` or `radio-xx` combination. Both profiles omit private handshake
+plaintext capture. For a RADIO-1 Packet-only comparison, set
+`-DDMP_ENABLE_ENDPOINT_STREAM_R=OFF` in a separate build. Pass the same
 configuration arguments to `size`, `size-components` and `size-files`.
 Keep the application `.bin`, ELF, map, `sdkconfig`, dependency lock and run
 log for each image. Use `--emulator` to specify the Espressif QEMU executable

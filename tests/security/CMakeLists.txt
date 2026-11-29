@@ -44,8 +44,11 @@ if(NOT _checked_result EQUAL 0)
     message(FATAL_ERROR "Checked backend preparation failed: ${_checked_output}${_checked_error}")
 endif()
 
-add_subdirectory("${DMP_SODIUM_SOURCE_DIR}"
-    "${CMAKE_CURRENT_BINARY_DIR}/sodium-import" EXCLUDE_FROM_ALL)
+# The opt-in Noise experiments have already imported this pinned source tree.
+if(NOT DMP_NOISE_EXPERIMENTS)
+    add_subdirectory("${DMP_SODIUM_SOURCE_DIR}"
+        "${CMAKE_CURRENT_BINARY_DIR}/sodium-import" EXCLUDE_FROM_ALL)
+endif()
 get_target_property(_sodium_sources sodium SOURCES)
 list(TRANSFORM _sodium_sources PREPEND "${DMP_SODIUM_SOURCE_DIR}/")
 foreach(_file core utils)
@@ -121,20 +124,35 @@ add_custom_command(OUTPUT "${_fixture_header}"
     DEPENDS "${PROJECT_SOURCE_DIR}/tests/provider/generate_noise_fixture_header.py"
         "${PROJECT_SOURCE_DIR}/docs/DMP_v2_Security_Test_Vectors.json"
     VERBATIM)
+add_custom_target(dmp_security_fixture DEPENDS "${_fixture_header}")
 
-add_executable(dmp_test_handshake test_handshake.c "${_fixture_header}")
-target_include_directories(dmp_test_handshake PRIVATE
-    "${PROJECT_SOURCE_DIR}/src/security" "${CMAKE_CURRENT_BINARY_DIR}")
-dmp_link_rescan(dmp_test_handshake libdmp dmp_p01b_noise dmp_p01b_sodium)
-set_target_properties(dmp_test_handshake PROPERTIES
-    C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
-dmp_strict_target(dmp_test_handshake)
+add_executable(dmp_test_handshake test_handshake.c)
+# The replay-capture cases use a separate handshake object with capture enabled.
+# Its definitions satisfy the handshake references before the archive is scanned.
+add_executable(dmp_test_handshake_capture test_handshake.c
+    "${PROJECT_SOURCE_DIR}/src/security/handshake.c")
+target_compile_definitions(dmp_test_handshake_capture PRIVATE DMP_ENABLE_TEST_APIS=1)
+foreach(_target IN ITEMS dmp_test_handshake dmp_test_handshake_capture)
+    add_dependencies(${_target} dmp_security_fixture)
+    target_include_directories(${_target} PRIVATE
+        "${PROJECT_SOURCE_DIR}/src/security" "${CMAKE_CURRENT_BINARY_DIR}")
+    dmp_link_rescan(${_target} libdmp dmp_p01b_noise dmp_p01b_sodium)
+    set_target_properties(${_target} PROPERTIES
+        C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+    dmp_strict_target(${_target})
+endforeach()
 add_test(NAME security.handshake_shared COMMAND dmp_test_handshake shared)
 set_tests_properties(security.handshake_shared PROPERTIES
     TIMEOUT 60 LABELS "handshake;shared-admission")
+add_test(NAME security.handshake_capture_shared COMMAND dmp_test_handshake_capture capture-shared)
+set_tests_properties(security.handshake_capture_shared PROPERTIES
+    TIMEOUT 60 LABELS "handshake;shared-admission;test-api")
 if(DMP_HS_SHARED_ADMISSION_ONLY)
     return()
 endif()
+add_test(NAME security.handshake_capture COMMAND dmp_test_handshake_capture capture)
+set_tests_properties(security.handshake_capture PROPERTIES
+    TIMEOUT 60 LABELS "handshake;test-api")
 add_test(NAME security.handshake COMMAND dmp_test_handshake)
 set_tests_properties(security.handshake PROPERTIES
     TIMEOUT 60 LABELS "handshake")
@@ -191,7 +209,8 @@ add_custom_command(OUTPUT "${_recovery_header}"
         "${PROJECT_SOURCE_DIR}/docs/DMP_v2_Recovery_Test_Vectors.json"
         "${PROJECT_SOURCE_DIR}/docs/DMP_v2_Security_Test_Vectors.json"
     VERBATIM)
-add_executable(dmp_test_provider test_provider.c "${_fixture_header}" "${_recovery_header}")
+add_executable(dmp_test_provider test_provider.c "${_recovery_header}")
+add_dependencies(dmp_test_provider dmp_security_fixture)
 target_include_directories(dmp_test_provider PRIVATE
     "${PROJECT_SOURCE_DIR}/src/security" "${CMAKE_CURRENT_BINARY_DIR}")
 dmp_link_rescan(dmp_test_provider libdmp dmp_p01b_noise dmp_p01b_sodium)
@@ -209,7 +228,8 @@ if(TARGET dmp_test_endpoint)
 endif()
 
 add_executable(dmp_test_endpoint_sec
-    "${PROJECT_SOURCE_DIR}/tests/endpoint/test_endpoint_sec.c" "${_fixture_header}")
+    "${PROJECT_SOURCE_DIR}/tests/endpoint/test_endpoint_sec.c")
+add_dependencies(dmp_test_endpoint_sec dmp_security_fixture)
 # Use the active deployment's SAMPLE-1 initialization budget in protected
 # endpoint regressions too; changing the manifest reconfigures this target.
 set(_sample_manifest "${PROJECT_SOURCE_DIR}/profiles/deployments/direct-nnpsk0.json")
@@ -329,7 +349,8 @@ add_test(NAME endpoint.sample_retry_exhaustion
 set_tests_properties(endpoint.sample_retry_exhaustion PROPERTIES
     TIMEOUT 30 LABELS "endpoint;sample1;manifest")
 add_executable(dmp_test_endpoint_sec_sample_retry
-    "${PROJECT_SOURCE_DIR}/tests/endpoint/test_endpoint_sec.c" "${_fixture_header}")
+    "${PROJECT_SOURCE_DIR}/tests/endpoint/test_endpoint_sec.c")
+add_dependencies(dmp_test_endpoint_sec_sample_retry dmp_security_fixture)
 target_include_directories(dmp_test_endpoint_sec_sample_retry PRIVATE
     "${PROJECT_SOURCE_DIR}/src/security"
     "${PROJECT_SOURCE_DIR}/tests/endpoint"

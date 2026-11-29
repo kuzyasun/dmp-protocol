@@ -3189,6 +3189,17 @@ done:
     return passed && !port.nonzero_release;
 }
 
+#if DMP_ENABLE_TEST_APIS
+static int replay_capture_matches(const dmp_hs *hs, uint8_t expected)
+{
+    uint8_t accepted[4];
+    size_t accepted_len = 0U;
+
+    return dmp_hs_copy_accepted(hs, 0U, accepted, sizeof accepted, &accepted_len) &&
+           accepted_len == 1U && accepted[0] == expected;
+}
+#endif
+
 static int test_replay_window(dmp_hs_admission *init_owner, dmp_hs_admission *resp_owner)
 {
     const noise_fixture_probe_fixture_t *fixture = find_fixture("nnpsk0");
@@ -3232,14 +3243,9 @@ static int test_replay_window(dmp_hs_admission *init_owner, dmp_hs_admission *re
         goto done;
     }
 #if DMP_ENABLE_TEST_APIS
-    {
-        uint8_t accepted[4];
-        size_t accepted_len = 0U;
-        if (!dmp_hs_copy_accepted(env.responder, 0U, accepted, sizeof accepted, &accepted_len) ||
-            accepted_len != 1U || accepted[0] != (uint8_t)'L') {
-            fprintf(stderr, "reordered application capture did not match the payload\n");
-            goto done;
-        }
+    if (!replay_capture_matches(env.responder, (uint8_t)'L')) {
+        fprintf(stderr, "reordered application capture did not match the payload\n");
+        goto done;
     }
 #endif
     if (offer_frame(env.responder, high, high_len, ID_INIT, ID_RESP, NN_EPOCH_I) != DMP_HS_DROPPED ||
@@ -3247,6 +3253,12 @@ static int test_replay_window(dmp_hs_admission *init_owner, dmp_hs_admission *re
         fprintf(stderr, "in-window replay was decrypted again\n");
         goto done;
     }
+#if DMP_ENABLE_TEST_APIS
+    if (!replay_capture_matches(env.responder, (uint8_t)'L')) {
+        fprintf(stderr, "in-window replay changed the captured payload\n");
+        goto done;
+    }
+#endif
     for (guard = 0U; guard < 80U && dmp_hs_next_pn(env.initiator, index) <= 65U; ++guard) {
         if (dmp_hs_emit_application(env.initiator, index, (const uint8_t *)"x", 1U) != DMP_HS_OK ||
             !copy_protected(env.initiator, index, extra, sizeof(extra), &extra_len) ||
@@ -3262,6 +3274,12 @@ static int test_replay_window(dmp_hs_admission *init_owner, dmp_hs_admission *re
         fprintf(stderr, "PN behind W was accepted\n");
         goto done;
     }
+#if DMP_ENABLE_TEST_APIS
+    if (!replay_capture_matches(env.responder, (uint8_t)'x')) {
+        fprintf(stderr, "out-of-window replay changed the captured payload\n");
+        goto done;
+    }
+#endif
     passed = 1;
 
 done:
@@ -4146,12 +4164,38 @@ static int test_shared_composition(void)
     return g_failures == 0 ? 0 : 1;
 }
 
+#if DMP_ENABLE_TEST_APIS
+static int test_replay_capture(int shared)
+{
+    dmp_hs_admission *init_owner = NULL;
+    dmp_hs_admission *resp_owner = NULL;
+
+    if (!shared || (setup_admission(&init_owner, 4U, 2U, 100U, 100U) &&
+                    setup_admission(&resp_owner, 4U, 2U, 100U, 100U))) {
+        expect_case("application-replay-capture", test_replay_window(init_owner, resp_owner));
+    } else {
+        expect_case("capture-admission-setup", 0);
+    }
+    free(resp_owner);
+    free(init_owner);
+    return g_failures == 0 ? 0 : 1;
+}
+#endif
+
 int main(int argc, char **argv)
 {
     if ((argc == 2 && strcmp(argv[1], "shared") == 0) ||
         (argc == 1 && DMP_HS_SHARED_ADMISSION_ONLY)) {
         return test_shared_composition();
     }
+#if DMP_ENABLE_TEST_APIS
+    if (argc == 2 && strcmp(argv[1], "capture-shared") == 0) {
+        return test_replay_capture(1);
+    }
+    if (argc == 2 && strcmp(argv[1], "capture") == 0 && !DMP_HS_SHARED_ADMISSION_ONLY) {
+        return test_replay_capture(0);
+    }
+#endif
     if (DMP_HS_SHARED_ADMISSION_ONLY) {
         fprintf(stderr, "this handshake binary supports only the shared-admission cases\n");
         return 2;
@@ -4162,6 +4206,10 @@ int main(int argc, char **argv)
         if (!passed) fprintf(stderr, "real-transport-snapshot failed\n");
         if (!late_active) fprintf(stderr, "late-active-transport-completion failed\n");
         return passed && late_active ? 0 : 1;
+    }
+    if (argc != 1) {
+        fprintf(stderr, "unknown handshake test case\n");
+        return 2;
     }
     expect_case("nn-candidate", test_nn_candidate());
     expect_case("preread-conflict", test_preread_and_conflict());

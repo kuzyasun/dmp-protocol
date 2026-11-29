@@ -1,7 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(dmp LANGUAGES C)
 
-option(DMP_ENABLE_TEST_APIS "Retain the private handshake plaintext inspection API" ON)
 option(DMP_HS_SHARED_ADMISSION_ONLY "Require an external admission registry for SEC-1 handshakes" OFF)
 option(DMP_ENABLE_ENDPOINT_STREAM_R "Support Stream R binding at the endpoint" ON)
 
@@ -24,7 +23,6 @@ set_target_properties(libdmp PROPERTIES OUTPUT_NAME dmp
     C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 target_compile_features(libdmp PUBLIC c_std_11)
 target_compile_definitions(libdmp PUBLIC
-    DMP_ENABLE_TEST_APIS=$<BOOL:${DMP_ENABLE_TEST_APIS}>
     DMP_HS_SHARED_ADMISSION_ONLY=$<BOOL:${DMP_HS_SHARED_ADMISSION_ONLY}>)
 target_compile_definitions(libdmp PRIVATE
     DMP_ENABLE_ENDPOINT_STREAM_R=$<BOOL:${DMP_ENABLE_ENDPOINT_STREAM_R}>)
