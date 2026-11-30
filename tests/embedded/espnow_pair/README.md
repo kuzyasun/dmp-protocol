@@ -30,7 +30,7 @@ directory. In PowerShell, set the extra defaults for this invocation and then
 build:
 
 ```powershell
-eim run "idf.py -C tests/embedded/espnow_pair -B build/espnow-pair-esp32c3-uart0-bridge -D IDF_TARGET=esp32c3 -D DMP_PAIR_C3_UART0_CONSOLE=1 build"
+eim run "idf.py -C tests/embedded/espnow_pair -B build/espnow-pair-esp32c3-uart0-bridge -D IDF_TARGET=esp32c3 -D DMP_PAIR_C3_UART0_CONSOLE=1 build" v6.1
 ```
 
 The UART0 variant uses the same app, ESP-NOW channel, and coredump partition as
@@ -48,8 +48,8 @@ Run from the repository root with ESP-IDF 6.1 selected by EIM. The two targets
 must use different build directories.
 
 ```powershell
-eim run "idf.py -C tests/embedded/espnow_pair -B build/espnow-pair-esp32s3 -DIDF_TARGET=esp32s3 build"
-eim run "idf.py -C tests/embedded/espnow_pair -B build/espnow-pair-esp32c3 -DIDF_TARGET=esp32c3 build"
+eim run "idf.py -C tests/embedded/espnow_pair -B build/espnow-pair-esp32s3 -DIDF_TARGET=esp32s3 build" v6.1
+eim run "idf.py -C tests/embedded/espnow_pair -B build/espnow-pair-esp32c3 -DIDF_TARGET=esp32c3 build" v6.1
 ```
 
 The image selects the native USB Serial/JTAG console, a fixed 2.4 GHz channel
@@ -65,22 +65,18 @@ disabled. This is a test-image layout, not a DMP product partition contract.
 ## Prepare the pair
 
 Before writing an image, identify each target and read its flash size. The
-build selects a 4 MiB layout. Stop if the chip does not match its selected
-image or its flash is smaller than 4 MiB. On 2026-10-16 the verified bench
-mapping is S3 on COM37 and native USB Serial/JTAG C3 boards on COM36, COM38,
-and COM40. COM35 is disconnected. COM40 was identified as ESP32-C3 rev 0.4,
-MAC `94:a9:90:7b:ef:00`, with 4 MiB flash. Recheck chip identity and flash size
-whenever USB port assignments change.
-
-The one-time full-flash erase authorized for the earlier bench setup is
-complete; it does not apply to replacement devices. Do not run `erase-flash`
-for this test. Program only the selected board with its matching test image:
+build selects a 4 MiB layout; stop if a chip does not match its selected image
+or has less than 4 MiB of flash. Re-verify chip identity and flash capacity
+whenever USB serial port assignments change, and do not run `erase-flash`
+unless explicitly re-initializing a board. Program each attached board with its
+matching target image (substituting your local serial ports for `COM37`,
+`COM36`, `COM38`, and `COM40` below):
 
 ```powershell
-eim run "idf.py -C tests/embedded/espnow_pair -B build/espnow-pair-esp32s3 -p COM37 flash"
-eim run "idf.py -C tests/embedded/espnow_pair -B build/espnow-pair-esp32c3 -p COM36 flash"
-eim run "idf.py -C tests/embedded/espnow_pair -B build/espnow-pair-esp32c3 -p COM38 flash"
-eim run "idf.py -C tests/embedded/espnow_pair -B build/espnow-pair-esp32c3 -p COM40 flash"
+eim run "idf.py -C tests/embedded/espnow_pair -B build/espnow-pair-esp32s3 -p COM37 flash" v6.1
+eim run "idf.py -C tests/embedded/espnow_pair -B build/espnow-pair-esp32c3 -p COM36 flash" v6.1
+eim run "idf.py -C tests/embedded/espnow_pair -B build/espnow-pair-esp32c3 -p COM38 flash" v6.1
+eim run "idf.py -C tests/embedded/espnow_pair -B build/espnow-pair-esp32c3 -p COM40 flash" v6.1
 ```
 
 The Python runner leaves DTR and RTS inactive so opening the USB ports does not

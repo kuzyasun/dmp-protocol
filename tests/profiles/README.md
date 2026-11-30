@@ -1,4 +1,4 @@
-# P02 manifest validator tests
+# Manifest and deployment validator tests
 
 Run the standard-library suite from the repository root:
 

@@ -62,7 +62,9 @@ The binding must actually provide those bounds and feedback receive opportunitie
 
 The two forward-delay terms follow from R4's arrival-based timer. Let `tL` be the burst's last local transmission completion. If only its last slice survives, first admission can occur at `tL + forward_delay`; the collection timer then adds `burst_span + forward_delay + feedback_guard`, followed by feedback transmission and return delivery. A validator MUST use this bound rather than assume that the collection timer started at the sender's first transmission. At an equal deadline, process an already available valid terminal event or feedback before scheduling a timeout probe; otherwise reserve a positive scheduler margin in `response_timeout`.
 
-For a relayed path, validate recovery against the configured per-hop cooldown, forward-count, expiry and airtime limits under the binding's stated delay/duplication model. Each intended repair/probe forwarding opportunity must occur after that key's cooldown and within its remaining count/lifetime/airtime budget; delay source scheduling when necessary and include that delay in the admitted burst/horizon bounds. Use arrival-time bounds at each relay, not only origin transmission spacing. `max_bursts` already includes the initial burst, and one slice need not occur in every repair. Additional lower-binding duplicates can consume forwarding opportunities, so neither `1 + max_bursts` nor one end-to-end cooldown inequality is a universal sufficient count/schedule rule. A manifest claiming those recovery opportunities MUST supply a checkable schedule/budget envelope; reject a contradictory one. Loss or hostile traffic beyond that envelope can still exhaust relay budgets under main §10.4; this is not a delivery guarantee.
+For a relayed path, validate recovery against the configured per-hop cooldown, forward-count, expiry and airtime limits under the binding's stated delay/duplication model. Each intended repair/probe forwarding opportunity must occur after that key's cooldown and within its remaining count/lifetime/airtime budget; delay source scheduling when necessary and include that delay in the admitted burst/horizon bounds. Use arrival-time bounds at each relay, not only origin transmission spacing.
+
+`max_bursts` already includes the initial burst, and one slice need not occur in every repair. Additional lower-binding duplicates can consume forwarding opportunities, so neither `1 + max_bursts` nor one end-to-end cooldown inequality is a universal sufficient count/schedule rule. A manifest claiming those recovery opportunities MUST supply a checkable schedule/budget envelope; reject a contradictory one. Loss or hostile traffic beyond that envelope can still exhaust relay budgets under main §10.4; this is not a delivery guarantee.
 
 Size frames for worst permitted PN and fragment-index encoding before admitting a transfer, including the complete protected status/receipt on the return path. A status is unfragmented and MUST fit the return MTU. Reserve sender storage, whole receive assembly, metadata/retention records and bounded control buffers before their respective admission. One application assembly per peer can suffice. Feedback bypasses the application stop-and-wait gate but obeys control quotas, scheduling fairness and rate/airtime limits. It must not borrow the only resource needed to authenticate an incoming receipt.
 
@@ -88,6 +90,27 @@ A receiver that never admitted any slice and has no accepted/rejected record may
 
 Store the full original logical data until final acceptance or termination. A zero bit in feedback does not permit freeing a slice. Re-protect retries with a fresh PN, preserve immutable metadata and account for header-length growth. Never resend cached ciphertext as a logical retry. Feedback cannot reset send_horizon, result deadline, counters or association limits. After terminal state, late feedback is dropped; main request/result tombstones and application lookup govern late results.
 
+```mermaid
+%%{init: {'sequence': {'actorMargin': 95, 'messageMargin': 38}}}%%
+sequenceDiagram
+    participant S as Sender
+    participant R as Receiver
+    S->>R: Slices 0, 1 (arm collection timer)
+    S--xR: Slice 2 lost
+    S->>R: Slices 3..5
+    S--xR: Slice 6 lost
+    S->>R: Slice 7 (start response_timeout)
+    Note over R: Collection timer expires
+    R->>S: FRAG_STATUS (missing mask = 0x00000044)
+    S->>R: Repair Slices 2, 6 (fresh PN in SEC-1)
+    opt Feedback or ACK lost
+        Note over S: response_timeout expires
+        S->>R: Probe: resend Slice N-1 (index 7)
+    end
+    Note over R: Assembly validated & accepted once
+    R->>S: ACK or immediate RSP/ERR
+```
+
 ## R6. Loss cases and examples
 
 | Fault | Required outcome |
@@ -110,7 +133,7 @@ Illustrative direct protected status before encryption, with own SEQ=9, cipher=1
 \________ header (AAD) _______/   plaintext mask
 ```
 
-SECURITY_DESC uses the existing cipher/CID/PN layout; extension tag `05`, length `01`, value `05` is REPLY_TO. The complete frame replaces plaintext with four ciphertext bytes and appends the existing 16-byte AEAD tag: 30 bytes with these one-byte counters, excluding the binding. The above is a canonical header/plaintext example, **not** a complete authenticated frame or reusable nonce/key vector. Generate protected vectors through the SEC-1 fixture harness before implementation conformance is claimed.
+SECURITY_DESC uses the existing cipher/CID/PN layout; extension tag `05`, length `01`, value `05` is REPLY_TO. The complete frame replaces plaintext with four ciphertext bytes and appends the existing 16-byte AEAD tag: 30 bytes with these one-byte counters, excluding the binding. The above is a canonical header/plaintext example, **not** a complete authenticated frame or reusable nonce/key vector. Full authenticated vectors and negative mutations are published in [DMP_v2_Recovery_Test_Vectors.json](DMP_v2_Recovery_Test_Vectors.json).
 
 Mask boundary examples: N=2, missing index0 -> `01 00 00 00`; N=32, missing index31 -> `00 00 00 80`. Reject N=2 with `04 00 00 00` (out of range), `03 00 00 00` (all missing), any zero mask, and payload sizes other than four. Reject ACK_REQ, FRAG, DESC, STATUS, FRESHNESS, missing reference, wrong association/service, unsupported mode and a reference to an ineligible/unfragmented/terminal message.
 
@@ -118,6 +141,6 @@ If data-frame cost is F and status cost is B, repairing two of eight equal-size 
 
 ## R7. Implementation verification
 
-The [implementation plan](../dev/DMP_Implementation_Plan.md) schedules canonical protected vectors, parser checks, a deterministic loss/state simulator, profile validation, two-endpoint interoperability and equivalent-workload benchmarks. Existing SEC-1 vectors cover their published subset only; they do not prove this state machine or the new control type. Required tests include the R6 table, full initial loss, delayed snapshots during transmission, no feedback storm, tombstone pressure, result-vs-status races, PN/SEQ boundaries, mismatched service/association, relays with cooldown, expiry, ACL/freshness failures and unavailable receive slots. Release requires independent implementation evidence.
+Conformance verification covers canonical protected vectors, parser checks, deterministic loss/state simulation, profile validation, two-endpoint interoperability, and equivalent-workload benchmarks. General SEC-1 bootstrap/transport vectors cover their published subset only and do not substitute for TYPE 8 recovery checks. Required cases include the R6 table, full initial loss, delayed snapshots during transmission, no feedback storm, tombstone pressure, result-vs-status races, PN/SEQ boundaries, mismatched service/association, relays with cooldown, expiry, ACL/freshness failures, and unavailable receive slots.
 
 Design precedents: [SCHC ACK-on-Error, RFC 8724](https://www.rfc-editor.org/rfc/rfc8724.html#section-8.4.3), [CoAP Q-Block, RFC 9177](https://www.rfc-editor.org/rfc/rfc9177.html#section-5). Their wire formats are not DMP modes.

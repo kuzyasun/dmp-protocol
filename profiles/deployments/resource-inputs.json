@@ -2,9 +2,9 @@
   "scope": "Reviewed resource and provider inputs for DMP v2 Alpha (v2.0.0-alpha.1); not physical multi-peer qualification",
   "files": {
     "tests/provider/experiment_manifest.json": "449e4bbbb9bc7dddebb2bb44316e4ff3c45ac1b17ecb7928c91594f4e1966090",
-    "dev/DMP_Footprint_Report.md": "afeb6493448e752c6ebb79a56bc67397871d00ddfde0b1de7d174544b578639d",
-    "dev/DMP_Noise_ADR.md": "e50c6cfaa39447ce03cd345a0d223748563c7c4b0ac56842573926ce991a2969",
-    "dev/DMP_Noise_Provider_Survey.md": "4a17366190ac6069e485260b4e7417913c923df33d01545763bf50efcecb7bf5"
+    "dev/DMP_Footprint_Report.md": "4a07b2cd639e5646681a75cd2abb2b88ccdab3a9269140885224a8481b5d8c3b",
+    "dev/DMP_Noise_ADR.md": "a50b21bf542a78c127d92f4333838d04f8c851ec6f530e6e3da729a8b1cdc4f6",
+    "dev/DMP_Noise_Provider_Survey.md": "83ad4e155922b37fb4ec59952ad06ddb7335bd9510aa558c7d45664dfa5e7732"
   },
   "hash_bytes": "Source text with CRLF replaced by LF; no other normalization. This is not PROFILE_HASH."
 }

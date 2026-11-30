@@ -1,7 +1,8 @@
-# Noise candidate experiments
+# Noise provider characterization suites
 
-These host-only tests characterize the controlled Noise-C candidate and its receive-PN, strict-DH and checked-entropy patches. They do not select
-a production provider or pass P01. Public fixture keys are test-only.
+These host tests verify the controlled `noise-c` fork and its explicit receive-PN,
+strict low-order DH, checked entropy, and bounded-arena patches in isolation from
+the full DMP endpoint. Public fixture keys are test-only.
 
 The submodule is the owner's fork of ESPHome Noise-C, pinned by the superproject
 gitlink. The original baseline is `44722c19f7795dd409b46728712067fac87ffc53`;
@@ -12,7 +13,7 @@ a patch ledger in `DMP_PATCHES.md`. Never use a floating branch for tests.
 
 `host_environment.c` checks C11 integer assumptions and CTest execution;
 `fixtures.sec1` runs the existing independent fixture verifier unchanged.
-Neither check satisfies P01. CMake 3.20+, a C11 compiler and Node.js are required:
+CMake 3.20+, a C11 compiler, and Node.js are required:
 
 ```text
 cmake -S . -B build/host -DDMP_BUILD_TESTS=ON
@@ -21,9 +22,9 @@ ctest --test-dir build/host --output-on-failure
 ```
 
 Multi-configuration generators need matching `--config Debug` / `-C Debug`.
-`DMP_BUILD_TESTS=OFF` configures no library or tests. The private
-`dmp_add_provider_experiment` runner applies strict warnings and a 30-second
-timeout; it is not a public provider ABI. A capability test must fail on a
+`DMP_BUILD_TESTS=OFF` builds only the standalone C11 library archives without
+host or provider tests. The private `dmp_add_provider_experiment` runner applies
+strict warnings and a 30-second timeout; it is not a public provider ABI. A capability test must fail on a
 missing requirement. The separately labeled baseline limitation test below
 asserts an incompatibility and cannot be counted as a capability pass.
 
@@ -74,9 +75,9 @@ Default root builds keep these experiments disabled and fetch no provider.
   explicit receive is allowed here; DMP replay handling remains separate.
 - `dmp_noise_baseline_probe` (`expected-limitations`): the retained legacy
   monotonic API still has its original limitations; sequential AEAD works,
-  while the current monotonic nonce API cannot implement unordered receive;
-  DH-01 now requires literal-zero and u=1 rejection with cleared outputs.
-  Success means the recorded limitation was reproduced, **not** that SEC-1 passed.
+  while the monotonic nonce API cannot implement unordered receive;
+  strict DH rejection requires literal-zero and `u=1` rejection with cleared outputs.
+  Success means the recorded limitation was reproduced, **not** that `SEC-1` passed.
 - `dmp_noise_dh_probe`: real-backend low-order ephemeral/static handshake
   rejection, FAILED-state continuation/Split refusal and independent fresh
   valid states. Internal manipulation is confined to constructing malicious
@@ -95,8 +96,8 @@ Default root builds keep these experiments disabled and fetch no provider.
   wrapper fault tests, not real backend startup-failure acceptance.
 - `dmp_noise_init_backend_abort` (`expected-limitations`, Windows/GNU only):
   healthy actual startup succeeds; an injected OS RNG failure reaches real
-  backend SIGABRT in a supervised subprocess. A pass reproduces the blocker and
-  explains why checked startup (`BINIT-01`) is required for cold-boot handling.
+  backend `SIGABRT` in a supervised subprocess. A pass reproduces the stock
+  abort behavior and motivates the checked startup patch below.
 - Inherited `unit`/`vectors`: upstream regression evidence only. Disabled suites
   are explicitly skipped, not passed. AESGCM is disabled in this configuration.
 
@@ -110,22 +111,22 @@ startup/cold-boot failure and production entropy quality remain open in the
 unpatched backend.
 Storage failure,
 allocation/erasure, full endpoint attack paths, admission/restart budgets, MCU
-resources and independent live interoperability remain separate acceptance work.
-The full [P01 checklist](../../dev/DMP_Implementation_Plan.md#abort-first-provider-experiment-before-p01-acceptance)
-remains required before production layouts are frozen.
+resources, and independent live interoperability are covered separately by the
+endpoint, embedded, and peer suites (`tests/security/`, `tests/embedded/`, and
+`tests/peer/`); see [Provider, security, and target qualification gates](../../dev/DMP_Implementation_Plan.md#provider-security-and-target-qualification-gates).
 
 ## Experimental resource configurations
 
-[experiment_manifest.json](experiment_manifest.json) freezes P00 test-only
-target settings, finite envelopes and sensitivity rows. These are inputs for
-P01 measurements, not validated deployment profiles. `targets/cortex-m4.cmake`
-is archive-only; `targets/esp32s3/sdkconfig.defaults` is for a future isolated
-IDF project. No MCU provider build or resource pass is implied by these files.
+[experiment_manifest.json](experiment_manifest.json) freezes test-only
+target settings, finite envelopes, and sensitivity rows. These are inputs for
+provider characterization, not validated deployment profiles. `targets/cortex-m4.cmake`
+is archive-only; `targets/esp32s3/sdkconfig.defaults` configures the isolated
+provider IDF probe below. No whole-product resource pass is implied by these files alone.
 
 
-## Checked backend startup experiment
+## Checked backend startup
 
-BINIT-01 adds a separately built, hash-pinned two-file startup patch and checked
+The checked startup configuration adds a separately built, hash-pinned two-file startup patch and checked
 platform entropy contract. It returns readiness/canary-read failures before
 successful initialization, clears partial canary bytes and permits an explicit
 later retry. The original backend and its abort reproduction remain unchanged.
@@ -133,12 +134,12 @@ later retry. The original backend and its abort reproduction remain unchanged.
 [Backend integration and license](backend/README.md) describe the maintained
 patch, source preparation and excluded legacy RNG APIs. Deterministic and
 Windows OS failure tests, exact Noise/PN/DH/RNG reruns and inherited
-unit/vector regression run on the checked backend. No production
-entropy quality, MCU runtime/resource or complete P01 acceptance follows.
+unit/vector regression run on the checked backend. Physical cold-boot entropy
+quality and full MCU resource budgets are evaluated separately.
 
-## Allocation and cleanup experiment
+## Allocation and erasure
 
-MEM-01 instruments actual selected-provider allocator calls with Windows/GNU
+`dmp_noise_memory_probe` instruments actual provider allocator calls with Windows/GNU
 link wrappers. It sweeps NNpsk0/XX setup and Split allocation failures, checks
 complete tracked-block erasure before free and exercises traffic contexts after
 handshake destruction. A confirmed partial-constructor dangling output is fixed
@@ -146,24 +147,25 @@ in the Noise fork. Tests separate ordinary and optimized host results and
 measured two-endpoint heap bytes; no production arena, total MCU RAM envelope,
 full secret-copy erasure or endpoint cleanup gate is accepted here.
 
-## Bounded allocator experiment
+## Bounded arena allocator
 
-MEM-02 adds an explicit link-time allocator port to the Noise fork and a separate
+`dmp_noise_allocator_probe` adds an explicit link-time allocator port to the Noise fork and a separate
 custom-storage target. The private arena uses caller storage, aligned byte/block
 quotas and bounded metadata; no heap fallback. Tests cover exhaustion, reuse,
 owner cleanup, preserved existing traffic and transferred Split contexts,
 alongside actual-type compile-only layout checks on Cortex-M4 and ESP32-S3. The static
-byte arena uses an explicit GNU/Clang -fno-strict-aliasing contract. MCU backend
-linking, runtime, complete memory envelopes and full P01 remain open.
+byte arena uses an explicit GNU/Clang `-fno-strict-aliasing` contract; integrated
+MCU runtime and endpoint memory measurements live in
+[DMP_Footprint_Report.md](../../dev/DMP_Footprint_Report.md).
 
-## MCU build feasibility
+## MCU build probes
 
-MCU-01 adds isolated targets under `targets/cortex-m4/` and `targets/esp32s3/`.
+Isolated targets live under `targets/cortex-m4/` and `targets/esp32s3/`.
 The former builds archives only; the latter links a deterministic test image or
 an SDK-only baseline. Both use the same pinned prepared backend and checked
 startup patch. `DMP_MCU_TEST_ONLY=ON` is required for fixture builds. Neither is
 a production image or an accepted platform entropy port. No hardware run is
-part of this experiment.
+part of this probe.
 
 CMake uses the upstream generic source inventories with explicit full protocol
 name tables so XX remains available alongside NNpsk0. The stock upstream IDF
@@ -178,9 +180,9 @@ Write its output outside the source/build inputs and check its exit status.
 Map contributions and archive totals have different meanings; compiler stack
 reports do not establish runtime high-water or per-endpoint budgets.
 
-## Multiple live owner experiment
+## Multiple live owners
 
-MEM-03 adds `dmp_noise_owners_probe`, a host-only test with one stable arena
+`dmp_noise_owners_probe` exercises one stable arena
 and serialized calls. Actual local NNpsk0/XX states replay prerecorded remote
 flights, transfer Split contexts and retain neighboring traffic while another
 owner is created, fails, is destroyed or reuses freed storage. The provider

@@ -8,7 +8,7 @@ SELECTIVE-32 revision 2 and SAMPLE-1 revision 4. The marker is exactly
 `DMP-test-manifest/1.2`. The single [JSON Schema](../profiles/schema/manifest-v1.schema.json) supplies exact
 field names, types, required fields, enums and numerical bounds. This document
 supplies semantics and cross-field constraints. Neither part alone is sufficient.
-P03 separately freezes complete deployment instances and their evidence mapping.
+Complete deployment instances and their SHA-256 digests are frozen under [profiles/deployments/](../profiles/deployments/README.md).
 
 ## Bytes, parsing and digest
 
@@ -41,6 +41,19 @@ and retains the association's immutable effective policy and maximum grants.
 Every runtime grant update must fit those maxima, including after the first
 successful bind. NONE uses the configured role policy and context mapping for
 both directions without a SEC-1 grant update or bootstrap.
+
+```mermaid
+%%{init: {'flowchart': {'nodeSpacing': 45, 'rankSpacing': 55}}}%%
+flowchart TD
+    M["Frozen Manifest Bytes (.json)"]
+    M --> H["SHA-256 (PROFILE_HASH)"]
+    M --> V1["Offline Tool & dmp_config_admit"]
+    M --> V2["Independent Peer Validator"]
+
+    H --> S["SEC-1 Bootstrap Binding"]
+    V1 --> E1["C Endpoint Quotas & ACLs"]
+    V2 --> E2["Peer Quotas & ACLs"]
+```
 
 ## Selected model and units
 
@@ -240,7 +253,7 @@ responses/bytes per window sufficient for the whole selected attempt schedule;
 these are ingress/global response caps, not reset by a new attempt. Ingress packet
 budget admits at least that complete frame envelope. Actual emitted work still
 consumes every per-attempt, episode and global/rate counter; no counter grants a
-budget bypass. Confirmation's reserve does not imply its P14 implementation.
+budget bypass.
 
 ## Derived constraints
 
@@ -282,8 +295,8 @@ Do not use application fragment quota for bootstrap.
 For Stream R, let `n=maximum_core_frame+4`; maximum encoded size is
 `n+floor(n/254)+2`, including the canonical final code block and delimiter.
 For packet, encoded size equals the core size. Check the full declared core MTU,
-not just the currently exercised payload. The future codec still emits minimal
-canonical integers and checks actual outgoing sizes.
+not just the currently exercised payload. Runtime codecs still emit minimal
+canonical integers and check actual outgoing sizes.
 
 ### Timing and history
 
@@ -469,9 +482,9 @@ and adapter still hold a complete encoded frame. Relay cache count is at least
 `O*(N+bootstrap_N)+max_status+receipt_limit+establishment_frames*episode_attempts`.
 These are capacity ceilings with refusal on exhaustion, not a sustained traffic
 rate guarantee across repeated admitted episodes.
-Other state-slot sizes are positive implementation reserves to be reconciled
-against actual library layouts at P04/P08/P12/P15/P19. Missing measurement is not
-a pass. Per-pool runtime exhaustion rejects admission and cannot evict protected
+Other state-slot sizes are positive design reserves reconciled
+against actual library layouts in the [footprint report](../dev/DMP_Footprint_Report.md).
+Per-pool runtime exhaustion rejects admission and cannot evict protected
 history or borrow the only receipt/control resource.
 
 ## Tool and corpus
@@ -482,8 +495,9 @@ with an error code/path/message and nonzero exit status. No files are rewritten.
 The library entry point is `validate_bytes(raw, expected_sha256=None)`; it returns
 that success object or raises `ProfileError` carrying `code`, `path`, `message`.
 `tests/profiles/` owns examples, independently stated expected interpretations,
-and invalid mutations/raw encodings. These are P02 corpus inputs, not P03 accepted
-physical/product manifests. Runtime/startup parity remains P09's obligation.
+and invalid mutations/raw encodings. These are test-corpus inputs, not physical
+product manifests; runtime startup admission (`dmp_config_admit`) independently
+enforces typed parity.
 
 ## TCP Stream R and mixed host simulation
 
@@ -610,13 +624,12 @@ value is its declared relay cache and component reserve. These are host design
 reserves, not measured use or MCU qualification. The 256-byte packet MTU is a
 simulation frame cap, not a radio or production link claim.
 
-The new profile digest is SHA-256 of the original complete manifest bytes,
-including its final newline. It is recorded in
-`profiles/deployments/digests.json` without changing existing entries. The
-independent peer parser uses this schema and corpus but maintains its own parser
+Each profile digest is SHA-256 of the original complete manifest bytes,
+including its final newline, recorded in
+`profiles/deployments/digests.json`. The
+independent peer parser uses this schema and corpus while maintaining its own parser
 and cross-field checks. Host loopback and simulated mixed-path results do not
-prove independent-peer interoperability (P23), MCU/runtime/RAM behavior, or
-physical transport.
+by themselves qualify MCU runtime RAM budgets or physical radio transports.
 
 ## One endpoint with four authenticated peers
 
@@ -675,6 +688,6 @@ history, control, queue, stack, and adapter buffers. Every charge is summed;
 there is no exclusion for scratch or control. The manifest's 256 KiB region is
 named `host-multipeer-sizing-only.v1` and is a host-only reservation for this
 fixture. It does not change the 16/32/64 KiB per-target envelopes in the provider
-experiment manifest and does not qualify any MCU. These declared bounds still
-require actual host layout evidence and, later, separate ESP32-S3/ESP32-C3
-measurements.
+experiment manifest and does not qualify any MCU. Measured host, Cortex-M4, and
+ESP32-S3/ESP32-C3 footprints are reported separately in
+[dev/DMP_Footprint_Report.md](../dev/DMP_Footprint_Report.md).

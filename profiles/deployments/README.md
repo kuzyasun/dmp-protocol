@@ -12,17 +12,21 @@ Deployment instance owner is `DMP-test`, name is the manifest basename without
 reference-family identity inside the file. `digests.json` pins the exact
 configuration for each name; SEC-1 binds those configuration bytes, not a filename.
 
-| Files (suffix `-nnpsk0.json` or `-xx.json`) | Identity | Path | Recovery |
+| Manifest file(s) | Identity | Path | Recovery & notes |
 |---|---|---|---|
-| `direct` | DMP-reference/DIRECT-1/6 | SIM-STREAM-R/1, nodes 10/20 | retry-all |
-| `direct-none` | DMP-reference/DIRECT-1/6 | SIM-STREAM-R/1, nodes 10/20 | retry-all, Core CRC32C |
-| `test-direct-data-both-none` | DMP-test/TEST-DIRECT-DATA-BOTH-NONE/1 | SIM-STREAM-R/1, nodes 10/20 | both DATA modes and geometries on service 2, Core CRC32C |
-| `test-direct-data-both-nnpsk0` | DMP-test/TEST-DIRECT-DATA-BOTH-NNPSK0/1 | SIM-STREAM-R/1, nodes 10/20 | both DATA modes and geometries on service 2, SEC-1 NNpsk0 |
-| `test-direct-sample-retry-2-nnpsk0` | DMP-test/TEST-DIRECT-SAMPLE-RETRY-2/1 | SIM-STREAM-R/1, nodes 10/20 | retry-all; two SAMPLE-1 READ attempts |
-| `test-direct-multi-peer-nnpsk0` | DMP-test/TEST-DIRECT-MULTIPEER/1 | SIM-STREAM-R/1, one endpoint plus four peers | shared SEC-1 admission; `four_serial` / `four_parallel` sizing rows |
-| `radio` | DMP-reference/RADIO-1/6 | SIM-PACKET/1, 10/30/40/20 | selective-32 |
-| `radio-none` | DMP-reference/RADIO-1/6 | SIM-PACKET/1, 10/30/40/20 | selective-32, Core CRC32C |
-| `test-radio-retry-all` | DMP-test/TEST-RADIO-RETRY-ALL/1 | same packet path | retry-all |
+| `direct-nnpsk0.json`, `direct-xx.json` | `DMP-reference/DIRECT-1/6` | `SIM-STREAM-R/1`, nodes `10/20` | `retry-all`, `SEC-1` (`NNpsk0` / `XX`) |
+| `direct-none.json` | `DMP-reference/DIRECT-1/6` | `SIM-STREAM-R/1`, nodes `10/20` | `retry-all`, `NONE` with Core `CRC32C` |
+| `test-direct-none-five-peers.json` | `DMP-reference/DIRECT-1/6` | `SIM-STREAM-R/1`, node `10` + 5 peers (`20..60`) | `retry-all`, `NONE` 5-peer shared capacity |
+| `direct-nnpsk0-async.json` | `DMP-test/TEST-DIRECT-ASYNC/1` | `SIM-STREAM-R/1`, nodes `10/20` | `retry-all`, asynchronous TX completion (`synchronous_completion=false`) |
+| `test-direct-minimal-128.json`, `test-direct-minimal-256.json` | `DMP-test/TEST-DIRECT-MINIMAL-128/1`, `-256/1` | `SIM-STREAM-R/1`, nodes `10/20` | `retry-all`, `128 B` (2 slices) and `256 B` (4 slices) minimal-RAM `SEC-1` sizing |
+| `test-direct-data-both-none.json` | `DMP-test/TEST-DIRECT-DATA-BOTH-NONE/1` | `SIM-STREAM-R/1`, nodes `10/20` | both `DATA` modes and geometries on service 2, `NONE` (`CRC32C`) |
+| `test-direct-data-both-nnpsk0.json` | `DMP-test/TEST-DIRECT-DATA-BOTH-NNPSK0/1` | `SIM-STREAM-R/1`, nodes `10/20` | both `DATA` modes and geometries on service 2, `SEC-1` `NNpsk0` |
+| `test-direct-sample-retry-2-nnpsk0.json` | `DMP-test/TEST-DIRECT-SAMPLE-RETRY-2/1` | `SIM-STREAM-R/1`, nodes `10/20` | `retry-all`; two `SAMPLE-1` `READ` attempts |
+| `test-direct-multi-peer-nnpsk0.json` | `DMP-test/TEST-DIRECT-MULTIPEER/1` | `SIM-STREAM-R/1`, one endpoint + four peers | shared `SEC-1` admission; `four_serial` / `four_parallel` sizing rows |
+| `radio-nnpsk0.json`, `radio-xx.json` | `DMP-reference/RADIO-1/6` | `SIM-PACKET/1`, `10 -> 30 -> 40 -> 20` | `selective-32`, `SEC-1` (`NNpsk0` / `XX`) |
+| `radio-none.json` | `DMP-reference/RADIO-1/6` | `SIM-PACKET/1`, `10 -> 30 -> 40 -> 20` | `selective-32`, `NONE` with Core `CRC32C` |
+| `radio-nnpsk0-n2.json` | `DMP-test/TEST-RADIO-N2/1` | `SIM-PACKET/1`, direct 2-node (`10/20`, 0 relays) | `selective-32`, `SEC-1` `NNpsk0` |
+| `test-radio-retry-all-nnpsk0.json`, `test-radio-retry-all-xx.json` | `DMP-test/TEST-RADIO-RETRY-ALL/1` | `SIM-PACKET/1`, `10 -> 30 -> 40 -> 20` | `retry-all` benchmark control (`NNpsk0` / `XX`) |
 
 Each security mode has separate exact manifest bytes and PROFILE_HASH. Cipher 1
 is ChaChaPoly. Credentials are separately provisioned; these files contain no
@@ -71,10 +75,11 @@ outside these simulation profiles.
 
 These profile instances use format 1.2.
 
-| Manifest | Profile | TCP/packet path | Recovery |
+| Manifest | Profile | TCP/packet path | Recovery & notes |
 | --- | --- | --- | --- |
-| `test-peer-tcp-stream-r-nnpsk0.json` | `DMP-test/PEER-TCP-STREAM-R/1` | TCP Stream R between peer processes on loopback | retry-all |
-| `test-mixed-tcp-stream-r-sim-packet-nnpsk0.json` | `DMP-test/MIXED-TCP-STREAM-R-SIM-PACKET/1` | TCP Stream R from node 10 to bridge 30, then SIM-PACKET via relay 40 to node 20; reverse path uses packet then TCP | selective-32 |
+| `test-peer-tcp-stream-r-nnpsk0.json` | `DMP-test/PEER-TCP-STREAM-R/1` | TCP Stream R between peer processes on loopback (node `10` producer) | `retry-all` |
+| `test-peer-tcp-stream-r-sample20-nnpsk0.json` | `DMP-test/PEER-TCP-STREAM-R/1` | TCP Stream R on loopback with reversed roles (node `20` `SAMPLE-1` producer) | `retry-all` |
+| `test-mixed-tcp-stream-r-sim-packet-nnpsk0.json` | `DMP-test/MIXED-TCP-STREAM-R-SIM-PACKET/1` | TCP Stream R from node `10` to bridge `30`, then `SIM-PACKET` via relay `40` to node `20` | `selective-32` |
 
 Both use the separately selected NNpsk0 provisioning mode and contain no key
 material. TCP binding fields, strict-latest-start semantics, profile arithmetic,
@@ -124,13 +129,11 @@ failure; these parameters do not promise delivery under arbitrary faults.
 
 ## Resource decisions and evidence
 
-All numbers below are **portable host development design reserves**. They are
-not the small/medium/large target qualification envelopes in the historical
-provider experiment manifest. The separate 128 KiB endpoint / 64 KiB relay
-ceilings let implementation proceed with explicit accounting; choosing them
-does not raise or pass any MCU target budget. Smaller budgets, including the
-historical 64 KiB aggregate envelope, need actual library measurement and an
-explicit profile revision rather than silently dropping charges.
+All numbers below are **portable host development design reserves** rather than
+small/medium/large MCU product ceilings. The `128 KiB` endpoint and `64 KiB`
+relay limits bound host capacity accounting explicitly; tighter target-specific
+budgets require measured library layouts and an explicit profile revision rather
+than silently dropping resource charges.
 
 | Per-device template | RAM reserved / limit (bytes) | Linked flash reserved / limit (bytes) |
 |---|---:|---:|
@@ -142,70 +145,38 @@ explicit profile revision rather than silently dropping charges.
 | Five-peer NONE host endpoint (`test-direct-none-five-peers`) | 74,495 / 98,304 | 262,144 / 524,288 |
 | Each relay (SEC-1 / `radio-none`) | 29,441 / 28,161 of 65,536 | 65,536 / 131,072 |
 
-Endpoint reserves apply to each endpoint separately; relay reserves to each of
-the two relays. They are not pooled across devices. The `RAM` region promises no
-specific address, DMA capability, external memory or MCU placement. Flash is the
-attributable library plus selected provider/backend; SDK/application firmware is
-outside this development envelope and must be accounted separately at P01C.
+Endpoint reserves apply to each endpoint separately; relay reserves apply to each
+of the two relays and are never pooled across devices. The `RAM` region promises
+no specific address, DMA capability, external memory, or MCU placement. Flash
+covers the attributable library plus selected provider/backend; SDK and board
+firmware are accounted separately in target builds.
 
-Provider inputs are pinned by path/hash in `resource-inputs.json`:
+### Charge units and measured footprint
 
-Those auxiliary source-text hashes normalize CRLF to LF so Git checkout newline
-policy cannot break the evidence link on another host. No other transformation
-is allowed. Original checkout byte hashes remain in P03 evidence. This rule
-does **not** apply to manifests: PROFILE_HASH always hashes their original bytes.
+Auxiliary sizing documents are pinned by LF-normalized SHA-256 in
+`resource-inputs.json` so Git newline checkout settings do not break host checks;
+`PROFILE_HASH` itself always hashes exact original manifest bytes:
 
-- MEM-02 reports host NN constructor 1136 bytes / XX 1488 charged bytes, a 3424
-  byte two-endpoint live peak, and **8192 backing + 2112 allocator metadata**.
-  Live charged bytes must not replace the physical reservation.
-- MEM-03 reports active/draining/pending owner lifetimes (single endpoint host
-  peaks 1872 NN / 2224 XX bytes), using **32768 backing + 2112 metadata**;
-  owner records, scratch, stacks and backend globals are outside that number.
-- MCU-01 attributes **38856 flash bytes and 143 static DIRAM bytes** to the
-  selected Noise/backend link. This is one selected target build, not an ABI
-  independent upper bound for the whole endpoint.
-- Existing MCU-02 physical evidence used a **12288-byte task stack**, with
-  observed consumption 2192 S3 / 1712 C3 bytes and a 32768-byte arena. It does
-  not qualify future DMP stacks or non-Espressif targets.
+- **Security and stack reserves (`SEC-1`):** `provider_retained` charges
+  `3 × 12,288 = 36,864 B` across pending/active/draining accounting slots
+  (derived from the `32,768 B` Noise arena, `2,112 B` host allocator metadata,
+  `143 B` backend globals, and `1,841 B` margin), plus `4,096 B` crypto scratch,
+  `3 × 512 B` association records, and `12,288 B` task stack. The `262,144 B`
+  flash reserve includes the `38,856 B` provider link baseline with headroom.
+- **Endpoint protocol pools:** `1,536 B` per sender, assembly, result, and
+  application-queue slot (`1,024 B` payload + `512 B` metadata); `512 B` per
+  bootstrap, control, and adapter slot; `128 B` per history/correlation record;
+  `64 B` per freshness record; and `16 × 48 B` per-peer assembly expiry
+  tombstones (never evicted until context retirement).
+- **Relay pools:** `192 × 96 B` forwarding cache (exceeding the `186`-record
+  worst-case `XX` selective envelope `4*(32+2)+3+3+22*2`), four `512 B` control
+  and adapter slots, `4,096 B` stack, and `256 B` per remaining module (`1 B`
+  placeholder for unused endpoint-only `assembly_tombstone`).
 
-The endpoint `provider_retained` charge is 3 x 12288 = 36864 bytes: a combined
-reservation covering the 32768 backing, 2112 host allocator metadata and 143
-observed backend globals, with 1841 bytes of margin. Three charge slots are
-accounting units for pending/active/draining, **not** a promised physical pool
-layout or measured per-owner quota. P01B must explicitly partition the actual
-backing/metadata/globals and prove simultaneous ownership fits. A separate 4096
-bytes covers crypto scratch; 3 x 512 association bytes cover future owner
-records, replay/counter and lifecycle metadata. Stack reserve remains 12288.
-The 262144-byte flash reserve includes the observed 38856-byte provider
-contribution, leaving 223288 bytes for unmeasured library/backend growth.
-
-All non-provider module sizes are unmeasured implementation reservations:
-
-- 1536-byte sender/assembly/result/application-queue slots include a complete
-  1024-byte message and 512 bytes for metadata; counts are simultaneous, with
-  extra result/correlation/history slots for two radio freshness grants.
-  Endpoint assembly admission validators enforce the assembly slot's full
-  message plus 512-byte metadata reserve.
-- Bootstrap reserves 512 bytes; control and adapter slots reserve 512 bytes
-  each, including encoded frame storage and future ownership metadata.
-- History/correlation records reserve 128 bytes each, freshness records 64.
-  Admission refuses new work when protected retained records fill these pools.
-- Each endpoint reserves 16 expiry-tombstone records of 48 bytes per peer;
-  the manifest resource charge covers that count for every configured peer.
-  Exhausted pools refuse new fragmented message identities until the context
-  is retired. Tombstones contain no payload or application data.
-- Relay cache is 192 x 96 bytes, exceeding the common worst XX selective
-  requirement `4*(32+2)+3+3+22*2 = 186` records. Each relay also reserves four
-  512-byte control and adapter slots, 4096 stack bytes and 256 bytes for each
-  remaining module. The one-byte assembly-tombstone charge is an explicit
-  unused relay reserve; relay charges do not claim end-to-end reassembly state
-  or traffic keys.
-
-No reserve is a measurement or a guarantee of a sufficient C layout. P04/P08/
-P12/P15/P19 must compare actual layouts, queues, retained owners and linked size
-against these numbers; overruns require explicit re-budgeting and new hashes.
-P01C separately measures target maps, memory regions, scratch, stack, concurrency,
-entropy and the whole integrated image. No heap fallback or hidden pool sharing.
+Manifest charges are conservative host design ceilings, not raw `sizeof` outputs;
+actual C11 layouts, static pool footprints, and linked MCU sizes are substantially
+smaller and are documented in [dev/DMP_Footprint_Report.md](../../dev/DMP_Footprint_Report.md).
+No heap fallback or hidden pool sharing is permitted.
 
 ## Validation and traceability
 

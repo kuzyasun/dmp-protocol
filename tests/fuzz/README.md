@@ -1,9 +1,8 @@
-# P08 bounded structural and framing fuzz targets
+# Bounded structural and framing fuzz targets
 
-Two libFuzzer executables exercise the existing `libdmp` sources. They check
-structure and framing only. `DMP_OK` from these calls is not endpoint,
-authentication, security, or runtime acceptance. The remaining P08 gates are
-host CI, embedded compile-only builds, map/size, and allocator checks.
+Two libFuzzer executables exercise the `libdmp` core and stream sources. They
+check structure and framing only. `DMP_OK` from these calls is not endpoint,
+authentication, security, or runtime acceptance.
 
 ## Targets and bounds
 
@@ -58,7 +57,7 @@ ctest --test-dir build/fuzz --output-on-failure
 Run both seeded smoke fuzzers from the repository root:
 
 ```bash
-out="${TMPDIR:-/tmp}/dmp-p08-fuzz"
+out="${TMPDIR:-/tmp}/dmp-fuzz"
 mkdir -p "$out/core-corpus" "$out/stream-corpus" "$out/artifacts"
 build/fuzz/tests/fuzz/dmp_fuzz_seed_corpus \
   "$out/core-corpus/core.bin" "$out/stream-corpus/stream-l.bin" \
@@ -97,6 +96,7 @@ build/dmp-fuzz-selfcheck
 `realloc`, and `free` calls while the host runs core encode/parse and Stream
 L/R encode/init/feed/poll. `tools/check_core_allocators.py` separately checks
 undefined references in the static `libdmp` archive for common C, RTOS, and
-ESP-IDF allocator APIs. These checks cover the implemented core/framing only;
-there is no endpoint retry path in P08 to measure, and provider/setup
-allocation remains a separate concern.
+ESP-IDF allocator APIs. These checks cover the structural core and stream
+framing objects; endpoint hot-path zero-allocation behavior is verified by the
+host endpoint allocator tests, and `SEC-1` provider setup operates inside
+caller-supplied bounded arenas.

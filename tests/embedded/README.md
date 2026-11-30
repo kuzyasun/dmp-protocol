@@ -1,33 +1,29 @@
-# P08 embedded compile-only probes
+# Embedded targets and qualification apps
 
-These projects compile the same portable `src/` library and SAMPLE-1 application
-files used by the root CMake target. ESP-IDF builds them as a compile/link-only
-probe; they do not connect to DTrack, flash a board, or claim runtime, transport,
-or whole-device resource support.
+Every target under `tests/embedded/` compiles the same portable `src/` library
+and `SAMPLE-1` application sources used by the root CMake build, wrapped via the
+shared IDF component in `components/dmp/`.
 
-## Cortex-M4 archive
+## Target inventory
 
-The root project can be configured with
-`tests/provider/targets/cortex-m4.cmake` and `DMP_BUILD_TESTS=OFF`. This uses
-the P00-selected Cortex-M4 / Thumb-2 EABI5 / little-endian soft-float ABI with
-Arm GNU Toolchain 13.3.1 and creates only the `libdmp` static archive. CI keeps
-the compiler version, CMake configuration hash, archive section sizes, and
-allocator-symbol report.
+| Target / directory | Purpose | Scope |
+|---|---|---|
+| Cortex-M4 archive (`tests/provider/targets/cortex-m4.cmake`) | Builds freestanding `libdmp` + `libdmp_none` (`-DDMP_BUILD_TESTS=OFF`, Thumb-2 EABI5, `arm-none-eabi-gcc`) | Static archive sections, 32-bit struct/ABI layout checks, and zero-allocator object symbol verification |
+| `esp32s3/` and `esp32c3/` | Isolated ESP-IDF 6.1 compile/link probes linking `libdmp` and `SAMPLE-1` | Linker maps, IDF size reports, and hot-path allocator symbol checks (compile/link only) |
+| `size/` | Incremental feature-slice firmware (`core`, `stream_r`, `none_radio1`, `none_direct1`, `sec1_full`, `sec1_full_sample1`) | Attributable Flash and static RAM deltas on ESP32-S3 and ESP32-C3 |
+| [`p23/`](p23/README.md) | QEMU `SEC-1` C responder firmware (`esp32s3` and `esp32c3`, `Stream R` & `Packet`) | Cross-architecture interoperability over virtual UART against the independent Python peer (`run_qemu.py`) |
+| [`espnow_pair/`](espnow_pair/README.md) | Hardware ESP-NOW RF smoke, four-node topology, and coredump test app | Radio link bring-up, packet framing, and NVS coredump collection |
+| [`espnow_dmp/`](espnow_dmp/README.md) | Full hardware ESP-NOW `SEC-1` + `SAMPLE-1` qualification firmware | End-to-end encrypted handshake, `SAMPLE-1` epoch persistence across resets, fragmented 1,024 B transfers, and generated fixed-profile (`retry-2`) static RAM layouts |
 
-## ESP32-S3 and ESP32-C3 link and map
+## Toolchain and measurements
 
-`esp32s3/` and `esp32c3/` are isolated ESP-IDF projects. Each builds the full
-portable core, endpoint, SEC-1 adapter/handshake transport, and SAMPLE-1 owner
-as an IDF component, then links the small public core/framing probe app. Run
-both with the EIM-selected ESP-IDF 6.x toolchain. CI records the compiler and
-configuration hashes, IDF size reports, linker map, and allocator-symbol
-report. These are compile/link-only checks and never flash or run on a board.
+ESP-IDF projects target **ESP-IDF 6.1** via EIM, for example:
 
-## Allocator evidence
+```text
+eim run "idf.py -C tests/embedded/esp32s3 -B build/esp32s3 -DIDF_TARGET=esp32s3 build" v6.1
+```
 
-The host `core.allocator_paths` test counts calls to common C allocators while
-the implemented core parse/encode and Stream L/R encode/init/feed/poll APIs run.
-The archive symbol check covers the selected core/framing objects on host and
-the declared cross-compilers. These probes establish compilation of the
-current modules only; they do not establish target allocator behavior, runtime
-crypto/provider fit, full endpoint peak memory, or physical operation.
+Host `core.allocator_paths` and archive symbol checks verify that core parse/encode
+and Stream L/R paths invoke zero C heap allocators. Measured Cortex-M4, ESP32-S3,
+and ESP32-C3 RAM and Flash footprints across all targets are recorded in
+[dev/DMP_Footprint_Report.md](../../dev/DMP_Footprint_Report.md).

@@ -1,8 +1,8 @@
-# P23 ESP-IDF size and interoperability fixture
+# ESP-IDF QEMU interoperability and size fixture (`p23`)
 
 Each image runs one C responder (node 20) with the checked Noise/libsodium
-provider. The independent P23 Python peer runs node 10 and the two transparent
-relays for RADIO-1. The emulator serial channel carries length-delimited P23
+provider. The independent Python peer runs node 10 and the two transparent
+relays for RADIO-1. The emulator serial channel carries length-delimited
 test records. Inside the records, DIRECT-1 uses Stream R and RADIO-1 uses raw
 Packet frames. Simulated time, public fixture credentials, UART and response
 buffers belong to the test harness.
@@ -10,7 +10,7 @@ buffers belong to the test harness.
 The build validates the raw manifest against `digests.json`. It generates the
 C endpoint configuration, grants, supported handshake budgets and arena sizes
 from that manifest. The responder admits its selected digest and Noise mode.
-DIRECT-1 runs the existing P23 1,024-byte request/result exchange. RADIO-1
+DIRECT-1 runs the 1,024-byte request/result exchange. RADIO-1
 runs routed XX, freshness grants and rejections, and selective repair after a
 dropped fragment. The runner also checks profile and Noise mode mismatch.
 
@@ -41,7 +41,7 @@ hardware measurements.
 
 ## Pinned manifest inputs and current responder sizing
 
-The P23 responder uses ESP-IDF 6.1.0, GCC 15.2.0, Espressif QEMU 9.2.2, and size
+The QEMU responder uses ESP-IDF 6.1.0, GCC 15.2.0, Espressif QEMU 9.2.2, and size
 optimization (`-Os`), linking Noise `c40f2dca78eee064e521233a5d884853d471028a`
 and checked ESPHome libsodium `1.10021.11`. Generated responder profiles are
 bound to the exact original-byte manifest digests in `profiles/deployments/digests.json`:
@@ -51,7 +51,7 @@ bound to the exact original-byte manifest digests in `profiles/deployments/diges
 | `direct-nnpsk0.json` | `c5550b29e2974bba75270e053548ae80833e664d9e4e4cb19e0eba9333065a8d` |
 | `radio-xx.json` | `998d61093d718a2cb813357717b4cc64e960d68f15aaaa975dd57c4f4cc3a584` |
 
-Each P23 guest initializes its responder through `dmp_hs_init()` with
+Each guest initializes its responder through `dmp_hs_init()` with
 responder-owned inline admission (48 entries) and plaintext capture disabled by
 default. On ESP-IDF 6.1.0 / GCC 15.2.0, the responder reports:
 

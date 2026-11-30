@@ -8,6 +8,23 @@ Portable C11 implementation of DMP v2 (`v2.0.0-alpha.1`), compiled without OS, R
 - `libdmp_none` (`dmp::dmp_none`): crypto-free composition compiled from the same core, framing, identity, reliability, reassembly, mesh, and endpoint sources with SEC-1 compiled out (`DMP_ENDPOINT_NONE_ONLY=1`).
 - `libdmp_sample1` / `libdmp_sample1_none` (`dmp::sample1` / `dmp::sample1_none`): reference SAMPLE-1/4 producer/consumer application layer, monotonic sample-epoch owner, and durable epoch store/NVS anchor adapters layered over the payload-agnostic endpoint API.
 
+```mermaid
+%%{init: {'flowchart': {'nodeSpacing': 55, 'rankSpacing': 58}}}%%
+flowchart TD
+    APP["src/application (SAMPLE-1)"] --> EP["src/endpoint (dmp_endpoint)"]
+
+    EP --> REL["src/reliability"]
+    EP --> REASM["src/reassembly"]
+    EP -.->|"libdmp only"| SEC["src/security (SEC-1)"]
+
+    REL --> ID["src/identity (Contexts & Admission)"]
+    REASM --> ID
+    SEC --> ID
+
+    ID --> BASE["src/core + src/stream + src/integrity"]
+    MESH["src/mesh (Transparent Relay)"] --> BASE
+```
+
 ## Directory layout
 
 | Directory | Responsibility |

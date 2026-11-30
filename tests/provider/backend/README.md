@@ -1,9 +1,9 @@
-# Checked libsodium startup experiment (BINIT-01)
+# Checked libsodium startup integration
 
-This directory owns an experimental startup integration for the pinned
-ESPHome/libsodium backend. It is not a production dependency selection or a
-change to SEC-1. The coordinator owns the patch and its acceptance; repeat the
-provider gate whenever patch, engine, backend or build configuration changes.
+This directory maintains the checked startup integration for the pinned
+ESPHome/libsodium backend (`src/security/` links against this boundary for `SEC-1`
+builds). Re-run the provider test suite whenever the patch, Noise engine,
+backend pin, or build configuration changes.
 
 ## Provenance and reproducibility
 
@@ -52,8 +52,8 @@ Noise's serialized startup wrapper maps negative return to SYSTEM. The optional
 pthread-once wrapper still retains its first outcome; recovery there requires
 a different lifecycle, and is not accepted by this experiment.
 
-The selected Noise provider must use the checked custom RNG-01 port for runtime
-entropy. This patch does not retrofit every libsodium legacy randombytes API;
+The selected Noise provider uses the checked custom entropy port for runtime
+randomness. This patch does not retrofit every libsodium legacy `randombytes` API;
 those APIs remain outside the selected provider surface. Windows/GNU test links
 trap randombytes_stir/randombytes_buf so accidental use by the exercised
 checked provider fails the test. A caller must require successful initialization

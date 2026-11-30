@@ -1,13 +1,15 @@
 # Deterministic C harness subprocess interface v1
 
-Status: P04 contract, not an implemented command. P07 implements clock/queue/
-transport self-tests linked with libdmp. Later endpoint packages add real endpoint
-drivers with versioned input modes. Python supplies inputs and collects outputs;
-it never implements DMP parsing, retries, security or state machines.
+Status: implemented host subprocess contract (`dmp-harness`) for deterministic
+clock, queue, and transport self-tests linked with `libdmp`. Full endpoint and
+multi-peer protocol suites run separately under `tests/endpoint/`,
+`tests/security/`, and `tests/peer/`. Python supplies scenario inputs and
+collects trace outputs; it never implements DMP parsing, retries, security, or
+state machines here.
 
 ## Invocation and limits
 
-Planned commands:
+Commands:
 
 ```text
 dmp-harness --interface-version
@@ -17,7 +19,7 @@ dmp-harness --manifest FILE < scenario.json > trace.jsonl
 The first prints `1` plus LF and exits zero. The second reads one UTF-8 JSON object
 to EOF, at most 1,048,576 bytes; no BOM, duplicate keys, unknown fields, floats,
 non-finite values or trailing content. CLI rejects unknown/repeated options.
-Manifest bytes are bounded/validated against manifest format 1.1, including cross-field
+Manifest bytes are bounded/validated against manifest format 1.2, including cross-field
 constraints, by the executable's configuration boundary (a separately invoked
 offline validator cannot be the only check). The input digest must match SHA-256
 of the exact manifest bytes. Original bytes and manifest identity remain evidence.
@@ -33,7 +35,8 @@ terminal record always invalidates the run. stderr is bounded to 4096 bytes.
 ## Input shape
 
 All fields below are required. Numbers are unsigned JSON integers unless noted.
-The minimum P07 mode is `transport-selftest`; there is no endpoint emulation.
+The supported mode is `transport-selftest` (opaque transport schedule; endpoint
+state machines run in dedicated endpoint suites).
 
 ```json
 {
@@ -65,7 +68,7 @@ breaking ties. Each action has exactly its operation's fields:
 
 Self-test bytes are explicitly public synthetic fixtures, handled as opaque
 transport bytes; they are not a model of DMP. IDs are control handles, never
-wire identities. P07 assigns slots from the lowest free bounded slot and uses
+wire identities. The harness assigns slots from the lowest free bounded slot and uses
 the shared generation helper, refusing exhaustion. Rejected submissions consume
 neither a live slot nor a fault ordinal. Frame invalidity is irrelevant to the
 opaque transport self-test; actual codec validation remains libdmp's job.
@@ -120,8 +123,8 @@ Each context has limits.adapter_slots live submissions; queues do not borrow
 endpoint control capacity. Base terminal time is start+F and base arrival time
 is start+F+D[link]; fault delays add to those respective times. Duplication emits
 two arrivals at the same time in copy order. Admission accounts for all queued
-copies/completions under the hard event limit. The selected P03 borrow bindings
-complete asynchronously in this mode; P07's direct C port self-tests additionally
+copies/completions under the hard event limit. Borrow bindings
+complete asynchronously in this mode; the direct C port self-tests (`test_port.c`) additionally
 exercise inline completion. Adapter capacity is held until terminal callback,
 even after physical transmit ended. Arrival copies are bounded harness-owned
 storage and do not extend the sender's borrow lifetime.

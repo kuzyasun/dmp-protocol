@@ -1,6 +1,6 @@
 # Serial-controlled provider laboratory
 
-This private P01 tool runs the same bounded C command core in host processes or
+This isolated provider harness runs the same bounded C command core in host processes or
 on MCU boards. It is not a DMP endpoint or a production security service. See
 [PROTOCOL.md](PROTOCOL.md) for commands, ownership, error and measurement rules.
 Public test keys are compiled in; never use this image with real credentials.

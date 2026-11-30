@@ -1,6 +1,6 @@
 # DMPBENCH serial command protocol, version 1
 
-Private P01 provider laboratory interface; not DMP wire format or a production
+Private provider laboratory interface; not DMP wire format or a production
 service. Public fixture PSK/static keys are compiled in. No credentials accepted.
 One command runs at a time; no radio, automatic retry, hidden scenario loop or
 automatic context recovery. Python schedules scenarios. Future transports can

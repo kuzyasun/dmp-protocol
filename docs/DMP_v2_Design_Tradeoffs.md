@@ -6,9 +6,9 @@
 
 This guide records prior art and dated design rationale. The normative [DMP specification](DMP_v2_Device_Messaging_Protocol_Specification.md) and [SEC-1 security annex](DMP_v2_Security_Profile.md) define the current contract. Revision 12 defines DATA for application payloads in four combinations of acknowledgement and fragmentation. Applications own the replacement of pending state updates.
 
-## Abort-first and provider choice in revision 10
+## Abort-first handshake and provider boundary
 
-An admitted invalid expected Noise flight or failed mandatory post-read pin/payload check now ends only that attempt. Structural rejects and conflicting processed-flight duplicates preserve it; normal loss uses cached bytes. This removes mandatory clone/scratch costs but allows an active injector to force bounded establishment failure. It does not solve provider-specific transport nonce limitations: receive PN=2 then PN=1 and failed-high-PN isolation still apply. Handshake errors and protected-packet tag failures have separate lifecycle rules.
+An admitted invalid expected Noise flight or failed mandatory post-read pin/payload check ends only that attempt. Structural rejects and conflicting processed-flight duplicates preserve it; normal loss uses cached bytes. This removes mandatory clone/scratch costs but allows an active injector to force bounded establishment failure. It does not solve provider-specific transport nonce limitations: receive PN=2 then PN=1 and failed-high-PN isolation still apply. Handshake errors and protected-packet tag failures have separate lifecycle rules.
 
 Engine origin, primitive backend, storage/API and failure policy are separate decisions. A small maintained patch or controlled C fork can preserve more existing implementation/test provenance than translating Rust into C, but creates responsibility for every changed security-critical path. A C port loses Rust language guarantees and needs independent state-machine testing beyond its source implementation. Software primitives must work without vendor acceleration; hardware optimization is separately validated. See the dated [source survey](../dev/DMP_Noise_Provider_Survey.md) and [decision record](../dev/DMP_Noise_ADR.md).
 
@@ -16,7 +16,7 @@ No second error policy is enabled now. Preserve-state remains a future extension
 
 ## Adopted simplifications
 
-| Area | Choice retained in revision 8 (introduced in revision 7) | Practical effect |
+| Area | Design choice | Practical effect |
 |---|---|---|
 | Epoch encoding | Fixed eight-byte little-endian epoch | Predictable context size and simpler parsing. The epoch is an identity component, not a clock or nonce. |
 | Reply correlation | SEC-1 uses a sequence-only `REPLY_TO`, resolved through the receiving endpoint's own sending identity on the same authenticated association. Unsecured frames use the full key with fixed-width epoch. | No selector or alternate compact mode; association state supplies secure identity. |
@@ -47,21 +47,21 @@ External TLS/DTLS or native-link protection remains a separately declared bindin
 
 Matter uses SPAKE2+ for password-authenticated commissioning; see the [Matter security overview](https://docs.silabs.com/matter/2.2.0/matter-fundamentals-security/) and [RFC 9383](https://www.rfc-editor.org/rfc/rfc9383.html). This is relevant when devices must pair without a pre-shared high-entropy key. A short PIN cannot safely be substituted into a PSK field.
 
-A DMP PAKE candidate would need a precise transcript and state machine, identity confirmation, retry and lockout policy, pairing authorization/cancellation, credential storage and replacement, revocation, and vectors. Those decisions are not part of revision 8; PAKE remains unsupported. SEC-1 pairing instead uses a provisioned/pinned full static public key or an authenticated comparison of the full 32-byte final Noise handshake hash. A static-key hash is not that handshake hash. Each endpoint authorizes its peer; authorization at one side does not authorize the other.
+A DMP PAKE candidate would need a precise transcript and state machine, identity confirmation, retry and lockout policy, pairing authorization/cancellation, credential storage and replacement, revocation, and vectors. Those decisions are outside DMP v2; PAKE remains unsupported. SEC-1 pairing instead uses a provisioned/pinned full static public key or an authenticated comparison of the full 32-byte final Noise handshake hash. A static-key hash is not that handshake hash. Each endpoint authorizes its peer; authorization at one side does not authorize the other.
 
 ### Under-load cookies
 
 [WireGuard](https://www.wireguard.com/protocol/) uses a cookie mechanism tied to its transport and threat model. A public radio MAC is not an authenticator, and an IP-bound cookie cannot be copied to a raw radio link where source addresses can be spoofed, changed or relayed.
 
-DMP uses bounded pre-authentication admission: cap pending handshakes, parser work, memory, rates and time spent on incomplete attempts. Revision 8 adds no cookie exchange. A future challenge would require a wire encoding, binding-specific return-path evidence, cryptographic binding, expiry/replay rules, anti-amplification analysis and vectors.
+DMP uses bounded pre-authentication admission: cap pending handshakes, parser work, memory, rates and time spent on incomplete attempts. DMP v2 adds no cookie exchange. A future challenge would require a wire encoding, binding-specific return-path evidence, cryptographic binding, expiry/replay rules, anti-amplification analysis and vectors.
 
 ### Selective recovery and feedback
 
 [SCHC fragmentation and recovery (RFC 8724)](https://www.rfc-editor.org/rfc/rfc8724.html) describes constrained fragmentation, bitmap windows and feedback recovery. It shows how selective recovery can avoid retransmitting every fragment, while also making feedback, fragment identity, window bounds, timeout behavior and receiver memory explicit.
 
-Revision 8 retains fixed-stride indexed fragmentation and adds optional [SELECTIVE-32](DMP_v2_Selective_Recovery.md): one missing mask for at most 32 fragments, authenticated TYPE 8 feedback, bounded repairs/probes and unchanged final acceptance. Sliding windows, group recovery and capability negotiation remain unsupported.
+DMP v2 retains fixed-stride indexed fragmentation and optional [SELECTIVE-32](DMP_v2_Selective_Recovery.md): one missing mask for at most 32 fragments, TYPE 8 feedback protected by SEC-1 or integrity-checked with Core CRC32C in NONE, bounded repairs/probes, and unchanged final acceptance. Sliding windows, group recovery and capability negotiation remain unsupported.
 
-The [reference profiles](DMP_v2_Deployment_Profiles.md) select retry-all for DIRECT-1 and SELECTIVE-32 for RADIO-1. Lost feedback/final receipts are probed with the original final fragment and a fresh SEC-1 PN. An incomplete assembly that was discarded cannot reopen under the same identity; a bounded tombstone prevents lifetime renewal. This is a specified design, not measured performance or implemented interoperability. Selective recovery saves redundant transmissions but retains sender slices and whole-message receive storage. Large resumable objects still belong in a separate application block-transfer service.
+The [reference profiles](DMP_v2_Deployment_Profiles.md) select retry-all for DIRECT-1 and SELECTIVE-32 for RADIO-1. Lost feedback/final receipts are probed with the original final fragment (using a fresh PN in SEC-1). An incomplete assembly that was discarded cannot reopen under the same identity; a bounded tombstone prevents lifetime renewal. Selective recovery saves redundant slice transmissions under loss at the cost of retaining sender slices and whole-message receive storage. Large resumable objects still belong in a separate application block-transfer service.
 
 ### Reliable histories and control capacity
 
@@ -77,7 +77,7 @@ DMP keeps request receipts, result retries and accepted-message metadata within 
 
 ## Unsupported directions
 
-The following remain research candidates and have no revision 8 wire support: PAKE pairing, EDHOC/OSCORE, sliding/multiple recovery windows, stateless cookies, dynamic aliases, session resumption, and alternative compact security contexts. Compact same-association `REPLY_TO` is already specified; it is not a future feature. Candidate names do not reserve extension IDs or permit experimental bytes on the wire.
+The following remain research candidates and have no DMP v2 wire support: PAKE pairing, EDHOC/OSCORE, sliding/multiple recovery windows, stateless cookies, dynamic aliases, session resumption, and alternative compact security contexts. Compact same-association `REPLY_TO` is already specified; it is not a future feature. Candidate names do not reserve extension IDs or permit experimental bytes on the wire.
 
 Any future candidate needs a complete wire format and state machine, bounded resource and failure model, security analysis, canonical vectors and independent implementations. It must explain its interaction with SEC-1 and identify the deployment need it addresses. It must use reviewed protocols and primitives rather than introduce an ad-hoc cryptographic construction.
 

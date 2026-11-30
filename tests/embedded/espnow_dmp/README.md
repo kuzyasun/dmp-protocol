@@ -212,12 +212,12 @@ latest durable epoch, then pass that run's directory to the transition runner:
 python tests/embedded/espnow_dmp/serial_dmp_pair.py `
   --s3-port COM37 --c3-port COM40 --transfer-bytes 1024 --timeout 70 `
   --skip-nvs-check-for-epoch-transition `
-  --evidence-dir dev/evidence/p12-p01c-physical
+  --evidence-dir dev/evidence/espnow-dmp
 
 python tests/embedded/espnow_dmp/serial_dmp_epoch_transition.py `
   --s3-port COM37 --c3-port COM40 `
-  --previous-pair-dir dev/evidence/p12-p01c-physical/PAIR_RUN_DIRECTORY `
-  --evidence-dir dev/evidence/p12-p01c-physical
+  --previous-pair-dir dev/evidence/espnow-dmp/PAIR_RUN_DIRECTORY `
+  --evidence-dir dev/evidence/espnow-dmp
 ```
 
 This runner is physical-hardware-only and is not part of host CI. The host suite tests its event

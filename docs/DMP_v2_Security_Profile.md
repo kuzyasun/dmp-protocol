@@ -8,6 +8,20 @@ This annex is part of the [DMP specification](DMP_v2_Device_Messaging_Protocol_S
 
 Profile revision 6 uses main document revision 12 and BOOT_VERSION=2. Use the exact admitted manifest in bootstrap. Bootstrap layouts, standard Noise algorithms, abort-first receive, protected framing, credentials and the hard failed-AEAD ceiling remain in force. SELECTIVE-32 remains optional. The informative [design tradeoffs guide](DMP_v2_Design_Tradeoffs.md) explains the design choices.
 
+## Contents
+
+- [S1. Scope, threat model and alternatives](#s1-scope-threat-model-and-alternatives)
+- [S2. Algorithms and credentials](#s2-algorithms-and-credentials)
+- [S3. Bootstrap wire format](#s3-bootstrap-wire-format)
+- [S4. Traffic keys, identity and confirmation](#s4-traffic-keys-identity-and-confirmation)
+- [S5. Protected packet encoding](#s5-protected-packet-encoding)
+- [S6. Replay, retries, reassembly and admission](#s6-replay-retries-reassembly-and-admission)
+- [S7. Authorization and command freshness](#s7-authorization-and-command-freshness)
+- [S8. Limits, reboot, rotation and revocation](#s8-limits-reboot-rotation-and-revocation)
+- [S9. Gateway behavior and deployment requirements](#s9-gateway-behavior-and-deployment-requirements)
+- [S10. Conformance vectors and fault scenarios](#s10-conformance-vectors-and-fault-scenarios)
+- [S11. Primary references and rationale](#s11-primary-references-and-rationale)
+
 ## S1. Scope, threat model and alternatives
 
 An active attacker may observe, inject, alter, duplicate, reorder, delay or drop traffic and may operate a forwarding gateway. SEC-1 protects application payload confidentiality and immutable-header authenticity between authorized endpoints. It prevents repeated packet acceptance within a live association and separates that protection from DMP message deduplication. A relay need not possess endpoint keys. Metadata, lengths, timing and routes remain visible. Availability against jamming, compromised authorized endpoints, physical key extraction, traffic analysis and malicious TTL resetting is not promised.
@@ -140,6 +154,17 @@ Read plus post-read checks plus result acceptance form one logical boundary. Do 
 | Awaiting authenticated OOB approval for a new XX pair | Bounded candidate only; no confirmation/application activation | Original pairing and association limits continue | Release shared receive scratch; own only required candidate data |
 | Expiry, trusted cancellation/rejection, fatal local error (including RNG or write failure) | End only corresponding attempt; local outcome, no failure response | No implicit retry; cancellation does not refund spent work | Abort cleanup below |
 
+```mermaid
+%%{init: {'flowchart': {'nodeSpacing': 52, 'rankSpacing': 56}}}%%
+flowchart TD
+    IN["Incoming HELLO Bootstrap Frame"] --> PRE{"Valid Prefix, ID & Quota?"}
+    PRE -->|"No / Conflict"| DROP["Cheap Drop (Attempt Preserved)"]
+    PRE -->|"Processed Retry"| RETRY["Resend Cached Flight (If Budgeted)"]
+    PRE -->|"Expected Flight"| READ{"Noise Read + Pin Check OK?"}
+    READ -->|"Fail"| ABORT["Abort Attempt & Wipe Secrets"]
+    READ -->|"Pass"| ADV["Advance & Cache Next Flight / Split"]
+```
+
 Abort cleanup marks the attempt terminal before releasing resources, invalidates its generation so late asynchronous results cannot commit, removes pending lookup/queued retries and releases CID reservations when no longer referenced. Erase owned ephemeral/DH/chaining/PSK copies, candidate traffic keys and sensitive plaintext; discard uncommitted enrollment/approvals. Cancel queued work and release or erase borrowed/in-flight buffers only after the adapter's completion/cancel contract permits it. Already transmitted public/ciphertext bytes cannot be recalled. Keep bounded terminal cleanup ownership until outstanding work finishes; its memory remains charged. Never erase the provisioned credential record or a different active/draining association. A previously committed pin survives under S2. A terminal attempt cannot be resumed by a later continuation or UI approval.
 
 A valid Noise flight from a not-yet-pinned XX peer still requires the out-of-band decision under S2 before trust or traffic activation. Noise validity alone does not authenticate the intended identity. Pending human approval need not retain shared crypto receive scratch. An active injector can end an attempt by supplying an admissible invalid expected flight; this is the deliberate availability cost of abort-first. Ordinary loss does not invoke this transition. No handshake rule promises availability on an attacker-controlled transport.
@@ -183,6 +208,25 @@ After Noise completion and local peer authorization, the initiator sends protect
 The initiator retries FINISH under a bounded confirmation timer until READY. For XX, it also retransmits its cached flight 3 while waiting, because FINISH may arrive before flight 3. Early FINISH without installed candidate keys is dropped. After validating FINISH, the responder resends the same logical READY on duplicate FINISH, with a fresh PN each time. Confirmation retains these logical identities for the association's confirmation-retry horizon. Do not run handshake/confirmation messages through application RPC callbacks.
 
 The initiator becomes active on READY; a valid authorized application packet from the responder while waiting for READY can also prove readiness and is accepted normally. The responder becomes active after authorized FINISH and may send application traffic only after sending READY. Reordering can therefore recover readiness without accepting unauthenticated traffic. Other application traffic received before the local authorization/confirmation conditions are met is dropped. A candidate peer key must not become trusted merely because it can produce an AEAD tag before the required pin/out-of-band check.
+
+```mermaid
+%%{init: {'sequence': {'actorMargin': 95, 'messageMargin': 38}}}%%
+sequenceDiagram
+    participant I as Initiator
+    participant R as Responder
+    I->>R: HELLO Flight 1 (72 B prefix + Noise msg 1)
+    R->>I: HELLO Flight 2 (18 B prefix + R_RX_CID)
+    opt Mode 2 (Noise XX)
+        I->>R: HELLO Flight 3 (18 B prefix + static key)
+    end
+    Note over I,R: Noise Split, Peer/Pin Check & Enrollment
+    I->>R: Protected FINISH (0x04, SEQ=0, PN=0)
+    Note over R: Responder Active
+    R->>I: Protected READY (0x05, SEQ=0, PN=0)
+    Note over I: Initiator Active
+    I->>R: Protected Frame (AEAD, fresh PN)
+    R->>I: Protected Frame / ACK (AEAD, fresh PN)
+```
 
 Bind a candidate association only with the admitted manifest digest and derive its immutable effective profile and maximum grants from the same manifest. Reserve protected own SEQ zero for FINISH/READY in their respective directions. Before treating a candidate application record as implicit READY, check its authentication, own SEQ, supported local TYPE, source/service/action, permitted mode, correlation where required, and applicable frame preflight using the bound policy and its current effective grants. If S7 is required, apply its non-mutating token eligibility check. Reject a candidate with missing or ineligible FRESHNESS or an ACK with no matching live exchange. A reserved TYPE, an unauthorized record or a structurally ineligible record cannot prove readiness. Complete application validation and the final admission check still apply before dispatch or an acceptance receipt.
 
@@ -317,7 +361,7 @@ Enrollment data also specifies the authenticated provisioning/QR path and verifi
 
 The companion [JSON vectors](DMP_v2_Security_Test_Vectors.json) contain deterministic test-only credentials/ephemeral values, prologues, Noise flights, final hashes, split keys, epochs, protected frames, nonces/AAD and expected mutation results for both modes/ciphers. All embedded keys are public fixtures and MUST NOT be used on devices. A production implementation should consume the JSON independently.
 
-The revision-10 fixture manifest explicitly selects main=10, sec1=5 and abort-first. Its exact bytes differ from the revision-9 fixture, so PROFILE_HASH/transcripts and dependent protected bytes are regenerated; bootstrap layouts and cryptographic algorithms did not change. These fixtures do not execute abort-first transitions. Required failure/lifecycle scenarios below need real endpoint/provider tests, and optional AESGCM vectors do not declare support in every build.
+The fixture manifest in the published JSON pins `main=10, sec1=5` and abort-first (generated when abort-first was adopted; bootstrap prefix layouts, AEAD framing, and cryptographic algorithms carry forward unchanged into revision 12 / SEC-1 revision 6). These byte fixtures do not execute abort-first transitions; required failure/lifecycle scenarios below need real endpoint/provider tests, and optional AESGCM vectors do not declare support in every build.
 
 To verify the existing vectors, run the [Node verifier](../dev/dmp_verify_security_vectors.cjs) from the repository root. To regenerate them, first obtain the public Cacophony fixture identified by URL and SHA-256 in the JSON's `upstream_validation`, then run the [Python generator](../dev/dmp_generate_security_vectors.py):
 

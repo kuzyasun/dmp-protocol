@@ -9,42 +9,42 @@
 
 > This contract uses document revision 12, SEC-1 profile revision 6 and BOOT_VERSION=2. Peers MUST agree on the exact selected deployment. DATA carries application bytes with optional acknowledgement and fragmentation. Every NONE Core frame requires CRC32C. SEC-1 retains its bootstrap layout, protected framing and authenticated header rules.
 
-The informative [design tradeoffs and evaluation guide](DMP_v2_Design_Tradeoffs.md) records the prior-art review, candidate extensions and measurement plan. It does not allocate additional interoperable features.
+The informative [design tradeoffs guide](DMP_v2_Design_Tradeoffs.md) documents prior art, candidate extensions and benchmark criteria. It does not allocate additional interoperable features.
 
-The [reference profile families](DMP_v2_Deployment_Profiles.md) fix DIRECT-1 and RADIO-1 choices. The normative [SELECTIVE-32 annex](DMP_v2_Selective_Recovery.md) defines optional selective recovery; deployments without it retain retry-all. The [reference application](DMP_v2_Reference_Application.md) supplies a small exact sample/read/status contract, and the [implementation plan](../dev/DMP_Implementation_Plan.md), [work packages](../dev/DMP_Work_Packages.md) and [footprint report](../dev/DMP_Footprint_Report.md) record current verification and resource boundaries.
+The [reference profile families](DMP_v2_Deployment_Profiles.md) fix DIRECT-1 and RADIO-1 choices. The normative [SELECTIVE-32 annex](DMP_v2_Selective_Recovery.md) defines optional selective recovery; deployments without it retain retry-all. The [reference application](DMP_v2_Reference_Application.md) supplies a small exact sample/read/status contract, and the [test manifest contract](DMP_Test_Manifest_Contract.md) defines deployment configuration validation.
 
 ## Contents
 
-1. Scope and conformance
-2. Layering and network ownership
-3. Core frame and message types
-4. Integer encoding and parser boundaries
-5. Sequence numbers and message identity
-6. Extensions and registries
-7. Replies, ACK and errors
-8. Reliability profile
-9. Routing metadata
-10. Mesh profiles and forwarding
-11. Fragmentation and reassembly
-12. Payload descriptor and application profiles
-13. Integrity
-14. Security requirements
-15. Stream bindings
-16. Transport adapter contract
-17. Bridges and mixed networks
-18. Sleeping nodes, queues and expiry
-19. Capability configuration and HELLO
-20. Parsing, validation and error handling
-21. Portable API and implementation boundaries
-22. Wire examples and conformance vectors
-23. Overhead accounting
-24. Implementation and release sequence
-25. Optional future features
-26. Design references
+1. [Scope and conformance](#1-scope-and-conformance)
+2. [Layering and network ownership](#2-layering-and-network-ownership)
+3. [Core frame and message types](#3-core-frame-and-message-types)
+4. [Integer encoding and parser boundaries](#4-integer-encoding-and-parser-boundaries)
+5. [Sequence numbers and message identity](#5-sequence-numbers-and-message-identity)
+6. [Extensions and registries](#6-extensions-and-registries)
+7. [Replies, ACK and errors](#7-replies-ack-and-errors)
+8. [Reliability profile](#8-reliability-profile)
+9. [Routing metadata](#9-routing-metadata)
+10. [Mesh profiles and forwarding](#10-mesh-profiles-and-forwarding)
+11. [Fragmentation and reassembly](#11-fragmentation-and-reassembly)
+12. [Payload descriptor and application profiles](#12-payload-descriptor-and-application-profiles)
+13. [Integrity](#13-integrity)
+14. [Security requirements](#14-security-requirements)
+15. [Stream bindings](#15-stream-bindings)
+16. [Transport adapter contract](#16-transport-adapter-contract)
+17. [Bridges and mixed networks](#17-bridges-and-mixed-networks)
+18. [Sleeping nodes, queues and expiry](#18-sleeping-nodes-queues-and-expiry)
+19. [Capability configuration and HELLO](#19-capability-configuration-and-hello)
+20. [Parsing, validation and error handling](#20-parsing-validation-and-error-handling)
+21. [Portable API and implementation boundaries](#21-portable-api-and-implementation-boundaries)
+22. [Wire examples and conformance vectors](#22-wire-examples-and-conformance-vectors)
+23. [Overhead accounting](#23-overhead-accounting)
+24. [Implementation and release sequence](#24-implementation-and-release-sequence)
+25. [Optional future features](#25-optional-future-features)
+26. [Design references](#26-design-references)
 
 ## 1. Scope and conformance
 
-The uppercase terms MUST, MUST NOT, SHOULD, SHOULD NOT and MAY express requirements of this draft. A feature marked **reserved** has no interoperable encoding in this revision. An implementation MUST reject an unsupported required feature; optional implementation support does not make an enabled wire feature ignorable.
+The uppercase terms MUST, MUST NOT, SHOULD, SHOULD NOT and MAY express normative requirements of this specification. A feature marked **reserved** has no interoperable encoding in this revision. An implementation MUST reject an unsupported required feature; optional implementation support does not make an enabled wire feature ignorable.
 
 DMP connects devices, gateways and applications over packet transports or explicitly selected stream bindings. It carries opaque application payloads and optional metadata. It does not require IP, a broker, an RTOS or MessagePack.
 
@@ -95,12 +95,29 @@ DMP is not automatically a native Thread, Bluetooth Mesh, LoRaWAN or Meshtastic 
 
 The wire decoder can recognize ROUTE while the application chooses whether to enable a DMP router. RSSI, SNR, radio settings, parent choice and next-hop link addresses do not belong in the mandatory core header.
 
+```mermaid
+%%{init: {'flowchart': {'nodeSpacing': 55, 'rankSpacing': 65}}}%%
+flowchart LR
+    subgraph Direct["Direct Path (No DMP ROUTE)"]
+        DA["Endpoint A"] --- DL(["Stream L / Stream R / BLE"]) --- DB["Endpoint B"]
+    end
+    subgraph Relayed["Overlay Mesh Path (End-to-End SEC-1 or CRC32C)"]
+        RA["Origin (+CONTEXT, TO_NODE)"] --> R1["Transparent Relay (TTL - 1)"] --> RB["Destination"]
+    end
+```
+
 ## 3. Core frame and message types
 
 A packet binding delivers exactly one complete DMP frame:
 
 ```text
 VT : u8 | HDR_LEN : u8 | optional header | payload | optional trailer
+```
+
+```mermaid
+%%{init: {'flowchart': {'nodeSpacing': 36, 'rankSpacing': 45}}}%%
+flowchart LR
+    VT["VT (1 B): Ver 2 + Type"] --> HL["HDR_LEN (1 B)"] --> HDR["Header: SEQ + TLVs"] --> PAY["Payload / Ciphertext"] --> TRL["Trailer: CRC32C or Tag"]
 ```
 
 No packet-mode magic or length prefix is required. Payload begins at HDR_LEN. The packet binding supplies the total frame length. Multiple DMP frames MUST NOT be concatenated into one packet without a separate batch/container binding.
@@ -370,6 +387,25 @@ The request receipt and the application result are two independently tracked eve
 | Receipt/result deadline expires | Report an unknown delivery/result outcome; do not create a new operation automatically |
 | Late matching result | Apply the configured late-result policy; never complete an unrelated operation |
 
+```mermaid
+%%{init: {'sequence': {'actorMargin': 95, 'messageMargin': 38}}}%%
+sequenceDiagram
+    participant Req as Requester
+    participant Rsp as Responder
+    Req->>Rsp: REQ (SEQ=s1, ACK_REQ=1)
+    alt Deferred execution
+        Rsp->>Req: ACK (REPLY_TO=s1)
+        Note over Rsp: Execute request once
+        Rsp->>Req: RSP / App ERR (SEQ=s2, REPLY_TO=s1)
+    else Immediate result
+        Rsp->>Req: RSP / App ERR (SEQ=s2, substitutes ACK)
+    end
+    Req--xRsp: Result ACK lost
+    Rsp->>Req: Retry identical RSP/ERR (fresh PN)
+    Note over Req: Deduplicated (no re-delivery)
+    Req->>Rsp: ACK (REPLY_TO=s2)
+```
+
 All matching includes the full REPLY_TO, expected responder identity and identical resolved service ID, and required integrity/authentication and payload validation. An unvalidated or merely structurally parseable RSP MUST NOT stop REQ retries. Protocol STATUS 1–7 describe rejection; application-result ERR uses profile-defined STATUS >=64 whose definition identifies it as a terminal application result. Within the declared lifetime/restart model, a pre-acceptance protocol rejection MUST NOT later be followed by execution of the same request identity. A responder that sends such a rejection retains a bounded rejection decision for the request retry horizon plus maximum accepted delivery delay; a requester may make a new attempt with a new identity according to application policy. If this decision cannot be retained, drop/fail locally instead of promising rejection and later accepting a retry.
 
 Responder rules:
@@ -633,13 +669,13 @@ Retries preserve logical identity/content but allocate fresh PN and re-encrypt. 
 
 Authentication, authorization and freshness are separate checks. FRESHNESS extension 6 and the protected control service in annex §S7 supply a receiver-timed, single-message token for services that require it. Required security/freshness policies cannot be disabled by timeout or negotiation failure. No application data is accepted through the plaintext bootstrap exception.
 
-SEC-1 revision 5 uses abort-first for failed processing of an admitted new expected Noise flight, including mandatory post-read payload/pin checks. Pre-Noise structural rejects and conflicting processed-flight duplicates preserve the pending attempt; ordinary loss uses cached retries. A failed attempt cannot destroy another active association or revoke a committed credential. Restart is separately scheduled under bounded establishment policy, never triggered automatically by failure. Protected transport tag/replay handling, including FINISH/READY, remains governed by annex S5/S6/S8 rather than this bootstrap rule. Preserve-state is deferred and no policy negotiation is defined.
+SEC-1 revision 6 uses abort-first for failed processing of an admitted new expected Noise flight, including mandatory post-read payload/pin checks. Pre-Noise structural rejects and conflicting processed-flight duplicates preserve the pending attempt; ordinary loss uses cached retries. A failed attempt cannot destroy another active association or revoke a committed credential. Restart is separately scheduled under bounded establishment policy, never triggered automatically by failure. Protected transport tag/replay handling, including FINISH/READY, remains governed by annex S5/S6/S8 rather than this bootstrap rule. Preserve-state is deferred and no policy negotiation is defined.
 
 ### 14.1 Lifecycle and validation boundary
 
 SEC-1 stores traffic keys, counters and replay windows as one volatile association. Reboot or uncertain state destroys that association and requires a fresh handshake; it does not reload old keys with reset counters. Long-term PSKs/pins can persist. Key rotation, draining work, limits, credential revocation, trust verification and unknown outcomes are fully specified in the annex.
 
-This draft includes deterministic cryptographic vectors and required fault scenarios. Conformance requires their relevant checks, not merely a successful encrypt/decrypt round trip. A release still needs independent implementation interoperability, security review and validation of entropy, concurrency and lifecycle on its target. CRC is not authentication; a valid AEAD tag is not proof of operation completion.
+This specification includes deterministic cryptographic vectors and required fault scenarios. Conformance requires their relevant checks, not merely a successful encrypt/decrypt round trip. A release still needs independent implementation interoperability, security review and validation of entropy, concurrency and lifecycle on its target. CRC is not authentication; a valid AEAD tag is not proof of operation completion.
 
 ## 15. Stream bindings
 
@@ -679,6 +715,16 @@ On startup/reset, discard until a delimiter. On opening or resetting its transmi
 If a receiver independently resets while its peer continues transmitting, it may discard the in-flight or next frame through its delimiter; initial synchronization is not a delivery guarantee across an unannounced reset. The binding/deployment MUST document this loss behavior and any restart indication, resynchronization exchange or application retry. For sparse best-effort serial traffic, a sender MAY prefix every frame with an extra delimiter so a receiver already ready before that prefix can accept the following complete frame; this costs one additional byte and still does not recover a mid-frame reset. Repeated empty delimiters remain valid.
 
 For decoded length N including envelope CRC, a safe encoded-candidate bound for this encoder is `N + floor(N/254) + 1`; add one delimiter byte. The envelope protects against accidental corruption, not malicious modification.
+
+```mermaid
+%%{init: {'flowchart': {'nodeSpacing': 52, 'rankSpacing': 58}}}%%
+flowchart TD
+    START["Startup / Reset: Discard Until 0x00"] --> CAND["Collect Nonzero Bytes (<= encoded_max)"]
+    CAND -->|"Overflow or Timeout"| DISC["Discard Through Next 0x00 & Resync"]
+    CAND -->|"0x00 Delimiter"| CHK{"Valid COBS + CRC32C?"}
+    CHK -->|"No (or Empty 0x00)"| NEXT["Ignore Candidate & Continue Scan"]
+    CHK -->|"Yes"| EMIT["Emit CORE_FRAME & Scan Trailing Bytes"]
+```
 
 ## 16. Transport adapter contract
 
@@ -873,7 +919,7 @@ dmp_result_t dmp_encode_packet(const dmp_frame_t *frame,
                                size_t *written);
 ```
 
-These signatures are illustrative, not an ABI commitment. Views borrow input memory; document lifetime. Encoding reports errors separately from encoded length. Sessions receive caller-provided monotonic time, storage/allocator limits and send callbacks. No hidden socket ownership or mandatory global state. Reassembly may copy slices; a zero-copy core does not imply a zero-copy whole stack. Expose unknown safe extensions so a relay can preserve them. Optional security separates SEC-1 lifecycle/authorization, the reviewed Noise engine, existing primitive backend and platform entropy/persistence services. A controlled core is permitted under annex S1's provenance/maintenance/verification obligations. Public C headers expose no provider/SDK structs; compile-time selection is sufficient. Specify storage size/alignment, bounded scratch/concurrency, fallible RNG, explicit errors, in-place/borrowed buffer ownership, erasure and directional PN/AAD operations. No heap allocation in hot paths; bounded fallible setup allocation is allowed. Receive plus mandatory post-checks plus acceptance is one logical boundary over disposable state, not a required clone. A structural view of ciphertext is never an authenticated plaintext view; expose those states distinctly. Serialize PN allocation, replay marking and message acceptance across concurrent callers.
+These signatures are illustrative, not an ABI commitment (for this repository's concrete C11 headers, see [include/dmp/](../include/dmp/README.md)). Views borrow input memory; document lifetime. Encoding reports errors separately from encoded length. Sessions receive caller-provided monotonic time, storage/allocator limits and send callbacks. No hidden socket ownership or mandatory global state. Reassembly may copy slices; a zero-copy core does not imply a zero-copy whole stack. Expose unknown safe extensions so a relay can preserve them. Optional security separates SEC-1 lifecycle/authorization, the reviewed Noise engine, existing primitive backend and platform entropy/persistence services. A controlled core is permitted under annex S1's provenance/maintenance/verification obligations. Public C headers expose no provider/SDK structs; compile-time selection is sufficient. Specify storage size/alignment, bounded scratch/concurrency, fallible RNG, explicit errors, in-place/borrowed buffer ownership, erasure and directional PN/AAD operations. No heap allocation in hot paths; bounded fallible setup allocation is allowed. Receive plus mandatory post-checks plus acceptance is one logical boundary over disposable state, not a required clone. A structural view of ciphertext is never an authenticated plaintext view; expose those states distinctly. Serialize PN allocation, replay marking and message acceptance across concurrent callers.
 
 Decode each packet's header once into a bounded view; sorted singleton extensions need no per-extension heap allocation. Cache native decoded fields or offsets needed for dispatch/AAD, not reparsed copies of the wire header. Per-peer/association contexts SHOULD own shared namespace/origin/epoch data; message records may hold a generation-safe context reference plus SEQ. Do not reuse a context slot while retained acceptance/correlation records can resolve through it. This local representation never shortens an explicit routed identity on wire.
 
@@ -881,7 +927,7 @@ Unsupported modules SHOULD be removable at build time, including routing, reasse
 
 ## 22. Wire examples and conformance vectors
 
-All examples below use revision 12 encodings. Contextual identities are explicitly stated where omitted on wire. Protected examples and all cryptographic inputs/outputs are supplied separately in §22.11 and the normative annex. SELECTIVE-32 header/plaintext examples and mandatory loss cases are in its annex §R6; complete protected feedback vectors are an implementation verification deliverable. NONE examples additionally require the Core CRC32C descriptor and trailer; SEC-1 examples retain their authentication tag without Core INTEGRITY.
+All examples below use revision 12 encodings. Contextual identities are explicitly stated where omitted on wire. Protected examples and all cryptographic inputs/outputs are supplied separately in §22.11, [DMP_v2_Security_Test_Vectors.json](DMP_v2_Security_Test_Vectors.json), and the normative annex. SELECTIVE-32 header/plaintext examples and mandatory loss cases are in its annex §R6, with complete authenticated feedback vectors in [DMP_v2_Recovery_Test_Vectors.json](DMP_v2_Recovery_Test_Vectors.json). NONE examples additionally require the Core CRC32C descriptor and trailer; SEC-1 examples retain their authentication tag without Core INTEGRITY.
 
 ### 22.1 Minimal best-effort DATA
 
@@ -1069,13 +1115,9 @@ Security properties must be equivalent or their differences explicit: credential
 
 ## 24. Implementation and release sequence
 
-This section is informative. The [implementation plan](../dev/DMP_Implementation_Plan.md) and [dependency board](../dev/DMP_Work_Packages.md) define the current implementation order and acceptance gates. They do not override normative wire, security or recovery requirements.
+This section is informative. Conformance verification across a portable implementation covers offline manifest and resource validation, core/framing codecs and deterministic fault transport, generation-safe identity/delivery/reassembly, abort-first SEC-1 and optional NONE compositions, routed SELECTIVE-32 recovery, and bidirectional interoperability against an independent peer. Dynamic mesh control-plane modules remain outside this revision. Physical bindings require target- and RF-specific qualification before claiming a production hardware deployment. This specification does not certify external DTrack firmware or client implementations.
 
-The sequence begins with target/provider feasibility and manifests, then core/framing and deterministic transport, identity/delivery/reassembly, real SEC-1, routed SELECTIVE-32 integration, independent interoperability and measured readiness. SELECTIVE-32 is already specified by the [recovery annex](DMP_v2_Selective_Recovery.md); dynamic control-plane modules remain outside this revision. Protected confirmation/activation follows AEAD/AAD/PN implementation, and provisional test-context evidence requires real-security reruns. Physical bindings require their own evidence.
-
-Freeze an interoperable release only after independent implementations agree on frames, profiles and required fault scenarios, with the resource/transport evidence described in §23.1. This specification does not certify existing DTrack firmware/client implementations. Implementations must explicitly select the draft and profile identified at the start of this document.
-
-A controlled Noise core additionally requires source/component license provenance, review of its security-critical delta and independent standard-Noise/state-machine evidence. Translation of another implementation must not use only that source implementation as the independent peer. Track protocol-engine and primitive-backend independence separately. Public byte fixtures do not prove abort-first cleanup, scheduling, resource bounds or resistance to input floods; S10.17 remains an endpoint gate.
+A controlled Noise core requires source and component license provenance, inspection of its security-critical delta, and independent standard-Noise and state-machine evidence. Track protocol-engine and primitive-backend independence separately. Public byte fixtures alone do not establish abort-first cleanup, scheduling, resource bounds, or resistance to input floods; full endpoint fault scenarios remain mandatory under [SEC-1 §S10](DMP_v2_Security_Profile.md#s10-conformance-vectors-and-fault-scenarios).
 
 ## 25. Optional future features
 

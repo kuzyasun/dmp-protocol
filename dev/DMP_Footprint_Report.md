@@ -2,7 +2,7 @@
 
 **Date:** 2026-11-30\
 **Contract baseline:** DMP document revision 12, SEC-1 revision 6 (`BOOT_VERSION=2`), SELECTIVE-32 revision 2, SAMPLE-1 revision 4, manifest format `DMP-test-manifest/1.2`.\
-**Scope:** consolidated host, 32-bit Cortex-M4 EABI, and ESP32-S3 / ESP32-C3 (ESP-IDF 6.1.0) RAM and Flash measurements after Unified DATA (`U01`–`U04`), RAM/CPU efficiency waves (`E01`–`E06`), and first-release endpoint/handshake refinements (`FR01`–`FR05f`).
+**Scope:** consolidated host, 32-bit Cortex-M4 EABI, and ESP32-S3 / ESP32-C3 (ESP-IDF 6.1.0) RAM and Flash measurements for DMP v2 Alpha (`v2.0.0-alpha.1`).
 
 Host lifecycle high-water marks, compile-only 32-bit MCU struct layouts, and ESP-IDF static DRAM links are distinct evidence classes and are reported separately below. Physical multi-peer runtime heap/stack peaks and RF energy measurements remain open hardware qualification items.
 
@@ -19,11 +19,11 @@ Private handshake plaintext capture is disabled by default across host CMake, th
 |---|---:|---:|---:|---|
 | `dmp_hs_size()` — default (inline 48 entries, capture off) | 8,280 B | 8,280 B | 8,288 B | Standalone 1-peer SEC-1 needs no external registry |
 | `dmp_hs_size()` — shared admission (`DMP_HS_SHARED_ADMISSION_ONLY=ON`) | 6,304 B | 6,304 B | 6,304 B | Used by multi-peer and ESP-NOW qualification builds |
-| `dmp_hs_attempt_size()` — single attempt slot | 1,384 B | 1,384 B | 1,384 B | Down from 1,768 B after compact attempt/flight state |
+| `dmp_hs_attempt_size()` — single attempt slot | 1,384 B | 1,384 B | 1,384 B | Compact per-attempt and cached-flight state |
 | `dmp_endpoint_handshake_admission_size()` — external registry | 10,288 B | 10,288 B | 10,288 B | 256 entries, 8-byte alignment (`0 B` in `libdmp_none`) |
 | `dmp_provider_size()` — Noise provider adapter | 768 B | 768 B | 768 B | Excludes transient Noise/libsodium heap allocations |
-| **1 peer + external registry (shared mode)** | **16,592 B** | **16,592 B** | **16,592 B** | Down from 25,512 / 25,520 B in pre-optimization Stage 0 (−35.0%) |
-| **4 peers + external registry (shared mode)** | **35,504 B** | **35,504 B** | **35,504 B** | Down from 58,896 / 58,928 B in pre-optimization Stage 0 (−39.7%) |
+| **1 peer + external registry (shared mode)** | **16,592 B** | **16,592 B** | **16,592 B** | `1 × 6,304 B` manager + `10,288 B` shared registry |
+| **4 peers + external registry (shared mode)** | **35,504 B** | **35,504 B** | **35,504 B** | `4 × 6,304 B` managers + `10,288 B` shared registry |
 
 ---
 
@@ -72,7 +72,7 @@ Measured on Windows x64 (`GCC 15.2.0`, Release, CMake `3.28.1`, CTest `-L memory
 | `test-direct-minimal-256` | 26,308 | 24,748 | 1,477 | 27,785 | 41,806 | 62,084 / 131,072 |
 
 - **Host budget projection** includes caller-owned static arrays + manifest rotation provider reserve (`4,431 B` standard / `2,954 B` minimal) + application queue reserve + conservative `12,288 B` stack reserve. Every profile fits within its manifest additive charge with zero undercoverage (`13,717 B` headroom on `direct-nnpsk0`, `14,140 B` on `radio-nnpsk0`).
-- Reassembly slots are released immediately upon synchronous delivery of fragmented `REQ`, `RSP`, and application `ERR` messages (`FR02`), allowing a single `1,024 B` per-peer assembly buffer to serve consecutive fragmented exchanges.
+- Reassembly slots are released immediately upon synchronous delivery of fragmented `REQ`, `RSP`, and application `ERR` messages, allowing a single `1,024 B` per-peer assembly buffer to serve consecutive fragmented exchanges.
 
 ---
 
@@ -89,7 +89,6 @@ Uninstrumented ESP-IDF 6.1.0 builds (`-Os`, `DMP_HS_SHARED_ADMISSION_ONLY=ON`, p
 | Fixed `retry-2` Peer (`DMP_QUAL_FIXED_RETRY2_PEER=ON`) | Node 20 consumer/reader, 1 peer (`1,024 B` msg ceiling, no epoch owner) | 67,216 | 60,888 | −52,144 B / −52,152 B (−43.7% / −46.1%) |
 
 - **Generated fixed-role endpoint backing** (`qualification_retry2_{controller,peer}_storage.h`): **`20,056 B`** total across all 20 typed endpoint pools on both ESP32-S3 and ESP32-C3 (including `4 × 1,024 B` TX, `4 × 1,024 B` cached results, and `1 × 1,024 B` reassembly).
-- Compared to the pre-optimization 2026-10-17 qualification image (`139,008 B` static qualification footprint), universal static DRAM is ~20–26 KiB smaller and fixed single-peer roles save ~71–78 KiB of static RAM.
 
 ### 4.2 Linked Flash Contributions (ESP-IDF 6.1.0, `-Os`)
 

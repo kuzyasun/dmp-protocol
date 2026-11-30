@@ -33,7 +33,7 @@ UART and BLE are binding variants of DIRECT-1, not interchangeable byte transpor
 
 ## 2. Resource and deployment envelope
 
-The following are fixed ceilings for the initial comparison families, chosen to bound an implementation experiment rather than derived from a particular MCU or radio. An instance may advertise lower limits explicitly in its agreed manifest. Higher limits require a new family revision and a new resource review.
+The following are fixed ceilings for the initial comparison families, chosen as portable reference bounds rather than derived from a particular MCU or radio. An instance may advertise lower limits explicitly in its agreed manifest. Higher limits require a new family revision and updated resource validation.
 
 | Bound | DIRECT-1 | RADIO-1 |
 |---|---:|---:|
@@ -46,7 +46,10 @@ The following are fixed ceilings for the initial comparison families, chosen to 
 
 The frame/path MTU can reduce the usable message size below 1,024 bytes: the fragment-count ceiling also applies. Live samples must fit one frame. A one-assembly-per-peer quota is shared across services, with admission failure handled before promising acceptance; it does not grant one assembly to every service. Independent bounded control/bootstrap capacity is reserved under main §18.1 and annex §S3.2 so an occupied application assembly cannot block security/control progress. Bootstrap fragmentation has its own explicit manifest quotas and must fit every required flight; it does not inherit the application-fragment RADIO-1 ceiling accidentally.
 
-Each instance MUST declare finite aggregate limits in bytes for DMP-owned/reserved RAM and DMP-attributable linked flash on each target role, plus finite admitted concurrency. The RAM envelope includes stacks, adapter/DMA buffers, queues, reassembly, result/correlation/rejection records and reserved control capacity at the worst permitted overlap. When SEC-1 is selected it also includes provider retained/scratch state and handshake/rotation overlap. NONE declares no Noise/provider, credential, handshake, CID, PN, replay, rotation or security-control reservations. State any shared-storage accounting and hardware memory-region constraints. Admission MUST reserve within both per-pool and aggregate limits; multiplying per-peer limits without bounding peer capacity is insufficient. Missing totals or a configuration whose conservative bound exceeds them fails validation. A measured target overrun fails the resource acceptance gate; raising the envelope requires an explicit reviewed profile revision, not an automatic update to match measurements.
+Each instance MUST declare finite aggregate limits in bytes for DMP-owned/reserved RAM and DMP-attributable linked flash on each target role, plus finite admitted concurrency:
+
+- **RAM accounting:** includes stacks, adapter/DMA buffers, queues, reassembly, result/correlation/rejection records, and reserved control capacity at the worst permitted overlap. `SEC-1` adds provider retained/scratch state and handshake/rotation overlap; `NONE` declares zero Noise/provider, credential, handshake, CID, PN, replay, rotation, or security-control reservations.
+- **Validation and overruns:** state any shared-storage accounting and hardware memory-region constraints. Admission MUST reserve within both per-pool and aggregate limits; multiplying per-peer limits without bounding peer capacity is insufficient. Missing totals or a configuration whose conservative bound exceeds them fails validation. A measured target overrun fails the resource acceptance gate; raising the envelope requires an explicit reviewed profile revision.
 
 These ceilings do not bound total RAM alone. The instance must bound peer count, global retained bytes, sender/result buffers, temporary decryption, accepted/rejected records, late-result correlation, queues and pending handshakes. An implementation may read immutable outgoing slices from bounded application storage instead of copying a whole object into a second RAM buffer. Storage lifetime must cover retries.
 
@@ -59,25 +62,39 @@ Before enabling either family, fill and validate:
 5. **Reference sample initialization, when selected:** SAMPLE-1 revision 4 persistent producer sample-epoch reservation and consumer synchronization by a fresh correlated READ; finite initialization attempts, retry intervals and total deadline. No epoch adoption from unsolicited DATA or implicit NONE context replacement.
 
 Separately identified test deployments `test-direct-data-both-none` and
-`test-direct-data-both-nnpsk0` use the direct Stream R timing and geometry,
-with 256-byte Core and 263-byte binding ceilings, 64-byte chunks and a 1,024-byte
-service-2 DATA cap across up to 16 slices. They permit both DATA modes and
-best-effort fragmentation for service 2. The local best-effort budget is
-1,088 ms and two adapter attempts per slice. With one logical transfer started
-per peer per bound burst gate and at least 128 ms between fragmented transfer
-completions (two 64 ms slots), a 1,113 ms receiver completion horizon admits
-at most nine successful identities plus one active reservation. The
-completion subquota is ten of the sixteen shared fence entries per peer;
-existing terminal fences can consume shared capacity and produce refusal.
-The assembly lifetime remains 5,657 ms and reliable receipt history remains
-6,000 ms. These are test inputs for NONE and SEC-1 respectively. The ordinary
-RADIO-1 input supplies the negative control.
+`test-direct-data-both-nnpsk0` use the direct Stream R timing and geometry
+(256-byte Core and 263-byte binding ceilings, 64-byte chunks, and a 1,024-byte
+service-2 DATA cap across up to 16 slices), permitting both DATA modes and
+best-effort fragmentation on service 2:
+
+- Local best-effort budget: `1,088 ms` and two adapter attempts per slice.
+- Receiver completion fence subquota: with at least `128 ms` between fragmented
+  completions (two `64 ms` slots), the `1,113 ms` completion horizon admits at
+  most nine completed identities plus one active reservation (`10` of the `16`
+  shared fence entries per peer; terminal fences consume shared capacity).
+- Assembly lifetime remains `5,657 ms` and reliable receipt history remains
+  `6,000 ms` (`NONE` and `SEC-1` test inputs respectively, with `RADIO-1` as the
+  negative control).
 
 If those facts are unavailable, the family is selected but the deployment is not ready to claim interoperability. In particular, no complete BLE binding, raw-LoRa PHY configuration or measured performance is asserted here.
 
 ## 3. Recovery policy follows the path and traffic
 
 Use one statically agreed recovery policy per endpoint pair/application service, for both directions on the association. Eligibility is fixed by the recovery annex; it does not select another policy per message. One physical device may use DIRECT-1 toward a local controller and RADIO-1 toward a remote endpoint. A mixed UART/BLE-to-radio transparent path requires a separately identified mixed-binding profile: its origin applies the radio path's end-to-end limits and supplies explicit CONTEXT and ROUTE=TO_NODE before SEC-1 protection, even on the first wired/BLE hop. That is not a DIRECT-1 frame. A gateway cannot convert a protected DIRECT-1 frame into a routed RADIO-1 frame by inserting metadata, and must not change recovery mode, fragment geometry or encrypted content in transit.
+
+```mermaid
+%%{init: {'flowchart': {'nodeSpacing': 55, 'rankSpacing': 65}}}%%
+flowchart LR
+    subgraph D1["DIRECT-1 (retry-all, <= 16 slices)"]
+        U1["Endpoint A"] --- L1(["Stream R or BLE"]) --- U2["Endpoint B"]
+    end
+    subgraph R1["RADIO-1 (SELECTIVE-32, <= 32 slices)"]
+        N1["Origin (+CONTEXT, TO_NODE)"] --> RL["Transparent Relay(s)"] --> N2["Destination"]
+    end
+    subgraph MX["Mixed-Binding Profile (End-to-End Protected)"]
+        M1["Stream R Origin"] --> BR["Transparent Bridge"] --> M2["Packet Endpoint"]
+    end
+```
 
 | Traffic/path | Policy |
 |---|---|
@@ -97,6 +114,6 @@ The [reference application](DMP_v2_Reference_Application.md) defines a deliberat
 
 ## 5. Conformance boundary
 
-Before claiming a configured deployment, complete main §12.3 and validate every bound in the selected annex. RADIO-1 additionally specifies all recovery R3 parameters, a return slot capable of carrying protected FRAG_STATUS/ACK, strictly increasing per-origin SEQ allocation and retained terminal tombstones. Offline profile validation (`tools/validate_profile.py`), deterministic fault injection (`tests/harness/`), and benchmark/interoperability runners (`tools/bench.py`, `tests/peer/`) accompany the repository implementation; see the [implementation plan](../dev/DMP_Implementation_Plan.md).
+Before claiming a configured deployment, complete main §12.3 and validate every bound in the selected annex. RADIO-1 additionally specifies all recovery R3 parameters, a return slot capable of carrying protected FRAG_STATUS/ACK, strictly increasing per-origin SEQ allocation and retained terminal tombstones. Offline profile validation (`tools/validate_profile.py`), deterministic fault injection (`tests/harness/`), and benchmark/interoperability runners (`tools/bench.py`, `tests/peer/`) accompany the repository implementation.
 
-The protocol contract is defined. Hardware-dependent values, independent endpoint implementations, full protected recovery vectors, fuzz/state-machine results, and measured performance remain release evidence to produce. Do not describe a selected profile family as a tested BLE binding or a measured LoRa deployment.
+The protocol contract, protected recovery vectors, fuzz/state-machine suites, and independent peer interoperability are verified in this repository; hardware-dependent PHY/RF parameters, target entropy certification, and measured on-air energy/latency remain product-specific release evidence. Do not describe a selected profile family alone as a tested BLE binding or a measured LoRa deployment.
