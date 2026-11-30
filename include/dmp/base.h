@@ -9,6 +9,12 @@
 extern "C" {
 #endif
 
+#define DMP_VERSION_MAJOR 2
+#define DMP_VERSION_MINOR 0
+#define DMP_VERSION_PATCH 0
+#define DMP_VERSION_PRERELEASE "alpha.1"
+#define DMP_VERSION_STRING "2.0.0-alpha.1"
+
 /* Local API results, never wire STATUS values or evidence of peer acceptance. */
 typedef enum {
     DMP_OK = 0,

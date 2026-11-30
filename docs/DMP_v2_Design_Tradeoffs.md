@@ -1,7 +1,7 @@
 # DMP v2 — Design Trade-offs and Prior Art
 
-**Status:** informative companion to DMP v2 document revision 11\
-**Date:** 2026-09-26\
+**Status:** informative companion to DMP v2 Alpha (`v2.0.0-alpha.1`), document revision 12\
+**Date:** 2026-11-30\
 **Normative status:** explanatory only; the specification and SEC-1 annex define conformance
 
 This guide records prior art and dated design rationale. The normative [DMP specification](DMP_v2_Device_Messaging_Protocol_Specification.md) and [SEC-1 security annex](DMP_v2_Security_Profile.md) define the current contract. Revision 12 defines DATA for application payloads in four combinations of acknowledgement and fragmentation. Applications own the replacement of pending state updates.

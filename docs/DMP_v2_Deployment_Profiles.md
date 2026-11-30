@@ -1,8 +1,8 @@
 # DMP v2 — Reference deployment profiles
 
-**Date:** 2026-11-20\
-**Baseline:** DMP document revision 12, SEC-1 profile revision 6, BOOT_VERSION=2\
-**Status:** normative reference-family choices for DIRECT-1 and RADIO-1. Site-specific manifests must still supply the parameters below; no implemented binding or production interoperability is claimed.
+**Date:** 2026-11-30\
+**Baseline:** DMP v2 Alpha (`v2.0.0-alpha.1`), document revision 12, SEC-1 profile revision 6, BOOT_VERSION=2\
+**Status:** normative reference-family choices for DIRECT-1 and RADIO-1. Site-specific manifests must still supply the parameters below; physical transport bindings require site- and hardware-specific qualification.
 
 The [main specification](DMP_v2_Device_Messaging_Protocol_Specification.md) and [SEC-1 annex](DMP_v2_Security_Profile.md) remain authoritative. These two families narrow existing choices; they do not change packet encoding, ACK meaning or security policy for other DMP deployments. A completed manifest must still supply every applicable main §12.3 parameter. Claiming only `DIRECT-1` or `RADIO-1` does not establish interoperability.
 
@@ -97,6 +97,6 @@ The [reference application](DMP_v2_Reference_Application.md) defines a deliberat
 
 ## 5. Conformance boundary
 
-Before claiming a configured deployment, complete main §12.3 and validate every bound in the selected annex. RADIO-1 additionally specifies all recovery R3 parameters, a return slot capable of carrying protected FRAG_STATUS/ACK, strictly increasing per-origin SEQ allocation and retained terminal tombstones. A profile validator and deterministic loss simulator are development tasks in the [implementation plan](../dev/DMP_Implementation_Plan.md), not tools already supplied by this document.
+Before claiming a configured deployment, complete main §12.3 and validate every bound in the selected annex. RADIO-1 additionally specifies all recovery R3 parameters, a return slot capable of carrying protected FRAG_STATUS/ACK, strictly increasing per-origin SEQ allocation and retained terminal tombstones. Offline profile validation (`tools/validate_profile.py`), deterministic fault injection (`tests/harness/`), and benchmark/interoperability runners (`tools/bench.py`, `tests/peer/`) accompany the repository implementation; see the [implementation plan](../dev/DMP_Implementation_Plan.md).
 
 The protocol contract is defined. Hardware-dependent values, independent endpoint implementations, full protected recovery vectors, fuzz/state-machine results, and measured performance remain release evidence to produce. Do not describe a selected profile family as a tested BLE binding or a measured LoRa deployment.

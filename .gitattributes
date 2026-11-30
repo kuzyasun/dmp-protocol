@@ -9,3 +9,4 @@ profiles/deployments/radio-none.json -text !eol whitespace=cr-at-eol
 profiles/deployments/test-direct-none-five-peers.json -text !eol whitespace=cr-at-eol
 tests/profiles/*.json text eol=lf
 tests/profiles/fixtures/*.json text eol=lf
+tests/peer/fixtures/*.json text eol=lf

@@ -1,7 +1,7 @@
 # DMP v2 — Device Messaging Protocol Specification
 
-**Status:** first-release contract, revision 12\
-**Date:** 2026-11-20\
+**Status:** Alpha release (`v2.0.0-alpha.1`), document revision 12\
+**Date:** 2026-11-30\
 **Wire major version:** 2\
 **Document revision:** 12; not encoded in the VT byte\
 **Payload:** opaque bytes; no required serializer\
@@ -11,7 +11,7 @@
 
 The informative [design tradeoffs and evaluation guide](DMP_v2_Design_Tradeoffs.md) records the prior-art review, candidate extensions and measurement plan. It does not allocate additional interoperable features.
 
-The [reference profile families](DMP_v2_Deployment_Profiles.md) fix DIRECT-1 and RADIO-1 choices. The normative [SELECTIVE-32 annex](DMP_v2_Selective_Recovery.md) defines optional selective recovery; deployments without it retain retry-all. The [reference application](DMP_v2_Reference_Application.md) supplies a small exact sample/read/status contract, and the [development plan](../dev/DMP_Implementation_Plan.md) separates future implementation and tooling from specified behavior.
+The [reference profile families](DMP_v2_Deployment_Profiles.md) fix DIRECT-1 and RADIO-1 choices. The normative [SELECTIVE-32 annex](DMP_v2_Selective_Recovery.md) defines optional selective recovery; deployments without it retain retry-all. The [reference application](DMP_v2_Reference_Application.md) supplies a small exact sample/read/status contract, and the [implementation plan](../dev/DMP_Implementation_Plan.md), [work packages](../dev/DMP_Work_Packages.md) and [footprint report](../dev/DMP_Footprint_Report.md) record current verification and resource boundaries.
 
 ## Contents
 
@@ -1110,4 +1110,4 @@ These sources inform design patterns. Their wire formats and full state machines
 | [RPL, RFC 6550](https://www.rfc-editor.org/rfc/rfc6550.html), [MRHOF, RFC 6719](https://www.rfc-editor.org/rfc/rfc6719.html), [Trickle, RFC 6206](https://www.rfc-editor.org/rfc/rfc6206.html) | Future route-selection/control-plane design precedents |
 | [Bluetooth Mesh Protocol](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/MshPRT_v1.1/out/en/index-en.html) | Existing mesh stack owns native forwarding, counters and delivery machinery |
 
-The current byte encodings, extension allocation, reliable exchange behavior and API suggestions are DMP design decisions. They remain a draft pending independent implementation validation.
+The current byte encodings, extension allocation, reliable exchange behavior and API boundaries define the DMP v2 Alpha (`v2.0.0-alpha.1`) contract. Host and emulated target interoperability are verified across the primary C implementation and independent Python peer within the documented profile scope; full physical multi-peer and hardware transport qualification remain open before a stable `2.0.0` freeze.

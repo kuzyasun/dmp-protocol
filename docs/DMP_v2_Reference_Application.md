@@ -1,7 +1,7 @@
 # DMP v2 — SAMPLE-1 reference application
 
-**Status:** normative only for deployments explicitly selecting `DMP-reference/SAMPLE-1/4`\
-**Date:** 2026-11-20\
+**Status:** normative for deployments explicitly selecting `DMP-reference/SAMPLE-1/4` (DMP v2 Alpha, `v2.0.0-alpha.1`)\
+**Date:** 2026-11-30\
 **Requires:** DMP revision 12; optional SEC-1 profile revision 6
 
 This small contract demonstrates opaque payload interoperability across [DIRECT-1 and RADIO-1](DMP_v2_Deployment_Profiles.md). It is not a production DTrack RPC schema or an actuator/OTA interface. Products may define other profiles. Numeric values below have meaning only inside this explicitly selected profile.

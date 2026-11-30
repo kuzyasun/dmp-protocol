@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
-project(dmp LANGUAGES C)
+project(dmp VERSION 2.0.0 LANGUAGES C)
+
+set(DMP_VERSION_PRERELEASE "alpha.1")
+set(DMP_VERSION_STRING "${PROJECT_VERSION}-${DMP_VERSION_PRERELEASE}")
 
 option(DMP_HS_SHARED_ADMISSION_ONLY "Require an external admission registry for SEC-1 handshakes" OFF)
 option(DMP_ENABLE_ENDPOINT_STREAM_R "Support Stream R binding at the endpoint" ON)

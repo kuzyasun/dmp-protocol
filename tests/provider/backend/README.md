@@ -73,8 +73,8 @@ OS RNG on success and injects FALSE at SystemFunction036 on failure. No init
 mock, abort recovery, fixed-byte fallback or new generator enters the provider.
 All deterministic ports are test-only.
 
-See [BINIT-01 evidence](../../../dev/evidence/noise-backend-init-20260927/README.md).
 Host success does not establish physical cold-boot entropy quality, bounded
 startup lock duration, MCU resource budgets, full secret erasure, storage or
-production safety. Next gate: bounded setup allocation/OOM and cleanup (MEM-01),
-with MCU entropy/readiness evidence tracked separately. P01 remains running.
+production safety. Integrated endpoint and target measurements are tracked in
+[DMP_Work_Packages.md](../../../dev/DMP_Work_Packages.md) and
+[DMP_Footprint_Report.md](../../../dev/DMP_Footprint_Report.md).

@@ -1,10 +1,10 @@
 # DMP v2 security profile SEC-1
 
-**Status:** normative annex accompanying DMP document revision 12\
+**Status:** normative annex accompanying DMP v2 Alpha (`v2.0.0-alpha.1`), document revision 12\
 **Profile revision:** 6\
-**Date:** 2026-11-20
+**Date:** 2026-11-30
 
-This annex is part of the [DMP specification](DMP_v2_Device_Messaging_Protocol_Specification.md). MUST, MUST NOT, SHOULD and MAY have the same meanings. SEC-1 specifies pairwise, end-to-end authenticated encryption, including bootstrap and lifecycle. It is optional to implement; once a service requires SEC-1, plaintext fallback is forbidden. This is a complete draft contract for the stated scope, not a claim of independent cryptographic audit or production implementation interoperability.
+This annex is part of the [DMP specification](DMP_v2_Device_Messaging_Protocol_Specification.md). MUST, MUST NOT, SHOULD and MAY have the same meanings. SEC-1 specifies pairwise, end-to-end authenticated encryption, including bootstrap and lifecycle. It is optional to implement; once a service requires SEC-1, plaintext fallback is forbidden. This is the Alpha-stage normative contract for the stated scope, not a claim of independent cryptographic audit or full physical-hardware qualification.
 
 Profile revision 6 uses main document revision 12 and BOOT_VERSION=2. Use the exact admitted manifest in bootstrap. Bootstrap layouts, standard Noise algorithms, abort-first receive, protected framing, credentials and the hard failed-AEAD ceiling remain in force. SELECTIVE-32 remains optional. The informative [design tradeoffs guide](DMP_v2_Design_Tradeoffs.md) explains the design choices.
 

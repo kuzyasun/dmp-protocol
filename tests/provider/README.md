@@ -95,9 +95,8 @@ Default root builds keep these experiments disabled and fetch no provider.
   wrapper fault tests, not real backend startup-failure acceptance.
 - `dmp_noise_init_backend_abort` (`expected-limitations`, Windows/GNU only):
   healthy actual startup succeeds; an injected OS RNG failure reaches real
-  backend SIGABRT in a supervised subprocess. A pass reproduces the blocker.
-  [INIT-01 evidence](../../dev/evidence/noise-init-20260927/README.md) records why
-  full startup/cold-boot acceptance remains open.
+  backend SIGABRT in a supervised subprocess. A pass reproduces the blocker and
+  explains why checked startup (`BINIT-01`) is required for cold-boot handling.
 - Inherited `unit`/`vectors`: upstream regression evidence only. Disabled suites
   are explicitly skipped, not passed. AESGCM is disabled in this configuration.
 
@@ -107,8 +106,8 @@ separate `dmp_noise_fallible_entropy` build requiring the checked custom port;
 the inherited regression library keeps its legacy sodium RNG configuration.
 Both invoke real host framework initialization before testing. The backend's
 `sodium_init()` still accesses its own RNG outside the checked Noise port:
-startup/cold-boot failure and production entropy quality remain open. See the
-[RNG-01 evidence](../../dev/evidence/noise-rng-20260927/README.md).
+startup/cold-boot failure and production entropy quality remain open in the
+unpatched backend.
 Storage failure,
 allocation/erasure, full endpoint attack paths, admission/restart budgets, MCU
 resources and independent live interoperability remain separate acceptance work.
@@ -132,9 +131,9 @@ successful initialization, clears partial canary bytes and permits an explicit
 later retry. The original backend and its abort reproduction remain unchanged.
 
 [Backend integration and license](backend/README.md) describe the maintained
-patch, source preparation and excluded legacy RNG APIs. [Evidence](../../dev/evidence/noise-backend-init-20260927/README.md)
-records deterministic and Windows OS failure tests, exact Noise/PN/DH/RNG reruns
-and inherited unit/vector regression on the checked backend. No production
+patch, source preparation and excluded legacy RNG APIs. Deterministic and
+Windows OS failure tests, exact Noise/PN/DH/RNG reruns and inherited
+unit/vector regression run on the checked backend. No production
 entropy quality, MCU runtime/resource or complete P01 acceptance follows.
 
 ## Allocation and cleanup experiment
@@ -143,19 +142,17 @@ MEM-01 instruments actual selected-provider allocator calls with Windows/GNU
 link wrappers. It sweeps NNpsk0/XX setup and Split allocation failures, checks
 complete tracked-block erasure before free and exercises traffic contexts after
 handshake destruction. A confirmed partial-constructor dangling output is fixed
-in the Noise fork. [Evidence](../../dev/evidence/noise-memory-20260927/README.md)
-separates ordinary and optimized host results, a rejected source-review claim,
-test repairs and measured two-endpoint heap bytes. No production arena, total
-MCU RAM envelope, full secret-copy erasure or endpoint cleanup gate is accepted.
+in the Noise fork. Tests separate ordinary and optimized host results and
+measured two-endpoint heap bytes; no production arena, total MCU RAM envelope,
+full secret-copy erasure or endpoint cleanup gate is accepted here.
 
 ## Bounded allocator experiment
 
 MEM-02 adds an explicit link-time allocator port to the Noise fork and a separate
 custom-storage target. The private arena uses caller storage, aligned byte/block
 quotas and bounded metadata; no heap fallback. Tests cover exhaustion, reuse,
-owner cleanup, preserved existing traffic and transferred Split contexts.
-[Evidence](../../dev/evidence/noise-arena-20260927/README.md) separates host tests
-from actual-type compile-only layout checks on Cortex-M4 and ESP32-S3. The static
+owner cleanup, preserved existing traffic and transferred Split contexts,
+alongside actual-type compile-only layout checks on Cortex-M4 and ESP32-S3. The static
 byte arena uses an explicit GNU/Clang -fno-strict-aliasing contract. MCU backend
 linking, runtime, complete memory envelopes and full P01 remain open.
 
@@ -174,7 +171,6 @@ component disables those tables and is not used. ESP-IDF links the three static
 archives as a rescan group to resolve callbacks into the fixture port. No new
 warning suppression is introduced; inherited backend and SDK flags are recorded.
 
-See [commands, maps and results](../../dev/evidence/noise-mcu-20260927/README.md).
 `collect_mcu_build.py` inspects existing archives and optional ELF; it rejects
 legacy heap/RNG calls from the custom Noise archive and legacy RNG definitions
 in the ELF, requires expected symbols and preserves compiler stack estimates.
@@ -210,4 +206,5 @@ service registry, actual association/draining lifecycle, return windows, and
 MTU/message bounds remain unmodeled. The manifest row stays partial. Fixed
 driver backing, metadata and excluded costs are reported separately.
 Deterministic repeated receive is not replay protection.
-See [results and reproduction](../../dev/evidence/noise-owners-20260927/README.md).
+See [DMP_Footprint_Report.md](../../dev/DMP_Footprint_Report.md) and
+[DMP_Work_Packages.md](../../dev/DMP_Work_Packages.md) for integrated endpoint results.

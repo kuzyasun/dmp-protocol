@@ -1,4 +1,4 @@
-"""DMP v2 Security Profile SEC-1 implementation (dev/P20_Independent_Peer_Brief.md, docs/DMP_v2_Security_Profile.md).
+"""DMP v2 Security Profile SEC-1 implementation (docs/DMP_v2_Security_Profile.md).
 
 Independently implemented Noise NNpsk0 and XX state machines, SEC-1 bootstrap framing,
 traffic keys, epochs, AEAD encryption/decryption, replay window, and lifecycle.

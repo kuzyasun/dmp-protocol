@@ -595,7 +595,7 @@ values:
 | Burst span / starts / send horizon | 2048 ms / 0, 4352, 8704 ms / 10752 ms |
 | Freshness final-admission bound / lease | 10946 / 12000 ms |
 | Result deadline / correlation | 22000 / 23040 ms |
-| Endpoint RAM charge sum / limit | 85612 / 131072 bytes |
+| Endpoint RAM charge sum / limit | 91285 / 131072 bytes |
 | Relay RAM reserve / limit | 29441 / 65536 bytes |
 
 The schedule checks are `42 >= 2*(1+20)`, `64-42 >= 1+20`, and

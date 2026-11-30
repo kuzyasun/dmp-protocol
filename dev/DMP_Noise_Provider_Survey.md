@@ -141,4 +141,4 @@ Before a later P01 pass, require exact DMP fixtures; invalid-then-valid expected
 
 ## Evidence boundary
 
-Inspected pinned upstream source and current public repository metadata. No provider was built, executed, installed or vendored. No DMP fixtures changed and no runtime/MCU resource measurements were made. All implementation packages remain pending. Local baseline, preservation checks and independent review are recorded under [survey evidence](evidence/provider-survey-20260926/baseline.json).
+Inspected pinned upstream source and current public repository metadata. No provider was built, executed, installed or vendored during this initial survey pass. Subsequent provider adapter implementation and target resource measurements are recorded in [DMP_Work_Packages.md](DMP_Work_Packages.md) and [DMP_Footprint_Report.md](DMP_Footprint_Report.md).

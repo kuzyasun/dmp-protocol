@@ -1,4 +1,4 @@
-"""DMP-PEER-TEST/1 endpoint implementation (dev/P20_Independent_Peer_Brief.md)."""
+"""DMP-PEER-TEST/1 independent endpoint implementation (docs/DMP_v2_Device_Messaging_Protocol_Specification.md)."""
 
 from __future__ import annotations
 

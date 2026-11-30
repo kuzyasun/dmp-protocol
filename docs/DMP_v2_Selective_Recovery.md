@@ -1,10 +1,10 @@
 # DMP v2 — SELECTIVE-32 recovery
 
-**Status:** normative implementation draft, recovery revision 2\
-**Date:** 2026-09-26\
+**Status:** normative annex accompanying DMP v2 Alpha (`v2.0.0-alpha.1`), recovery revision 2\
+**Date:** 2026-11-30\
 **Requires:** DMP document revision 12; optional SEC-1 profile revision 6
 
-This annex defines optional selective recovery for the [main specification](DMP_v2_Device_Messaging_Protocol_Specification.md). MUST/MUST NOT/SHOULD/MAY have their main-spec meanings. It specifies behavior, not a claim of implemented or measured interoperability. No cryptographic primitive or bootstrap encoding is changed.
+This annex defines optional selective recovery for the [main specification](DMP_v2_Device_Messaging_Protocol_Specification.md). MUST/MUST NOT/SHOULD/MAY have their main-spec meanings. No cryptographic primitive or bootstrap encoding is changed.
 
 ## R1. Selection and scope
 

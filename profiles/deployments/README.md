@@ -132,12 +132,15 @@ does not raise or pass any MCU target budget. Smaller budgets, including the
 historical 64 KiB aggregate envelope, need actual library measurement and an
 explicit profile revision rather than silently dropping charges.
 
-| Per-device template | RAM reserved / limit | Linked flash reserved / limit |
+| Per-device template | RAM reserved / limit (bytes) | Linked flash reserved / limit (bytes) |
 |---|---:|---:|
-| Direct endpoint | 78720 / 131072 | 262144 / 524288 |
-| Radio endpoint (either recovery) | 83584 / 131072 | 262144 / 524288 |
-| Multi-peer host endpoint | 228173 / 262144 | 262144 / 524288 |
-| Each relay | 29441 / 65536 | 65536 / 131072 |
+| Direct endpoint (`direct-nnpsk0` / `direct-xx` / `direct-none`) | 82,614 / 78,720 / 44,549 of 131,072 | 262,144 / 524,288 |
+| Radio endpoint (`radio-nnpsk0` / `radio-xx` / `radio-none`) | 89,616 / 83,584 / 50,196 of 131,072 | 262,144 / 524,288 |
+| Mixed TCP Stream R / packet endpoint (`test-mixed-*`) | 91,285 / 131,072 | 262,144 / 524,288 |
+| Minimal direct SEC-1 (`test-direct-minimal-128` / `-256`) | 60,292 / 62,084 of 131,072 | 262,144 / 524,288 |
+| Multi-peer host endpoint (`test-direct-multi-peer-nnpsk0`) | 228,276 / 262,144 | 262,144 / 524,288 |
+| Five-peer NONE host endpoint (`test-direct-none-five-peers`) | 74,495 / 98,304 | 262,144 / 524,288 |
+| Each relay (SEC-1 / `radio-none`) | 29,441 / 28,161 of 65,536 | 65,536 / 131,072 |
 
 Endpoint reserves apply to each endpoint separately; relay reserves to each of
 the two relays. They are not pooled across devices. The `RAM` region promises no
@@ -213,6 +216,6 @@ python -m unittest discover -s tests/profiles -p "test_*.py" -v
 
 Use `--expect-sha256` with the corresponding `digests.json` value when checking
 provisioning agreement. The [case ledger](../../dev/DMP_Normative_Cases.md)
-assigns future implementation tests; configuration validation does not pass
-those endpoint cases. [P03 evidence](../../dev/evidence/profile-freeze-20260927/README.md)
-records acceptance and its limits.
+tracks normative test mappings, and the [footprint report](../../dev/DMP_Footprint_Report.md)
+records measured host, Cortex-M4, and ESP32-S3/ESP32-C3 RAM and Flash usage
+against these design envelopes.

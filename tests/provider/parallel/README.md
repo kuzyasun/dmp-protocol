@@ -99,6 +99,6 @@ It fixes three epochs of four two-worker 128-cycle RUNs and performs two
 UART-bridge EN resets between completed epochs. It verifies ROM banner/reset
 reason as well as changed boot identity and cleared counters. Use only on an
 authorized bench with the matching image and reset wiring; it never retries
-failed/unknown commands. [MCU-05 evidence](../../../dev/evidence/noise-mcu-soak-20260927/README.md)
-records S3 completion and C3's failed diagnostic gate: absence of C3 ROM output
-is not silently accepted as a verified reset.
+failed/unknown commands. S3 completed its planned soak and resets; absence of C3
+UART0 ROM output on USB-Serial/JTAG boards is not silently accepted as a
+verified reset (see [DMP_Work_Packages.md](../../../dev/DMP_Work_Packages.md)).
