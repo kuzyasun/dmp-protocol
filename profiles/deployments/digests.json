@@ -1,0 +1,26 @@
+{
+  "algorithm": "SHA-256",
+  "bytes": "original UTF-8, no BOM, terminal newline; preserve the committed LF or CRLF bytes without JSON reserialization",
+  "manifests": {
+    "direct-nnpsk0-async.json": "91828a3c62d0578e0a050195fd03657a6f271f97acafdcf24ec97ea7199c41bd",
+    "direct-nnpsk0.json": "c5550b29e2974bba75270e053548ae80833e664d9e4e4cb19e0eba9333065a8d",
+    "direct-none.json": "b25ebfa2f64487dc6302267f1a936e934507e18094f0a51a8afd3143f249f63b",
+    "direct-xx.json": "1824e4cede37c0ad95c54da1dcbdc980490460987167d1d1935d0384756155f4",
+    "radio-nnpsk0-n2.json": "2e2eea98dc0601be16f1654a66daeae0a74b70e6f3e77518d1d6c2334ca70a98",
+    "radio-nnpsk0.json": "92e48b855b6d73f36e566de43a213167545740cb311e5c9c61d3d90f80a16609",
+    "radio-none.json": "4afd5b201ecb5257215af63d625aaa8026afc088de418377ef4ec519a34c30a5",
+    "radio-xx.json": "998d61093d718a2cb813357717b4cc64e960d68f15aaaa975dd57c4f4cc3a584",
+    "test-direct-data-both-nnpsk0.json": "7096963d10f2b2b0f2e7152cea072f922fb5300cb7fcbad00bcb7a04fb60f46c",
+    "test-direct-data-both-none.json": "1e8142e3ffd9bcde8f1f10ff8e7754bc0b75a16e553dfea8d4800d9b78bd453c",
+    "test-direct-minimal-128.json": "db585ddafc4edd6e5a28502fbc8ac1dfdc48758a7d38d8cf48488f2c41a3524f",
+    "test-direct-minimal-256.json": "b5144aeae25f25f309870e4a9237583ae1c37ac3814fa7ae193ac9ea82c3dcb4",
+    "test-direct-multi-peer-nnpsk0.json": "306d1d76796c77b1d46bf1f7130e0fd81c5c9e7fc3f498b03df594c57b93ed30",
+    "test-direct-none-five-peers.json": "b121a190dfac6ad0b1477139220bdf46e03fd50b702f4816fdf7a7cd165a74b5",
+    "test-direct-sample-retry-2-nnpsk0.json": "f318aaa73beb305e2690bf828032469dc9781a576b467c78938a2115a6ba6738",
+    "test-mixed-tcp-stream-r-sim-packet-nnpsk0.json": "979dab817a0597ea347858103778ce537b778118787597c096c3f4678e2fcc75",
+    "test-peer-tcp-stream-r-nnpsk0.json": "623f552c1f1558a98cf6e3d358e318de312262e50bc88c1ca99bb2b739ef47dc",
+    "test-peer-tcp-stream-r-sample20-nnpsk0.json": "c55f7b64f977f5ecd6e1667a928eb1316cc6fdbe1321034e218d8eb4b4e7a39e",
+    "test-radio-retry-all-nnpsk0.json": "c02dce9286493200caa2fc3124946ce93079b04b68d42bb8a8cede510524f846",
+    "test-radio-retry-all-xx.json": "e4365b9f19e8e8777c942c60837395a4254964af66e26c3ac66b51266879803b"
+  }
+}

@@ -1,0 +1,127 @@
+{
+  "fixtures": {
+    "direct.json": {
+      "sha256": "c50e11d0c750cb548d22572dd20dfac4cf25b910adcf0d24e4ec3bcd7b540d75",
+      "derived": {
+        "fragment_count": 4,
+        "bootstrap_fragment_count": 2,
+        "app_frame_bytes": 70,
+        "status_frame_bytes": 48,
+        "bootstrap_frame_bytes": 86,
+        "encoded_frame_bytes": 263,
+        "response_floor_ms": 150,
+        "freshness_required_ms": 1044,
+        "transfer_frame_reserve": 14,
+        "establishment_frame_reserve": 14,
+        "establishment_wire_bytes": 3682,
+        "establishment_ms": 11420,
+        "bootstrap_flight_span_ms": 128,
+        "ram_reserved_bytes": {
+          "endpoint": {
+            "RAM": 5021
+          }
+        },
+        "data_geometry": {
+          "1": {
+            "forward_one_frame_bytes": 222,
+            "forward_fragment_count": 1,
+            "return_one_frame_bytes": 222,
+            "return_fragment_count": 1
+          },
+          "2": {
+            "forward_one_frame_bytes": 219,
+            "forward_fragment_count": 1,
+            "return_one_frame_bytes": 219,
+            "return_fragment_count": 1
+          }
+        },
+        "data_completion_min_span_ms": 0,
+        "data_completion_min_entries": 0
+      }
+    },
+    "radio.json": {
+      "sha256": "f5ae9a75ea85d02ef696582312305eece0b239b1f2a5355e2c500d073e01f407",
+      "derived": {
+        "fragment_count": 4,
+        "bootstrap_fragment_count": 2,
+        "app_frame_bytes": 102,
+        "status_frame_bytes": 62,
+        "bootstrap_frame_bytes": 86,
+        "encoded_frame_bytes": 256,
+        "response_floor_ms": 430,
+        "freshness_required_ms": 1154,
+        "transfer_frame_reserve": 16,
+        "establishment_frame_reserve": 14,
+        "establishment_wire_bytes": 3584,
+        "establishment_ms": 11420,
+        "bootstrap_flight_span_ms": 128,
+        "ram_reserved_bytes": {
+          "endpoint": {
+            "RAM": 6457
+          },
+          "relay": {
+            "RAM": 2317
+          }
+        },
+        "data_geometry": {
+          "1": {
+            "forward_one_frame_bytes": 208,
+            "forward_fragment_count": 1,
+            "return_one_frame_bytes": 208,
+            "return_fragment_count": 1
+          },
+          "2": {
+            "forward_one_frame_bytes": 187,
+            "forward_fragment_count": 1,
+            "return_one_frame_bytes": 187,
+            "return_fragment_count": 1
+          }
+        },
+        "data_completion_min_span_ms": 0,
+        "data_completion_min_entries": 0
+      }
+    },
+    "test-radio-retry-all.json": {
+      "sha256": "8f724df3083de96835b8220b5fb725761286de4eb8237a55a8ffef40a9b60c68",
+      "derived": {
+        "fragment_count": 4,
+        "bootstrap_fragment_count": 2,
+        "app_frame_bytes": 102,
+        "status_frame_bytes": 62,
+        "bootstrap_frame_bytes": 86,
+        "encoded_frame_bytes": 256,
+        "response_floor_ms": 150,
+        "freshness_required_ms": 1154,
+        "transfer_frame_reserve": 14,
+        "establishment_frame_reserve": 14,
+        "establishment_wire_bytes": 3584,
+        "establishment_ms": 11420,
+        "bootstrap_flight_span_ms": 128,
+        "ram_reserved_bytes": {
+          "endpoint": {
+            "RAM": 6457
+          },
+          "relay": {
+            "RAM": 2253
+          }
+        },
+        "data_geometry": {
+          "1": {
+            "forward_one_frame_bytes": 208,
+            "forward_fragment_count": 1,
+            "return_one_frame_bytes": 208,
+            "return_fragment_count": 1
+          },
+          "2": {
+            "forward_one_frame_bytes": 187,
+            "forward_fragment_count": 1,
+            "return_one_frame_bytes": 187,
+            "return_fragment_count": 1
+          }
+        },
+        "data_completion_min_span_ms": 0,
+        "data_completion_min_entries": 0
+      }
+    }
+  }
+}
